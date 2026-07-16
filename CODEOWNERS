@@ -1,0 +1,11 @@
+# Владельцы кода репозитория ФинПлан.
+# Формат GitLab CODEOWNERS: pattern → @user или @group.
+# https://docs.gitlab.com/ee/user/project/codeowners/
+
+# TODO: подтвердить владельцев/группы после создания upstream-репозитория в GitLab.
+* @eslavyaninov
+
+/docs/    @eslavyaninov
+/ai/      @eslavyaninov
+/specs/   @eslavyaninov
+/.claude/ @eslavyaninov

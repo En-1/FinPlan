@@ -1,0 +1,4 @@
+# Скрипты хуков (Node) и shell — всегда LF: иначе node/sh спотыкаются на *nix,
+# а git на Windows шумит предупреждением «LF will be replaced by CRLF».
+*.mjs text eol=lf
+*.sh  text eol=lf

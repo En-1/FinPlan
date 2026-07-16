@@ -1,0 +1,23 @@
+# Стандарт (клонируется для скаффолда, в репозиторий не входит)
+/.standards/
+
+# Секреты и локальное окружение
+.env
+.env.*
+!.env.example
+
+# Артефакты прогона (Excel-отчёты, временные выгрузки)
+/output/
+*.tmp
+
+# Зависимости / кэши стека (уточнятся после /speckit-plan)
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+.mypy_cache/
+.pytest_cache/
+
+# ОС/редакторы
+.DS_Store
+Thumbs.db

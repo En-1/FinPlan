@@ -1,93 +1,74 @@
-# FinPlan
+# ФинПлан
 
+## Что это за проект
 
+Batch/ETL-отчёт по планированию производства и остатков ювелирного предприятия по данным 1С
+(`Выборка.sql`) с синхронизацией части данных в mcp-БД. Это **не HTTP-сервис**: запуск по
+расписанию / по требованию — выгрузка из 1С → трансформация → Excel → запись в mcp-БД.
 
-## Getting started
+## Стек и требования к окружению разработчика
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+- **Git**, **Docker**, **Docker Compose** — на хосте.
+- **uv/uvx** — для spec-kit (`/speckit-*`).
+- **Node** — для хуков Claude Code (`.claude/hooks/*.mjs`).
+- Рантайм языка (вероятно Python) — через контейнер; **стек фиксируется на `/speckit-plan` этапа 1**.
+- Локальной БД нет: источники внешние (1С + mcp-БД). Для доступа к mcp-БД — MCP `mssql` (`.mcp.json`).
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Быстрый старт (настройка проекта для разработки)
 
-## Add your files
-
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
-
+```bash
+git clone <repo>
+cd ФинПлан
+git remote add upstream <URL общего боевого репозитория>   # работаем в main форка
+cp .env.example .env                                        # заполнить креды 1С/mcp-БД (не коммитить)
+# docker-compose.dev.yml и команда прогона появятся после /speckit-plan этапа 1
+# запуск прогона (batch):   docker compose -f docker-compose.dev.yml run --rm app <команда>
 ```
-cd existing_repo
-git remote add origin http://gitlab.karatov.co/eslavyaninov/finplan.git
-git branch -M main
-git push -uf origin main
-```
 
-## Integrate with your tools
+> `docker-compose.dev.yml`, `Dockerfile` и точная команда прогона создаются на этапе 1 после выбора
+> стека (`/speckit-plan`). До этого репозиторий — каркас процесса (docs/ai/templates/скилы/агенты/хуки).
 
-* [Set up project integrations](http://gitlab.karatov.co/eslavyaninov/finplan/-/settings/integrations)
+## Как вести разработку — «Спецификация → План → Разработка»
 
-## Collaborate with your team
+Жёсткий порядок; без spec и plan кодинг не начинается.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+1. Синхронизировать форк: `git fetch upstream && git merge upstream/main`; работать в `main` форка.
+2. **Спецификация:** `/speckit-specify «...»` → `specs/NNN-*/spec.md`.
+3. `/speckit-clarify` — до 5 уточняющих вопросов; ответы дописываются в spec.
+4. **План:** `/speckit-plan` → `plan.md` + `research.md` (Phase 0 — дедупликация через Service Catalog /
+   GitLab MCP, см. `docs/process/service-discovery.md`).
+5. `/speckit-tasks` — задачи; по каждой `/gitlab-issue`.
+6. **Разработка:** `/speckit-implement` — код только в `src/`.
+7. `/speckit-git-commit` — коммит с трассировкой `REQ → код → тест`.
 
-## Test and Deploy
+Гейты перед MR: `/speckit-analyze`, `/speckit-verify` (→ `verifier`), `/speckit-review` (→ `code-reviewer`);
+для расчётных этапов (6–8) — `formula-verifier` на golden-master. Детали — `CLAUDE.md`.
 
-Use the built-in continuous integration in GitLab.
+## Как отправить MR
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+Мерджим `origin/main → upstream/main` **при обновлении версии**, после гейтов. Шаблон —
+`templates/merge-request-template.md`, чек-лист — `templates/review-checklist.md`, готовность —
+`templates/project-readiness.md`. После push в `origin`: **«Создайте запрос на слияние (форк →
+upstream) и дождитесь проверки архитектора.»** MR-пайплайн прогоняет `check`/`test`; прод-прогон —
+отдельный шаг из upstream `main`.
 
-***
+## Модель работы (два контура)
 
-# Editing this README
+`origin` = личный форк (работаем в `main`), `upstream` = общий боевой. Значимое → upstream через MR при
+обновлении версии; upstream `main` защищён; CI форка не деплоит (`.fork_guard`). Полная схема —
+`docs/process/gitlab-repositories-and-deploy.md`.
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+## Где что лежит
 
-## Suggestions for a good README
+- `docs/` — процесс, профили, роадмап, архитектурный brief (`docs/00-index.md` — карта).
+- `ai/` — правила для модели (ограничения, самопроверка, формат ответа, эскалация).
+- `templates/` — шаблоны задач, планов, MR, релиза, памятка по агентам.
+- `src/` — исходники (появляются после `/speckit-plan`); `tests/` — тесты, отдельно от `src/`.
+- `.claude/skills/` — скилы, `.claude/agents/` — субагенты, `.claude/hooks/` — хуки; `.claude/settings.json` — подключение хуков.
+- `.specify/` — spec-kit; `specs/` — спецификации (создаётся при `/speckit-specify`).
+- `Выборка.sql` / `Выборка.sel` — входная выборка 1С (T-SQL / BI-формат); `.mcp.json` — конфиг MCP `mssql`.
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+## Главное правило безопасности
 
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+Секреты (1С, mcp-БД) не коммитятся — только env / CI variables (энфорсит хук `secret-scan`).
+Прод-прогон самостоятельно не запускать. Настройки MCP не менять — их задаёт корпоративный архитектор ПО.

@@ -1,0 +1,116 @@
+# CI для ФинПлан — batch/ETL (НЕ HTTP-сервис).
+# Контур: внутренний co-located runner (тег int_service). Без Container Registry, DinD и SSH.
+# «Деплой» = batch-прогон: выгрузка из 1С -> трансформация -> Excel -> запись в mcp-БД.
+#
+# check/test — РЕАЛЬНЫЕ и БЛОКИРУЮЩИЕ (без allow_failure). Пока стек не зафиксирован на /speckit-plan,
+# они fail-fast с подсказкой, что именно нужно подключить — так пайплайн честно красный до реальных проверок.
+#
+# Обязательные CI/CD Variables (Settings -> CI/CD -> Variables, Protected/Masked):
+#   MSSQL_HOST, MSSQL_USER, MSSQL_PASSWORD, MSSQL_DATABASE  — mcp-БД (MS SQL)
+#   ONEC_*                                                  — подключение к 1С (имена уточнить на /speckit-plan)
+#   REPORT_OUTPUT_DIR (нео​бяз.)                             — каталог Excel-отчёта
+# Секреты в репозитории не хранятся (энфорсит хук secret-scan).
+
+stages:
+  - check
+  - test
+  - run_batch
+  - observe
+
+default:
+  tags:
+    - int_service
+
+# Guard: host-мутирующие job'ы (run_batch/observe) идут ТОЛЬКО в upstream-проекте (namespace орг-группы).
+# На личных форках (personal namespace) — пропускаются: форк не запускает прогон на общем раннере/проде.
+# TODO: подставить namespace орг-группы upstream (gitlab.karatov.co/<group>).
+.fork_guard: &fork_guard
+  if: '$CI_PROJECT_NAMESPACE != "CHANGE_ME_UPSTREAM_NAMESPACE"'
+  when: never
+
+# ─────────────────────────────────────────────────────────────────────────────
+# check: линтеры / статический анализ / проверка SQL. Блокирующий.
+# ─────────────────────────────────────────────────────────────────────────────
+check:
+  stage: check
+  script:
+    - |
+      # TODO(/speckit-plan этап 1): заменить на реальные проверки выбранного стека
+      # (например: ruff check src, mypy src, sqlfluff lint Выборка.sql).
+      if [ -x scripts/ci/check.sh ]; then
+        scripts/ci/check.sh
+      else
+        echo "check не подключён: создайте scripts/ci/check.sh (линт/типы/SQL) на /speckit-plan." >&2
+        exit 1
+      fi
+
+# ─────────────────────────────────────────────────────────────────────────────
+# test: модульные + интеграционные + golden-master (критичные этапы 6–8). Блокирующий.
+# ─────────────────────────────────────────────────────────────────────────────
+test:
+  stage: test
+  needs: [check]
+  script:
+    - |
+      # TODO(/speckit-plan этап 1): заменить на реальный прогон тестов
+      # (например: pytest -q, включая golden-master для расчётных этапов).
+      if [ -x scripts/ci/test.sh ]; then
+        scripts/ci/test.sh
+      else
+        echo "test не подключён: создайте scripts/ci/test.sh (unit + golden-master) на /speckit-plan." >&2
+        exit 1
+      fi
+
+# ─────────────────────────────────────────────────────────────────────────────
+# run_batch: batch-прогон ETL. Только в upstream. По расписанию (CI schedule) или вручную из main.
+# ─────────────────────────────────────────────────────────────────────────────
+run_batch:
+  stage: run_batch
+  needs: [test]
+  rules:
+    - *fork_guard
+    # По расписанию (Settings -> CI/CD -> Schedules), ветка main:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == "main"'
+      when: on_success
+    # Ручной запуск из main:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+    - when: never
+  script:
+    - |
+      # Fail-fast по обязательным кредам до прогона.
+      for v in MSSQL_HOST MSSQL_USER MSSQL_PASSWORD MSSQL_DATABASE; do
+        eval "val=\$$v"
+        if [ -z "$val" ]; then echo "$v не задан. Settings -> CI/CD -> Variables (Protected/Masked)." >&2; exit 1; fi
+      done
+      # TODO(/speckit-plan этап 1): реальный прогон выгрузки/трансформации/записи.
+      if [ -x scripts/ci/run-batch.sh ]; then
+        scripts/ci/run-batch.sh
+      else
+        echo "run_batch не подключён: создайте scripts/ci/run-batch.sh (1С -> Excel -> mcp-БД) на /speckit-plan." >&2
+        exit 1
+      fi
+  artifacts:
+    when: always
+    paths:
+      - output/
+    expire_in: 30 days
+
+# ─────────────────────────────────────────────────────────────────────────────
+# observe: пост-прогонная сверка (число строк/контрольные суммы; для этапов 6–8 — vs golden-master).
+# ─────────────────────────────────────────────────────────────────────────────
+observe:
+  stage: observe
+  needs: [run_batch]
+  rules:
+    - *fork_guard
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_success
+    - when: never
+  script:
+    - |
+      if [ -x scripts/ci/observe.sh ]; then
+        scripts/ci/observe.sh
+      else
+        echo "observe не подключён (опционально): scripts/ci/observe.sh — сверка результата прогона."
+      fi

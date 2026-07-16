@@ -1,0 +1,206 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 880 760" font-family="-apple-system, 'Segoe UI', Roboto, sans-serif" role="img">
+  <title>Архитектура развёртывания сервисов</title>
+  <desc>Схема развёртывания: разработчик открывает MR из форка в main, GitLab CI собирает образ и пушит в registry, production-сервер пуллит образ через manual job из main, Traefik в общей docker-сети маршрутизирует HTTPS-трафик пользователей по hostname к контейнерам сервисов.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M2 1 L8 5 L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <style>
+    .title    { font-size: 14px; font-weight: 600; }
+    .subtitle { font-size: 12px; font-weight: 400; }
+    .label    { font-size: 11px; font-weight: 400; fill: #5F5E5A; font-style: italic; }
+
+    .gray-fill   { fill: #F1EFE8; stroke: #5F5E5A; }
+    .gray-text   { fill: #2C2C2A; }
+    .gray-sub    { fill: #5F5E5A; }
+
+    .purple-fill { fill: #EEEDFE; stroke: #534AB7; }
+    .purple-text { fill: #26215C; }
+    .purple-sub  { fill: #534AB7; }
+
+    .teal-fill   { fill: #E1F5EE; stroke: #0F6E56; }
+    .teal-text   { fill: #04342C; }
+    .teal-sub    { fill: #0F6E56; }
+
+    .blue-fill   { fill: #E6F1FB; stroke: #185FA5; }
+    .blue-text   { fill: #042C53; }
+    .blue-sub    { fill: #185FA5; }
+
+    .arrow-line  { stroke: #5F5E5A; stroke-width: 1.5; fill: none; }
+    .dashed      { stroke-dasharray: 5 4; }
+    .container   { fill: none; stroke-dasharray: 6 4; stroke-width: 1; }
+
+    .group-bg    { fill: #FAF9F4; stroke: #B4B2A9; stroke-width: 0.5; }
+  </style>
+
+  <!-- ===== ЗАГОЛОВОК ===== -->
+  <text x="440" y="32" text-anchor="middle" font-size="18" font-weight="600" fill="#2C2C2A">
+    Архитектура развёртывания сервисов
+  </text>
+
+  <!-- ===== СЛОЙ 1: РАЗРАБОТЧИК → GITLAB ===== -->
+  <g>
+    <rect x="60" y="60" width="180" height="60" rx="8" class="gray-fill" stroke-width="1"/>
+    <text x="150" y="86" text-anchor="middle" class="title gray-text">Разработчик</text>
+    <text x="150" y="106" text-anchor="middle" class="subtitle gray-sub">push в форк, MR в upstream</text>
+  </g>
+
+  <line x1="240" y1="90" x2="318" y2="90" class="arrow-line" marker-end="url(#arrow)"/>
+  <text x="279" y="82" text-anchor="middle" class="label">merge</text>
+
+  <g>
+    <rect x="320" y="60" width="240" height="60" rx="8" class="purple-fill" stroke-width="1"/>
+    <text x="440" y="86" text-anchor="middle" class="title purple-text">GitLab репозиторий</text>
+    <text x="440" y="106" text-anchor="middle" class="subtitle purple-sub">protected ветка main (upstream)</text>
+  </g>
+
+  <line x1="440" y1="120" x2="440" y2="148" class="arrow-line" marker-end="url(#arrow)"/>
+  <text x="490" y="138" text-anchor="middle" class="label">trigger</text>
+
+  <!-- ===== СЛОЙ 2: GITLAB CI/CD PIPELINE ===== -->
+  <g>
+    <rect x="40" y="152" width="800" height="170" rx="12" class="group-bg"/>
+    <text x="60" y="178" class="title gray-text">GitLab CI/CD pipeline</text>
+    <text x="222" y="178" class="subtitle gray-sub">срабатывает на MR (форк→upstream) и merge в main</text>
+  </g>
+
+  <!-- Stage 1: Build -->
+  <g>
+    <rect x="65" y="200" width="220" height="90" rx="8" class="purple-fill" stroke-width="1"/>
+    <text x="175" y="226" text-anchor="middle" class="title purple-text">1. Сборка образа</text>
+    <text x="175" y="248" text-anchor="middle" class="subtitle purple-sub">docker build,</text>
+    <text x="175" y="266" text-anchor="middle" class="subtitle purple-sub">прогон тестов и линтера</text>
+  </g>
+
+  <line x1="285" y1="245" x2="313" y2="245" class="arrow-line" marker-end="url(#arrow)"/>
+
+  <!-- Stage 2: Push -->
+  <g>
+    <rect x="315" y="200" width="220" height="90" rx="8" class="purple-fill" stroke-width="1"/>
+    <text x="425" y="226" text-anchor="middle" class="title purple-text">2. Push в registry</text>
+    <text x="425" y="248" text-anchor="middle" class="subtitle purple-sub">тег = SHA коммита</text>
+    <text x="425" y="266" text-anchor="middle" class="subtitle purple-sub">+ latest</text>
+  </g>
+
+  <line x1="535" y1="245" x2="563" y2="245" class="arrow-line" marker-end="url(#arrow)"/>
+
+  <!-- Stage 3: Deploy -->
+  <g>
+    <rect x="565" y="200" width="240" height="90" rx="8" class="purple-fill" stroke-width="1"/>
+    <text x="685" y="226" text-anchor="middle" class="title purple-text">3. SSH-деплой</text>
+    <text x="685" y="248" text-anchor="middle" class="subtitle purple-sub">docker compose pull,</text>
+    <text x="685" y="266" text-anchor="middle" class="subtitle purple-sub">docker compose up -d</text>
+  </g>
+
+  <!-- Связь Push → Registry -->
+  <line x1="425" y1="290" x2="425" y2="338" class="arrow-line" marker-end="url(#arrow)"/>
+
+  <!-- ===== СЛОЙ 3: REGISTRY ===== -->
+  <g>
+    <rect x="240" y="340" width="370" height="64" rx="8" class="purple-fill" stroke-width="1"/>
+    <text x="425" y="366" text-anchor="middle" class="title purple-text">GitLab Container Registry</text>
+    <text x="425" y="386" text-anchor="middle" class="subtitle purple-sub">хранилище docker-образов всех сервисов</text>
+  </g>
+
+  <!-- ===== СВЯЗИ К PRODUCTION ===== -->
+  <!-- SSH деплой → production -->
+  <path d="M 685 290 L 685 430 L 480 430 L 480 458" class="arrow-line" marker-end="url(#arrow)"/>
+  <text x="700" y="364" class="label">ssh + compose</text>
+
+  <!-- Registry → production (docker pull) -->
+  <path d="M 320 404 L 320 458" class="arrow-line dashed" marker-end="url(#arrow)"/>
+  <text x="248" y="436" class="label">docker pull</text>
+
+  <!-- ===== СЛОЙ 4: PRODUCTION SERVER ===== -->
+  <g>
+    <rect x="40" y="460" width="700" height="280" rx="14" class="teal-fill" stroke-width="1"/>
+    <text x="60" y="486" class="title teal-text">Production сервер</text>
+    <text x="220" y="486" class="subtitle teal-sub">Docker host • публикуются только порты 80 / 443 хоста</text>
+  </g>
+
+  <!-- ===== DOCKER NETWORK: WEB ===== -->
+  <g>
+    <rect x="60" y="500" width="660" height="222" rx="10" class="teal-fill container"/>
+    <text x="80" y="520" class="subtitle teal-sub" font-style="italic">Docker network: web (внутренняя)</text>
+  </g>
+
+  <!-- TRAEFIK -->
+  <g>
+    <rect x="200" y="538" width="320" height="64" rx="8" class="teal-fill" stroke-width="2"/>
+    <text x="360" y="564" text-anchor="middle" class="title teal-text">Traefik (reverse proxy)</text>
+    <text x="360" y="584" text-anchor="middle" class="subtitle teal-sub">маршрутизация по hostname + Let's Encrypt</text>
+  </g>
+
+  <!-- USERS -->
+  <g>
+    <rect x="600" y="538" width="120" height="64" rx="8" class="gray-fill" stroke-width="1"/>
+    <text x="660" y="564" text-anchor="middle" class="title gray-text">Пользователи</text>
+    <text x="660" y="584" text-anchor="middle" class="subtitle gray-sub">https</text>
+  </g>
+
+  <!-- USERS → TRAEFIK -->
+  <line x1="600" y1="570" x2="523" y2="570" class="arrow-line" marker-end="url(#arrow)"/>
+
+  <!-- TRAEFIK → SERVICES -->
+  <line x1="280" y1="602" x2="180" y2="638" class="arrow-line" marker-end="url(#arrow)"/>
+  <line x1="360" y1="602" x2="360" y2="638" class="arrow-line" marker-end="url(#arrow)"/>
+  <line x1="440" y1="602" x2="540" y2="638" class="arrow-line" marker-end="url(#arrow)"/>
+
+  <!-- SERVICE A -->
+  <g>
+    <rect x="100" y="640" width="160" height="72" rx="8" class="blue-fill" stroke-width="1"/>
+    <text x="180" y="664" text-anchor="middle" class="title blue-text">Сервис A</text>
+    <text x="180" y="682" text-anchor="middle" class="subtitle blue-sub">react SPA (nginx)</text>
+    <text x="180" y="700" text-anchor="middle" class="subtitle blue-sub">app-a.company.local</text>
+  </g>
+
+  <!-- SERVICE B -->
+  <g>
+    <rect x="280" y="640" width="160" height="72" rx="8" class="blue-fill" stroke-width="1"/>
+    <text x="360" y="664" text-anchor="middle" class="title blue-text">Сервис B</text>
+    <text x="360" y="682" text-anchor="middle" class="subtitle blue-sub">react SPA (nginx)</text>
+    <text x="360" y="700" text-anchor="middle" class="subtitle blue-sub">app-b.company.local</text>
+  </g>
+
+  <!-- SERVICE C -->
+  <g>
+    <rect x="460" y="640" width="160" height="72" rx="8" class="blue-fill" stroke-width="1"/>
+    <text x="540" y="664" text-anchor="middle" class="title blue-text">Сервис C</text>
+    <text x="540" y="682" text-anchor="middle" class="subtitle blue-sub">python API (FastAPI)</text>
+    <text x="540" y="700" text-anchor="middle" class="subtitle blue-sub">api.company.local</text>
+  </g>
+
+  <!-- ===== ЛЕГЕНДА (правая колонка) ===== -->
+  <g transform="translate(760, 460)">
+    <rect x="0" y="0" width="100" height="280" rx="8" class="group-bg"/>
+    <text x="50" y="22" text-anchor="middle" class="title gray-text">Легенда</text>
+
+    <rect x="12" y="38" width="20" height="14" rx="3" class="purple-fill" stroke-width="1"/>
+    <text x="38" y="49" class="subtitle gray-text">CI/CD</text>
+
+    <rect x="12" y="62" width="20" height="14" rx="3" class="teal-fill" stroke-width="1"/>
+    <text x="38" y="73" class="subtitle gray-text">Инфра</text>
+
+    <rect x="12" y="86" width="20" height="14" rx="3" class="blue-fill" stroke-width="1"/>
+    <text x="38" y="97" class="subtitle gray-text">Сервис</text>
+
+    <rect x="12" y="110" width="20" height="14" rx="3" class="gray-fill" stroke-width="1"/>
+    <text x="38" y="121" class="subtitle gray-text">Внешн.</text>
+
+    <line x1="12" y1="148" x2="40" y2="148" class="arrow-line"/>
+    <text x="48" y="152" class="subtitle gray-text">action</text>
+
+    <line x1="12" y1="170" x2="40" y2="170" class="arrow-line dashed"/>
+    <text x="48" y="174" class="subtitle gray-text">pull</text>
+
+    <text x="12" y="206" class="label" font-style="normal" font-weight="600" fill="#2C2C2A">Ключ:</text>
+    <text x="12" y="224" class="label">сервисы не</text>
+    <text x="12" y="238" class="label">публикуют</text>
+    <text x="12" y="252" class="label">портов на</text>
+    <text x="12" y="266" class="label">хост напрямую</text>
+  </g>
+
+</svg>

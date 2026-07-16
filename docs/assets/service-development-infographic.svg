@@ -1,0 +1,207 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 1280 920" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" role="img">
+  <title>Путь разработки, деплоя и вспомогательных сервисов</title>
+  <desc>Бизнес-схема показывает кто и что делает при создании сервиса: сотрудник формулирует задачу, ИИ Архитектор согласует заявку, определяет production-площадку и проверяет MR, ИИ-агент готовит репозиторий и код, GitLab выполняет CI/CD, production-сервер запускает Docker Compose за Traefik, а вспомогательные сервисы дают агенту и архитектору доступ к GitLab, каталогу сервисов и наблюдаемости.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#6b7280"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+  <style>
+    .bg { fill: #fbfaf6; }
+    .panel { fill: #ffffff; stroke: #e5e7eb; stroke-width: 1.2; }
+    .title { font-size: 28px; font-weight: 700; fill: #111827; }
+    .lead { font-size: 15px; fill: #4b5563; }
+    .section { font-size: 17px; font-weight: 700; fill: #111827; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: .2px; }
+    .box { rx: 16; stroke-width: 1.4; }
+    .box-title { font-size: 14px; font-weight: 700; }
+    .box-text { font-size: 11.5px; fill: #4b5563; }
+    .small { font-size: 10.5px; fill: #6b7280; }
+    .note { font-size: 12px; fill: #374151; }
+    .arrow { fill: none; stroke: #6b7280; stroke-width: 2; marker-end: url(#arrow); }
+    .arrow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrow-blue); }
+    .dashed { fill: none; stroke: #9ca3af; stroke-width: 1.6; stroke-dasharray: 6 5; marker-end: url(#arrow); }
+    .blue { fill: #e8f1ff; stroke: #2563eb; }
+    .blue-t { fill: #1d4ed8; }
+    .green { fill: #e8f8ef; stroke: #16a34a; }
+    .green-t { fill: #15803d; }
+    .amber { fill: #fff3d6; stroke: #d97706; }
+    .amber-t { fill: #b45309; }
+    .purple { fill: #f0eaff; stroke: #7c3aed; }
+    .purple-t { fill: #6d28d9; }
+    .red { fill: #ffecec; stroke: #dc2626; }
+    .red-t { fill: #b91c1c; }
+    .gray { fill: #f3f4f6; stroke: #6b7280; }
+    .gray-t { fill: #374151; }
+    .mcp { fill: #e0f7fa; stroke: #0891b2; }
+    .mcp-t { fill: #0e7490; }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="1280" height="920"/>
+  <text class="title" x="640" y="42" text-anchor="middle">Как создаётся, запускается и контролируется сервис</text>
+  <text class="lead" x="640" y="68" text-anchor="middle">Кто отвечает за каждый шаг: от рабочего места и GitLab до production и вспомогательных сервисов</text>
+
+  <rect class="panel" x="30" y="94" width="1220" height="402" rx="24"/>
+  <text class="section" x="56" y="126">1. Основной поток работ</text>
+
+  <rect class="box blue" x="56" y="150" width="170" height="86"/>
+  <text class="role blue-t" x="72" y="171">СОТРУДНИК / ЗАКАЗЧИК</text>
+  <text class="box-title blue-t" x="72" y="193">Формулирует цель</text>
+  <text class="box-text" x="72" y="212">заявка, ценность</text>
+  <text class="box-text" x="72" y="229">критерии успеха</text>
+
+  <rect class="box blue" x="270" y="150" width="170" height="86"/>
+  <text class="role blue-t" x="286" y="171">ИИ АРХИТЕКТОР</text>
+  <text class="box-title blue-t" x="286" y="193">Согласует заявку</text>
+  <text class="box-text" x="286" y="212">определяет прод площадку</text>
+  <text class="box-text" x="286" y="229">и детали разработки</text>
+
+  <rect class="box green" x="484" y="150" width="170" height="86"/>
+  <text class="role green-t" x="500" y="171">СОТРУДНИК / ЗАКАЗЧИК</text>
+  <text class="box-title green-t" x="500" y="193">Настройка ПК</text>
+  <text class="box-text" x="500" y="212">Git, Docker, VSCode</text>
+  <text class="box-text" x="500" y="229">Codex / Claude Code</text>
+
+  <rect class="box green" x="698" y="150" width="170" height="86"/>
+  <text class="role green-t" x="714" y="171">СОТРУДНИК / ЗАКАЗЧИК</text>
+  <text class="box-title green-t" x="714" y="193">Создаёт репозиторий</text>
+  <text class="box-text" x="714" y="212">подготовка</text>
+  <text class="box-text" x="714" y="229">по текущим шаблонам</text>
+
+  <rect class="box amber" x="912" y="150" width="170" height="86"/>
+  <text class="role amber-t" x="928" y="171">СОТРУДНИК / ЗАКАЗЧИК</text>
+  <text class="box-title amber-t" x="928" y="193">Описывает сервис</text>
+  <text class="box-text" x="928" y="212">SDD, README</text>
+  <text class="box-text" x="928" y="229">service-catalog-entry.yml</text>
+
+  <rect class="box amber" x="56" y="298" width="170" height="86"/>
+  <text class="role amber-t" x="72" y="319">СОТРУДНИК / ЗАКАЗЧИК</text>
+  <text class="box-title amber-t" x="72" y="341">Делает MR</text>
+  <text class="box-text" x="72" y="360">на ревью</text>
+  <text class="box-text" x="72" y="377">в protected prod</text>
+
+  <rect class="box amber" x="270" y="298" width="170" height="86"/>
+  <text class="role amber-t" x="286" y="319">ИИ АРХИТЕКТОР</text>
+  <text class="box-title amber-t" x="286" y="341">Проверяет MR</text>
+  <text class="box-text" x="286" y="360">требования, риски</text>
+  <text class="box-text" x="286" y="377">Definition of Done</text>
+
+  <rect class="box purple" x="484" y="298" width="170" height="86"/>
+  <text class="role purple-t" x="500" y="319">GITLAB CI/CD</text>
+  <text class="box-title purple-t" x="500" y="341">Собирает образ</text>
+  <text class="box-text" x="500" y="360">линтеры, тесты</text>
+  <text class="box-text" x="500" y="377">push в registry</text>
+
+  <rect class="box red" x="698" y="298" width="170" height="86"/>
+  <text class="role red-t" x="714" y="319">GITLAB CI/CD</text>
+  <text class="box-title red-t" x="714" y="341">Деплоит по SSH</text>
+  <text class="box-text" x="714" y="360">scp compose</text>
+  <text class="box-text" x="714" y="377">pull + up -d</text>
+
+  <rect class="box red" x="912" y="298" width="170" height="86"/>
+  <text class="role red-t" x="928" y="319">PRODUCTION + TRAEFIK</text>
+  <text class="box-title red-t" x="928" y="341">Запускает сервис</text>
+  <text class="box-text" x="928" y="360">Docker Compose, сеть web</text>
+  <text class="box-text" x="928" y="377">HTTPS hostname</text>
+
+  <rect class="box gray" x="1112" y="224" width="112" height="86"/>
+  <text class="role gray-t" x="1126" y="245">ПОЛЬЗОВАТЕЛИ</text>
+  <text class="box-title gray-t" x="1126" y="267">Работают</text>
+  <text class="box-text" x="1126" y="286">через URL</text>
+  <text class="box-text" x="1126" y="303">сервиса</text>
+
+  <path class="arrow" d="M226 193 H270"/>
+  <path class="arrow" d="M440 193 H484"/>
+  <path class="arrow" d="M654 193 H698"/>
+  <path class="arrow" d="M868 193 H912"/>
+  <path class="arrow" d="M997 236 C997 270, 141 260, 141 298"/>
+  <path class="arrow" d="M226 341 H270"/>
+  <path class="arrow" d="M440 341 H484"/>
+  <path class="arrow" d="M654 341 H698"/>
+  <path class="arrow" d="M868 341 H912"/>
+  <path class="arrow" d="M1082 341 C1100 341, 1100 267, 1112 267"/>
+
+  <rect class="box gray" x="56" y="420" width="1168" height="48"/>
+  <text class="note" x="76" y="441">Ключевое правило: после согласования ИИ Архитектором фиксируются прод площадка, детали разработки и критерии проверки.</text>
+  <text class="small" x="76" y="459">Сервис не публикует порты на хост; внешний вход только через Traefik. Секреты — только через CI variables, SOPS или Vault.</text>
+
+  <rect class="panel" x="30" y="522" width="590" height="338" rx="24"/>
+  <text class="section" x="56" y="554">2. Кто за что отвечает</text>
+
+  <rect class="box blue" x="56" y="580" width="250" height="52"/>
+  <text class="box-title blue-t" x="74" y="602">Сотрудник / владелец продукта</text>
+  <text class="box-text" x="74" y="620">цель, приоритет, приёмка, бизнес-эффект</text>
+
+  <rect class="box green" x="334" y="580" width="250" height="52"/>
+  <text class="box-title green-t" x="352" y="602">ИИ Архитектор</text>
+  <text class="box-text" x="352" y="620">прод площадка, детали, проверка MR</text>
+
+  <rect class="box green" x="56" y="650" width="250" height="52"/>
+  <text class="box-title green-t" x="74" y="672">ИИ-агент разработки</text>
+  <text class="box-text" x="74" y="690">готовит файлы, скиллы и инструкции агента</text>
+
+  <rect class="box amber" x="334" y="650" width="250" height="52"/>
+  <text class="box-title amber-t" x="352" y="672">Сотрудник / заказчик</text>
+  <text class="box-text" x="352" y="690">цель, приоритет, приёмка, бизнес-контекст</text>
+
+  <rect class="box purple" x="56" y="720" width="250" height="52"/>
+  <text class="box-title purple-t" x="74" y="742">GitLab CI/CD</text>
+  <text class="box-text" x="74" y="760">автоматически собирает, тестирует и деплоит</text>
+
+  <rect class="box red" x="334" y="720" width="250" height="52"/>
+  <text class="box-title red-t" x="352" y="742">Корпоративный архитектор ПО</text>
+  <text class="box-text" x="352" y="760">вспомогательные сервисы и общая наблюдаемость</text>
+
+  <rect class="box gray" x="56" y="790" width="528" height="44"/>
+  <text class="box-title gray-t" x="74" y="813">Эксплуатация</text>
+  <text class="box-text" x="174" y="813">следит за health, логами, метриками, инцидентами и rollback</text>
+
+  <rect class="panel" x="660" y="522" width="590" height="338" rx="24"/>
+  <text class="section" x="686" y="554">3. Вспомогательные сервисы</text>
+
+  <rect class="box gray" x="686" y="580" width="160" height="58"/>
+  <text class="box-title gray-t" x="704" y="604">GitLab</text>
+  <text class="box-text" x="704" y="622">repos, MR, CI logs</text>
+
+  <rect class="box mcp" x="882" y="580" width="160" height="58"/>
+  <text class="box-title mcp-t" x="900" y="604">GitLab MCP</text>
+  <text class="box-text" x="900" y="622">read/write по правам</text>
+
+  <rect class="box green" x="1078" y="580" width="140" height="58"/>
+  <text class="box-title green-t" x="1094" y="604">ИИ-агент</text>
+  <text class="box-text" x="1094" y="622">понимает repo</text>
+
+  <rect class="box gray" x="686" y="664" width="160" height="58"/>
+  <text class="box-title gray-t" x="704" y="688">service catalog</text>
+  <text class="box-text" x="704" y="706">цели, ценность, API</text>
+
+  <rect class="box mcp" x="882" y="664" width="160" height="58"/>
+  <text class="box-title mcp-t" x="900" y="688">Catalog MCP</text>
+  <text class="box-text" x="900" y="706">поиск сервисов</text>
+
+  <rect class="box gray" x="686" y="748" width="160" height="58"/>
+  <text class="box-title gray-t" x="704" y="772">Grafana / Loki</text>
+  <text class="box-text" x="704" y="790">логи, метрики, алерты</text>
+
+  <rect class="box mcp" x="882" y="748" width="160" height="58"/>
+  <text class="box-title mcp-t" x="900" y="772">Observability MCP</text>
+  <text class="box-text" x="900" y="790">read-only статусы</text>
+
+  <rect class="box purple" x="1078" y="706" width="140" height="58"/>
+  <text class="box-title purple-t" x="1094" y="730">Архитектор</text>
+  <text class="box-text" x="1094" y="748">настройка MCP</text>
+
+  <path class="arrow-blue" d="M846 609 H882"/>
+  <path class="arrow-blue" d="M1042 609 H1078"/>
+  <path class="arrow-blue" d="M846 693 H882"/>
+  <path class="arrow-blue" d="M1042 693 C1060 693, 1060 719, 1078 719"/>
+  <path class="arrow-blue" d="M766 664 C790 500, 930 420, 997 236"/>
+  <path class="arrow-blue" d="M846 777 H882"/>
+  <path class="arrow-blue" d="M1042 777 C1060 777, 1060 751, 1078 751"/>
+  <path class="dashed" d="M783 384 C783 455, 760 500, 760 580"/>
+  <text class="small" x="700" y="840">Вспомогательные сервисы не являются частью каждого сервиса. Их конфигурация находится в зоне ответственности корпоративного архитектора ПО.</text>
+  <text class="small" x="700" y="856">Через них агент получает контекст проекта, список сервисов, бизнес-ценность, статусы и сигналы наблюдаемости.</text>
+</svg>

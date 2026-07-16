@@ -1,0 +1,86 @@
+# Запись каталога сервисов для проекта ФинПлан.
+# Service Catalog MCP на сервере компании периодически обходит GitLab, читает этот файл
+# и строит общий индекс. Правила — docs/process/service-discovery.md.
+
+id: finplan
+
+name: "ФинПлан"
+
+description: >
+  Комплексный отчёт по планированию производства и остатков ювелирного предприятия
+  по данным 1С с частичной синхронизацией данных в mcp-БД. Batch/ETL, не HTTP-сервис.
+
+business_value: >
+  Единый источник для планирования запуска производства и контроля остатков: заменяет
+  ручную сборку отчёта из 1С, сокращает время планирования и снижает риск ошибок
+  в расчёте плановых остатков и целевых уровней.
+
+audience:
+  - "планово-экономический отдел / финансовое планирование"
+  - "производственное планирование ювелирного предприятия"
+
+use_cases:
+  - "получить отчёт по планированию запуска производства (произв. планы + заявки)"
+  - "видеть фактические и плановые остатки и продажи"
+  - "контролировать заявки/запуск относительно целевых уровней остатков"
+
+functional_scope:
+  - "выгрузка и сверка данных из 1С для отчёта по запуску"
+  - "трансформация выгрузки в отчёт по планированию запуска (Excel)"
+  - "расчёт плановых остатков (план продаж + прогноз + плановый запуск)"
+  - "синхронизация части данных в mcp-БД"
+
+out_of_scope:
+  - "ведение первичных данных 1С (source of truth — 1С)"
+  - "онлайн-API / веб-интерфейс (это batch/ETL отчёт)"
+  - "управление производством и запуском (только планирование/контроль)"
+
+status: planned
+
+owner: "eslavyaninov"   # TODO: подтвердить владельца/команду
+
+repository: "TODO://вставить-URL-репозитория-в-GitLab"   # TODO: GitLab repository URL
+
+spec: ""          # TODO: появится после /speckit-specify этапа 1 (specs/001-*/spec.md)
+api_contract: ""  # нет API-контракта (batch/ETL)
+
+environments:
+  test: ""        # int_service (тестовый прогон); URL нет — batch
+  prod: ""        # int_service (по расписанию); URL нет — batch
+
+capabilities:
+  - "finance.production-plan.report"
+  - "finance.stock.report"
+  - "finance.stock.control"
+
+consumers: []     # TODO: уточнить потребителей отчёта
+
+dependencies:
+  - service_id: "1c"
+    capability: "1c.production-plan.export"   # черновая нормализация; уточнить на /speckit-plan
+  - service_id: "mssql-mcp"
+    capability: "mssql.data.read-write"
+
+keywords:
+  - "финплан"
+  - "планирование производства"
+  - "остатки"
+  - "запуск производства"
+  - "ювелирное"
+  - "1С"
+  - "finance planning"
+  - "production plan"
+  - "stock control"
+
+tags:
+  domain: "finance"
+  type: "integration"
+  stack: "tbd"     # фиксируется после /speckit-plan (вероятно python)
+
+contacts:
+  chat: ""
+  email: "eslavyaninov@jeroomjewelry.kz"
+
+meta:
+  registered_at: "2026-07-16"
+  last_reviewed_at: "2026-07-16"
