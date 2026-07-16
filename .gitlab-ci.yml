@@ -2,8 +2,10 @@
 # Контур: внутренний co-located runner (тег int_service). Без Container Registry, DinD и SSH.
 # «Деплой» = batch-прогон: выгрузка из 1С -> трансформация -> Excel -> запись в mcp-БД.
 #
-# check/test — РЕАЛЬНЫЕ и БЛОКИРУЮЩИЕ (без allow_failure). Пока стек не зафиксирован на /speckit-plan,
-# они fail-fast с подсказкой, что именно нужно подключить — так пайплайн честно красный до реальных проверок.
+# check/test гейтируются наличием scripts/ci/check.sh / test.sh (rules: exists). До /speckit-plan
+# (стек не выбран) файлов нет → job'ы скипаются, пайплайн зелёный; job `greenfield` держит его непустым.
+# Как только скрипты появятся на /speckit-plan — check/test становятся РЕАЛЬНЫМИ и БЛОКИРУЮЩИМИ
+# (без allow_failure). Обоснование — раздел «Гринфилд» в docs/process/testing-baseline.md.
 #
 # Обязательные CI/CD Variables (Settings -> CI/CD -> Variables, Protected/Masked):
 #   MSSQL_HOST, MSSQL_USER, MSSQL_PASSWORD, MSSQL_DATABASE  — mcp-БД (MS SQL)
@@ -29,44 +31,54 @@ default:
   when: never
 
 # ─────────────────────────────────────────────────────────────────────────────
-# check: линтеры / статический анализ / проверка SQL. Блокирующий.
+# check: линтеры / статический анализ / проверка SQL. Блокирующий — активируется, когда на
+# /speckit-plan появится scripts/ci/check.sh (напр. ruff/mypy/sqlfluff). Нет файла → job скипается.
 # ─────────────────────────────────────────────────────────────────────────────
 check:
   stage: check
+  rules:
+    - exists:
+        - scripts/ci/check.sh
   script:
-    - |
-      # TODO(/speckit-plan этап 1): заменить на реальные проверки выбранного стека
-      # (например: ruff check src, mypy src, sqlfluff lint Выборка.sql).
-      if [ -x scripts/ci/check.sh ]; then
-        scripts/ci/check.sh
-      else
-        echo "check не подключён: создайте scripts/ci/check.sh (линт/типы/SQL) на /speckit-plan." >&2
-        exit 1
-      fi
+    - bash scripts/ci/check.sh
 
 # ─────────────────────────────────────────────────────────────────────────────
-# test: модульные + интеграционные + golden-master (критичные этапы 6–8). Блокирующий.
+# test: модульные + интеграционные + golden-master (критичные этапы 6–8). Блокирующий —
+# активируется, когда на /speckit-plan появится scripts/ci/test.sh. Нет файла → job скипается.
 # ─────────────────────────────────────────────────────────────────────────────
 test:
   stage: test
-  needs: [check]
+  needs:
+    - job: check
+      optional: true
+  rules:
+    - exists:
+        - scripts/ci/test.sh
   script:
-    - |
-      # TODO(/speckit-plan этап 1): заменить на реальный прогон тестов
-      # (например: pytest -q, включая golden-master для расчётных этапов).
-      if [ -x scripts/ci/test.sh ]; then
-        scripts/ci/test.sh
-      else
-        echo "test не подключён: создайте scripts/ci/test.sh (unit + golden-master) на /speckit-plan." >&2
-        exit 1
-      fi
+    - bash scripts/ci/test.sh
+
+# ─────────────────────────────────────────────────────────────────────────────
+# greenfield: держит пайплайн зелёным и непустым, пока стек не выбран (/speckit-plan) и нет
+# scripts/ci/check.sh. Исчезает автоматически, как только check.sh появится. CI-only, безвредный.
+# ─────────────────────────────────────────────────────────────────────────────
+greenfield:
+  stage: check
+  rules:
+    - exists:
+        - scripts/ci/check.sh
+      when: never
+    - when: on_success
+  script:
+    - echo "Гринфилд: стек ещё не зафиксирован (/speckit-plan). check/test подключатся автоматически при появлении scripts/ci/*.sh."
 
 # ─────────────────────────────────────────────────────────────────────────────
 # run_batch: batch-прогон ETL. Только в upstream. По расписанию (CI schedule) или вручную из main.
 # ─────────────────────────────────────────────────────────────────────────────
 run_batch:
   stage: run_batch
-  needs: [test]
+  needs:
+    - job: test
+      optional: true
   rules:
     - *fork_guard
     # По расписанию (Settings -> CI/CD -> Schedules), ветка main:
@@ -101,7 +113,9 @@ run_batch:
 # ─────────────────────────────────────────────────────────────────────────────
 observe:
   stage: observe
-  needs: [run_batch]
+  needs:
+    - job: run_batch
+      optional: true
   rules:
     - *fork_guard
     - if: '$CI_COMMIT_BRANCH == "main"'
