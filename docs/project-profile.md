@@ -43,15 +43,16 @@ _Фиксируется по результатам `speckit-plan` / `research.m
 
 _Формат `<домен>.<сущность>.<действие>`. Уточняются на `/speckit-plan`._
 
+- `finance.operational-plan.provide` — оперативный план производства в mcp-БД (source of truth; этапы 3, 7, 8)
 - `finance.production-plan.report` — отчёт по планированию запуска производства
 - `finance.stock.report` — отчёт по плановым/фактическим остаткам и продажам
 - `finance.stock.control` — контроль остатков к целевым (этап 8)
 
 ## Потребляемые возможности (capabilities_consumed)
 
-- service_id: ""            # TODO: уточнить после Phase 0 service-discovery на /speckit-plan
-  capability: ""
-  catalog_entry: ""
+- service_id: "zagruzka-planovyh-dannyh"     # TODO: подтвердить id на Phase 0 service-discovery
+  capability: "finance.plan-data.provide"    # плановые продажи/остатки/выпуск в mcp-БД
+  catalog_entry: ""                           # TODO: ссылка на запись каталога проекта-источника
 
 ## Активные скиллы для ИИ
 

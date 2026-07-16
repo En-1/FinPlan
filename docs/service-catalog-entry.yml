@@ -28,10 +28,12 @@ functional_scope:
   - "выгрузка и сверка данных из 1С для отчёта по запуску"
   - "трансформация выгрузки в отчёт по планированию запуска (Excel)"
   - "расчёт плановых остатков (план продаж + прогноз + плановый запуск)"
-  - "синхронизация части данных в mcp-БД"
+  - "запись оперативного плана производства в mcp-БД (ФинПлан — источник истины)"
+  - "контроль заявок/запуска к целевым уровням остатков"
 
 out_of_scope:
   - "ведение первичных данных 1С (source of truth — 1С)"
+  - "загрузка плановых master-data в mcp-БД (владелец — проект «Загрузка плановых данных»)"
   - "онлайн-API / веб-интерфейс (это batch/ETL отчёт)"
   - "управление производством и запуском (только планирование/контроль)"
 
@@ -48,14 +50,24 @@ environments:
   test: ""        # int_service (тестовый прогон); URL нет — batch
   prod: ""        # int_service (по расписанию); URL нет — batch
 
+# Производимые возможности (что ФинПлан предоставляет downstream-потребителям).
 capabilities:
-  - "finance.production-plan.report"
-  - "finance.stock.report"
-  - "finance.stock.control"
+  # Ключевая производимая возможность: оперативный план производства, записанный в mcp-БД.
+  # ФинПлан — ИСТОЧНИК ИСТИНЫ этого плана (конституция, принцип II). Регистрируется для downstream.
+  - "finance.operational-plan.provide"   # оперативный план производства в mcp-БД (source of truth)
+  - "finance.production-plan.report"      # отчёт по планированию запуска (Excel)
+  - "finance.stock.report"               # отчёт по плановым/фактическим остаткам и продажам
+  - "finance.stock.control"              # контроль остатков к целевым уровням
 
-consumers: []     # TODO: уточнить потребителей отчёта
+consumers: []     # TODO: уточнить downstream-потребителей capability finance.operational-plan.provide
 
 dependencies:
+  # Потребляемая master-data: плановые продажи/остатки/выпуск, загружаемые ОТДЕЛЬНЫМ проектом
+  # «Загрузка плановых данных» в mcp-БД. ФинПлан их только ЧИТАЕТ (конституция, принцип IV);
+  # предусловие для расчётных этапов 6–8 роадмапа.
+  - service_id: "zagruzka-planovyh-dannyh"   # TODO: подтвердить точный id записи в Service Catalog
+    capability: "finance.plan-data.provide"  # плановые данные (продажи/остатки/выпуск) в mcp-БД
+    catalog_entry: ""                         # TODO: ссылка на service-catalog-entry проекта-источника
   - service_id: "1c"
     capability: "1c.production-plan.export"   # черновая нормализация; уточнить на /speckit-plan
   - service_id: "mssql-mcp"
