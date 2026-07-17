@@ -69,7 +69,8 @@ greenfield:
       when: never
     - when: on_success
   script:
-    - echo "Гринфилд: стек ещё не зафиксирован (/speckit-plan). check/test подключатся автоматически при появлении scripts/ci/*.sh."
+    - |
+      echo "Гринфилд: стек ещё не зафиксирован (/speckit-plan). check/test подключатся автоматически при появлении scripts/ci/*.sh."
 
 # ─────────────────────────────────────────────────────────────────────────────
 # run_batch: batch-прогон ETL. Только в upstream. По расписанию (CI schedule) или вручную из main.
