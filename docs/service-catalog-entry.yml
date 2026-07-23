@@ -43,7 +43,7 @@ owner: "eslavyaninov"   # TODO: подтвердить владельца/ком
 
 repository: "TODO://вставить-URL-репозитория-в-GitLab"   # TODO: GitLab repository URL
 
-spec: ""          # TODO: появится после /speckit-specify этапа 1 (specs/001-*/spec.md)
+spec: "specs/001-vygruzka-i-sverka-dannyh/spec.md"   # этап 1: выгрузка и сверка данных
 api_contract: ""  # нет API-контракта (batch/ETL)
 
 environments:
@@ -87,7 +87,7 @@ keywords:
 tags:
   domain: "finance"
   type: "integration"
-  stack: "tbd"     # фиксируется после /speckit-plan (вероятно python)
+  stack: "python"  # зафиксировано на /speckit-plan этапа 1 (Python 3.12 + pyodbc/click/tenacity)
 
 contacts:
   chat: ""

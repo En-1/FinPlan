@@ -1,0 +1,113 @@
+"""Блок #Коррект — корректировки заявок (spec.md US2, FR-002).
+
+T-SQL-перевод BSL-запроса, переданного владельцем 2026-07-21 (params.md → «@Свойство ... убрать фильтр
+из блока #Коррект»): фильтр по доп.свойству `ИспользоватьДляАвторазмещения` убран, т.к. свойство не
+выгружено в BI-хранилище. Для заявок с корректировкой итоговое количество берётся из корректировки
+(актуальное состояние), а не из исходной строки заявки — см. spec.md, Edge Cases.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import date
+
+import pyodbc
+
+from src.config.resolved_params import (
+    STATUS_APPROVED,
+    SUPPLIER_KOSTROMA_CHAIN_FACTORY,
+    SUPPLIER_TOPAZ_KOYUZ,
+)
+from src.db.connection import fetch_all
+from src.models.request import RequestLine
+
+logger = logging.getLogger("finplan")
+
+# Соответствует БСЛ-запросу владельца: подзапрос "подз" фильтрует, КАКИЕ заявки (по статусу/поставщику
+# основной номенклатуры/дате утверждения) попадают в область корректировок; финальные суммы считаются
+# по самой корректировке (Документы.КорректировкаЗаявки.Товары), не по исходной заявке.
+CORRECTIONS_QUERY = """
+WITH ЗаявкиОсновныхПоставщиков AS (
+    SELECT DISTINCT зт.Ссылка AS request_ref
+    FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] AS зт
+    JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] AS з ON з.Ссылка = зт.Ссылка
+    JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] AS ном ON ном.Ссылка = зт.Номенклатура
+    WHERE
+        з.Статус = ?
+        AND з.Дата > ?
+        AND з.Проведен = 0x01
+        AND (ном.ОсновнойПоставщик = ? OR ном.ОсновнойПоставщик = ?)
+        AND з.ДатаУтверждения >= ?
+)
+SELECT
+    кт.Заявка         AS request_ref,
+    кт.Номенклатура    AS nomenclature_ref,
+    SUM(кт.КоличествоШт) AS qty_pcs,
+    SUM(кт.Количество)   AS qty
+FROM bigsoft5_bi_storage.dbo.[Документы.КорректировкаЗаявки.Товары] AS кт
+JOIN bigsoft5_bi_storage.dbo.[Документы.КорректировкаЗаявки] AS к ON к.Ссылка = кт.Ссылка
+JOIN ЗаявкиОсновныхПоставщиков AS подз ON подз.request_ref = кт.Заявка
+WHERE
+    к.Проведен = 0x01
+    AND к.Дата >= ?
+GROUP BY кт.Заявка, кт.Номенклатура
+"""
+
+
+@dataclass(frozen=True)
+class CorrectionTotal:
+    request_ref: bytes
+    nomenclature_ref: bytes
+    qty_pcs: float
+    qty: float
+
+
+def extract_corrections(conn: pyodbc.Connection, date0: date, date1: date) -> list[CorrectionTotal]:
+    params = (
+        STATUS_APPROVED,
+        date0,
+        SUPPLIER_TOPAZ_KOYUZ,
+        SUPPLIER_KOSTROMA_CHAIN_FACTORY,
+        date1,
+        date1,
+    )
+    rows = fetch_all(conn, CORRECTIONS_QUERY, params)
+    return [
+        CorrectionTotal(
+            request_ref=row.request_ref,
+            nomenclature_ref=row.nomenclature_ref,
+            qty_pcs=float(row.qty_pcs),
+            qty=float(row.qty),
+        )
+        for row in rows
+    ]
+
+
+def apply_corrections(
+    requests: list[RequestLine], corrections: list[CorrectionTotal]
+) -> list[RequestLine]:
+    """Заменить qty/qty_pcs скорректированным значением там, где есть корректировка (не сложить)."""
+    by_key = {(c.request_ref, c.nomenclature_ref): c for c in corrections}
+    result: list[RequestLine] = []
+    for req in requests:
+        key = (req.request_ref, req.nomenclature_ref)
+        correction = by_key.get(key)
+        if correction is None:
+            result.append(req)
+            continue
+        result.append(
+            RequestLine(
+                request_ref=req.request_ref,
+                request_date=req.request_date,
+                status=req.status,
+                nomenclature_ref=req.nomenclature_ref,
+                qty_pcs=correction.qty_pcs,
+                qty=correction.qty,
+                has_correction=True,
+                has_reservation=req.has_reservation,
+                contractor_warehouse=req.contractor_warehouse,
+            )
+        )
+    logger.info("Применено корректировок к заявкам: %d", len(by_key))
+    return result
