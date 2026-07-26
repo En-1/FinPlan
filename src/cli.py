@@ -203,5 +203,64 @@ def extract_and_reconcile(
     )
 
 
+@cli.command("build-report")
+@click.option("--date0", type=click.DateTime(formats=["%Y-%m-%d"]), default="2018-10-01")
+@click.option("--date1", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--date2", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--date3", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--today", "today_", type=click.DateTime(formats=["%Y-%m-%d"]), default=None)
+@click.option("--shipping-end1", "shipping_end1", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--shipping-end2", "shipping_end2", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--output-dir", "output_dir", default=None, help="Каталог .xlsx (иначе REPORT_OUTPUT_DIR)")
+@click.option("--golden", "golden_path", default="specs/002-otchet-po-zapusku/golden-master/golden_baseline.json",
+              help="Путь к golden-базовой линии для сверки (US3)")
+def build_report_cmd(
+    date0: datetime, date1: datetime, date2: datetime, date3: datetime, today_: datetime | None,
+    shipping_end1: datetime, shipping_end2: datetime, output_dir: str | None, golden_path: str,
+) -> None:
+    """Этап 2: собрать #таб → канал/Биром/агрегация → Excel-отчёт (Биром=1) → сверка с golden."""
+    from src.config.settings import load_report_output_dir
+    from src.excel.writer import write_report_xlsx
+    from src.reconcile.launch_reconcile import reconcile_launch
+    from src.transform.aggregate import aggregate
+    from src.transform.context import load_context
+    from src.transform.report import build_report as build_report_rows
+    from src.transform.sources import build_tab
+
+    configure_logging()
+    period = PeriodParams(
+        date0=date0.date(), date1=date1.date(), date2=date2.date(), date3=date3.date(),
+        today=(today_.date() if today_ else date.today()),
+        shipping_end1=shipping_end1.date(), shipping_end2=shipping_end2.date(),
+    )
+    run_metadata = RunMetadata(period_params=period)
+    logger.info("build-report %s начат (период %s)", run_metadata.run_id, period)
+
+    with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        tab = build_tab(conn, period)
+        ctx = load_context(conn, tab)
+    agg = aggregate(tab, ctx)
+    report_rows = build_report_rows(agg, ctx)
+
+    out_dir = load_report_output_dir(output_dir)
+    xlsx_path = write_report_xlsx(report_rows, out_dir, run_metadata.run_id, period.date1)
+    recon = reconcile_launch(agg, golden_path)
+
+    click.echo(
+        json.dumps(
+            {
+                "run_id": run_metadata.run_id,
+                "tab_rows": len(tab),
+                "launch_rows": len(report_rows),
+                "excel": xlsx_path,
+                "reconciliation": recon.as_dict(),
+            },
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        )
+    )
+
+
 if __name__ == "__main__":
     cli()

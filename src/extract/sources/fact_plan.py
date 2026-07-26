@@ -1,0 +1,157 @@
+"""B1 ФактПлан / B2 ФактБрак — строки `#таб` из Документы.План.Товары (ВыборкаЭталон.sel, раздел 3).
+
+Строки эмитятся на уровне позиции плана (line-level): агрегирование в `#таб3` делает Python
+(суммы сохраняются). Масса штучного типа (`@ТипНом`) = КоличествоШт × средняя масса по РазмерыИзделия
+(pre-agg CTE `ri`, `AdmDeleted IS NULL`, СредняяМасса>0), иначе — по `Номенклатура.СредняяМасса`.
+
+Период B1: COALESCE(#ФаактДатаПлан.Поле1, НачалоМесяца(ДатаОкончанияОтгрузки)); B2: #ФаактДатаПлан.Поле1.
+#ФаактДатаПлан заполняется из доп.реквизита `@СвойствоДМ` (данные в BI есть — research §8/§9).
+
+Фильтры блока — дословно из `.sel` (стр. 153-164 / 260-272), включая `pt.AdmDeleted IS NULL`
+(память: finplan-bi-admdeleted) и исключение `%ТОпаз%`/`%клейм%`.
+"""
+
+from __future__ import annotations
+
+import logging
+from decimal import Decimal
+
+import pyodbc
+
+from src.config.resolved_params import (
+    NOMENCLATURE_TYPE_ITEM,
+    ORG_SILVERLIGHT,
+    ORG_ZOLOTO_I_STIL,
+    PLAN_TYPE_EXCLUDED_RECUT,
+    PROP_PLAN_DATE_MARK,
+)
+from src.db.connection import fetch_all
+from src.models.run_metadata import PeriodParams
+from src.models.tab_row import SourceKind, TabRow
+
+logger = logging.getLogger("finplan")
+
+# Общие CTE: #ФаактДатаПлан (fdp) и средняя масса по размеру (ri). Параметры: @Дата1, @СвойствоДМ.
+_CTE = """
+WITH fdp AS (
+    SELECT dr.ДокументОснование AS plan_ref,
+           CAST(DATEADD(month, DATEDIFF(month, 0, tp.ЗначениеОснования_T), 0) AS date) AS period_field
+    FROM bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов_ДополнительныеРеквизиты] tp
+    JOIN bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов] dr ON dr.Ссылка = tp.Ссылка
+    JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl0 ON pl0.Ссылка = dr.ДокументОснование
+         AND pl0.Дата > DATEADD(month, -2, ?) AND pl0.Проведен = 0x01
+    WHERE tp.СвойствоОснования = ? AND tp.AdmDeleted IS NULL
+),
+ri AS (
+    SELECT Ссылка AS nom, Размер AS sz, AVG(СредняяМасса) AS avgmass
+    FROM bigsoft5_bi_storage.dbo.[Справочники.Номенклатура_РазмерыИзделия]
+    WHERE СредняяМасса > 0 AND AdmDeleted IS NULL
+    GROUP BY Ссылка, Размер
+)
+"""
+
+# Общий хвост FROM/JOIN/WHERE для B1 и B2 (различие — SELECT-выражения и pt.КоличествоШт>0 у B2).
+_FROM_WHERE = """
+FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] pt
+JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = pt.Ссылка
+JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = pt.Номенклатура
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
+LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = pt.Заявка
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Склады] ws ON ws.Ссылка = z.КонтрагентСклад
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Контрагенты] kc ON kc.Ссылка = z.КонтрагентСклад
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.КлассификаторВидовПланов] vp ON vp.Ссылка = pl.ВидПлана
+LEFT JOIN fdp ON fdp.plan_ref = pt.Ссылка
+LEFT JOIN ri ON ri.nom = pt.Номенклатура AND ri.sz = pt.Размер
+WHERE pl.Дата > ?
+  AND pl.ДатаОкончанияОтгрузки BETWEEN ? AND ?
+  AND pl.Проведен = 0x01 AND pl.ВидПлана <> ? AND pl.Возврат <> 0x01 AND pl.Номер > 10000
+  AND pl.Организация IN (?, ?)
+  AND COALESCE(ws.Наименование, kc.Наименование) NOT LIKE N'%ТОпаз%'
+  AND NOT (vp.Наименование LIKE N'%клейм%' AND vp.Наименование NOT LIKE N'%повтор%')
+  AND pt.AdmDeleted IS NULL
+"""
+
+_B1_SELECT = """
+SELECT
+    dc.ВидДоговора AS contract_type_ref,
+    ng.АналитическаяГруппа AS analytic_group_ref,
+    CAST(pt.КоличествоШт AS numeric(38,3)) AS qty_pcs,
+    CAST(CASE WHEN nom.ТипНоменклатуры = ?
+              THEN pt.КоличествоШт * COALESCE(ri.avgmass, nom.СредняяМасса)
+              ELSE pt.Количество END AS numeric(38,3)) AS qty_mass,
+    z.Авторазмещение AS auto_placement,
+    z.Авторезервирование AS auto_reservation,
+    pt.Заявка AS request_ref,
+    pt.Номенклатура AS nomenclature_ref,
+    COALESCE(fdp.period_field, CAST(DATEADD(month, DATEDIFF(month, 0, pl.ДатаОкончанияОтгрузки), 0) AS date)) AS period,
+    pt.Ссылка AS plan_ref,
+    z.КонтрагентСклад AS cw_ref,
+    z.ДатаАктуальности AS actuality_date
+"""
+
+_B2_SELECT = """
+SELECT
+    dc.ВидДоговора AS contract_type_ref,
+    ng.АналитическаяГруппа AS analytic_group_ref,
+    CAST(pt.КоличествоШтБрак AS numeric(38,3)) AS qty_pcs,
+    CAST(CASE WHEN nom.ТипНоменклатуры = ?
+              THEN pt.КоличествоШтБрак * COALESCE(ri.avgmass, nom.СредняяМасса)
+              ELSE pt.КоличествоШтБрак / NULLIF(pt.КоличествоШт, 0) * pt.Количество END AS numeric(38,3)) AS qty_mass,
+    z.Авторазмещение AS auto_placement,
+    z.Авторезервирование AS auto_reservation,
+    pt.Заявка AS request_ref,
+    pt.Номенклатура AS nomenclature_ref,
+    fdp.period_field AS period,
+    pt.Ссылка AS plan_ref,
+    z.КонтрагентСклад AS cw_ref,
+    z.ДатаАктуальности AS actuality_date
+"""
+
+
+def _params(period: PeriodParams) -> tuple[object, ...]:
+    # порядок: fdp(@Дата1,@СвойствоДМ) -> SELECT CASE(@ТипНом) -> WHERE(@Дата0,@ДОО1,@ДОО2,@ВидПлана,@орг,@орг2)
+    return (
+        period.date1, PROP_PLAN_DATE_MARK,
+        NOMENCLATURE_TYPE_ITEM,
+        period.date0, period.shipping_end1, period.shipping_end2,
+        PLAN_TYPE_EXCLUDED_RECUT, ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT,
+    )
+
+
+def _to_tab(row: pyodbc.Row, source: SourceKind) -> TabRow:
+    return TabRow(
+        source=source,
+        qty_pcs=Decimal(row.qty_pcs),
+        qty=Decimal(row.qty_mass) if row.qty_mass is not None else Decimal(0),
+        reserve=None,
+        contract_type_ref=row.contract_type_ref,
+        analytic_group_ref=row.analytic_group_ref,
+        nomenclature_ref=row.nomenclature_ref,
+        period=row.period,
+        request_ref=row.request_ref,
+        plan_ref=row.plan_ref,
+        warehouse_sender_ref=None,
+        auto_placement=row.auto_placement,
+        auto_reservation=row.auto_reservation,
+        cw_channel_ref=row.cw_ref,
+        cw_field3_ref=row.cw_ref,
+        actuality_date=row.actuality_date,
+    )
+
+
+def fetch_fact_plan(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
+    """B1 ФактПлан — строки #таб."""
+    rows = fetch_all(conn, _CTE + _B1_SELECT + _FROM_WHERE, _params(period))
+    result = [_to_tab(r, "ФактПлан") for r in rows]
+    logger.info("B1 ФактПлан: строк #таб=%d", len(result))
+    return result
+
+
+def fetch_fact_brak(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
+    """B2 ФактБрак — строки #таб (только pt.КоличествоШт>0)."""
+    sql = _CTE + _B2_SELECT + _FROM_WHERE + " AND pt.КоличествоШт > 0"
+    rows = fetch_all(conn, sql, _params(period))
+    result = [_to_tab(r, "ФактБрак") for r in rows]
+    logger.info("B2 ФактБрак: строк #таб=%d", len(result))
+    return result

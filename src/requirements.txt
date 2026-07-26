@@ -2,3 +2,4 @@ pyodbc>=5.1,<6
 click>=8.1,<9
 tenacity>=8.2,<9
 python-dotenv>=1.0,<2
+openpyxl>=3.1,<4

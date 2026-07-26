@@ -59,3 +59,17 @@ def load_retry_settings() -> RetrySettings:
         attempts=int(os.environ.get("FINPLAN_RETRY_ATTEMPTS", "3")),
         backoff_seconds=float(os.environ.get("FINPLAN_RETRY_BACKOFF_SECONDS", "2")),
     )
+
+
+# Каталог вывода Excel-отчёта по запуску (этап 2, FR-012). Не секрет — обычная переменная окружения
+# (docs/deployment-profile.md: REPORT_OUTPUT_DIR). По умолчанию — ./out относительно текущего каталога
+# прогона (в CI переопределяется на каталог артефактов).
+DEFAULT_REPORT_OUTPUT_DIR = "out"
+
+
+def load_report_output_dir(cli_override: str | None = None) -> str:
+    """Каталог для .xlsx-отчёта: CLI-аргумент > REPORT_OUTPUT_DIR > значение по умолчанию."""
+    load_dotenv()
+    if cli_override:
+        return cli_override
+    return os.environ.get("REPORT_OUTPUT_DIR") or DEFAULT_REPORT_OUTPUT_DIR

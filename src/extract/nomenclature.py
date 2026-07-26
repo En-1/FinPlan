@@ -77,3 +77,69 @@ def extract_nomenclature(conn: pyodbc.Connection, nomenclature_refs: set[bytes])
 
     logger.info("Выгружено строк номенклатуры (справочник): %d", len(result))
     return result
+
+
+# --- Этап 2: расширенная номенклатура #Ном (Выборка.sql, раздел 1) -----------------------------------
+# Несёт поля, нужные разделам 3–5: АналитическаяГруппа (через НоменклатурныеГруппы), ТипНоменклатуры,
+# СредняяМасса, флаги НеПроизводится/Освоено/ВДоработке, ОсновнойПоставщик, имя ГруппыКПодгруппамРаруса
+# (для признака «Ручник»).
+
+NOMENCLATURE_EXT_QUERY = """
+SELECT
+    n.Ссылка                AS nomenclature_ref,
+    ng.АналитическаяГруппа   AS analytic_group_ref,
+    n.ТипНоменклатуры         AS type_ref,
+    n.СредняяМасса            AS average_weight,
+    n.НеПроизводится          AS not_produced,
+    n.Освоено                 AS mastered,
+    n.ВДоработке              AS in_refinement,
+    n.ОсновнойПоставщик       AS main_supplier_ref,
+    grp.Наименование          AS rarus_group_name
+FROM bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] AS n
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] AS ng ON ng.Ссылка = n.НоменклатурнаяГруппа
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ГруппыКПодгруппамРаруса] AS grp ON grp.Ссылка = n.ГруппаКПодгруппамРаруса
+WHERE n.Ссылка IN ({placeholders})
+"""
+
+
+@dataclass(frozen=True)
+class NomenclatureAttrs:
+    """`#Ном` — расширенные атрибуты номенклатуры для трансформации отчёта."""
+
+    nomenclature_ref: bytes
+    analytic_group_ref: bytes | None
+    type_ref: bytes | None
+    average_weight: float | None
+    not_produced: bytes | None   # НеПроизводится (0x01/0x00)
+    mastered: bytes | None       # Освоено
+    in_refinement: bytes | None  # ВДоработке
+    main_supplier_ref: bytes | None
+    rarus_group_name: str | None  # ГруппаКПодгруппамРаруса.Наименование (для «Ручник»)
+
+
+def extract_nomenclature_attrs(
+    conn: pyodbc.Connection, nomenclature_refs: set[bytes]
+) -> dict[bytes, NomenclatureAttrs]:
+    """`#Ном` по набору GUID номенклатуры. Ключ результата — nomenclature_ref (bytes)."""
+    refs = [r for r in nomenclature_refs if r is not None]
+    if not refs:
+        return {}
+
+    result: dict[bytes, NomenclatureAttrs] = {}
+    for start in range(0, len(refs), _BATCH_SIZE):
+        chunk = refs[start : start + _BATCH_SIZE]
+        placeholders = ", ".join("?" for _ in chunk)
+        for row in fetch_all(conn, NOMENCLATURE_EXT_QUERY.format(placeholders=placeholders), tuple(chunk)):
+            result[bytes(row.nomenclature_ref)] = NomenclatureAttrs(
+                nomenclature_ref=bytes(row.nomenclature_ref),
+                analytic_group_ref=row.analytic_group_ref,
+                type_ref=row.type_ref,
+                average_weight=float(row.average_weight) if row.average_weight is not None else None,
+                not_produced=row.not_produced,
+                mastered=row.mastered,
+                in_refinement=row.in_refinement,
+                main_supplier_ref=row.main_supplier_ref,
+                rarus_group_name=row.rarus_group_name,
+            )
+    logger.info("Выгружено расширенной номенклатуры (#Ном): %d", len(result))
+    return result
