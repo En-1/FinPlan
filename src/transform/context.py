@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
 
 import pyodbc
 
@@ -38,6 +41,35 @@ def _names(conn: pyodbc.Connection, table: str, refs: set[bytes]) -> dict[bytes,
     return result
 
 
+def _fmt_date(d: datetime) -> str:
+    """1С-представление даты: дд.ММ.гггг Ч:мм:сс (час без ведущего нуля)."""
+    return f"{d.day:02d}.{d.month:02d}.{d.year} {d.hour}:{d.minute:02d}:{d.second:02d}"
+
+
+def _group_num(n: Any) -> str:
+    """Номер плана с разрядкой пробелами (как в 1С): 4215251 → «4 215 251»."""
+    return f"{int(n):,}".replace(",", " ")
+
+
+def _doc_reprs(
+    conn: pyodbc.Connection, table: str, refs: set[bytes], builder: Callable[[Any, datetime], str]
+) -> dict[bytes, str]:
+    """Ref → 1С-представление документа («Тип Номер от Дата») для набора ссылок (батчами)."""
+    clean = [r for r in refs if r]
+    result: dict[bytes, str] = {}
+    for i in range(0, len(clean), _BATCH):
+        chunk = clean[i : i + _BATCH]
+        ph = ", ".join("?" for _ in chunk)
+        q = (
+            "SELECT Ссылка AS ref, Номер AS num, Дата AS dt "
+            f"FROM bigsoft5_bi_storage.dbo.[{table}] WHERE Ссылка IN ({ph})"
+        )
+        for row in fetch_all(conn, q, tuple(chunk)):
+            if row.dt is not None:
+                result[bytes(row.ref)] = builder(row.num, row.dt)
+    return result
+
+
 @dataclass(frozen=True)
 class TransformContext:
     ks_attr: dict[bytes, KsAttr]                 # КС (канал/КС1) → атрибуты #КСAttr
@@ -48,6 +80,8 @@ class TransformContext:
     analytic_group_names: dict[bytes, str] = field(default_factory=dict)  # для отчёта
     plan_vidplana_names: dict[bytes, str] = field(default_factory=dict)   # план → имя ВидПлана
     cw_names: dict[bytes, str] = field(default_factory=dict)              # КС1 → наименование (отчёт)
+    request_names: dict[bytes, str] = field(default_factory=dict)         # заявка/корр.заявки → представление
+    plan_names: dict[bytes, str] = field(default_factory=dict)            # план → представление
 
     def flags(self, node: bytes | None) -> ChannelFlags:
         if node is None:
@@ -88,6 +122,23 @@ def load_context(conn: pyodbc.Connection, rows: list[TabRow]) -> TransformContex
     # Имена КС1 для отчёта (склад ИЛИ контрагент)
     cw_names = {ref: a.name for ref, a in ks_attr.items() if a.name}
 
+    # Представления документов Заявка/План для отчёта (вместо GUID). У источника Коррект колонка
+    # «Заявка» содержит ссылку на КорректировкаЗаявки (ВыборкаЭталон.sel B7) — остаток резолвим отдельно.
+    request_refs = {r.request_ref for r in rows if r.request_ref}
+    request_names = _doc_reprs(
+        conn, "Документы.Заявка", request_refs,
+        lambda num, dt: f"Заявка {str(num).strip()} от {_fmt_date(dt)}",
+    )
+    correction_refs = {r for r in request_refs if bytes(r) not in request_names}
+    request_names.update(_doc_reprs(
+        conn, "Документы.КорректировкаЗаявки", correction_refs,
+        lambda num, dt: f"Корректировка заявки {str(num).strip()} от {_fmt_date(dt)}",
+    ))
+    plan_names = _doc_reprs(
+        conn, "Документы.План", plan_refs,
+        lambda num, dt: f"План по заявкам {_group_num(num)} от {_fmt_date(dt)}",
+    )
+
     logger.info(
         "Контекст: КС=%d, флагов=%d, ШиШ=%d, ном=%d, складов=%d, аналгрупп=%d, планов=%d",
         len(ks_attr), len(channel_flags), len(shish), len(nom_attrs),
@@ -97,4 +148,5 @@ def load_context(conn: pyodbc.Connection, rows: list[TabRow]) -> TransformContex
         ks_attr=ks_attr, channel_flags=channel_flags, shish=shish, nom_attrs=nom_attrs,
         warehouse_names=warehouse_names, analytic_group_names=analytic_group_names,
         plan_vidplana_names=plan_vidplana_names, cw_names=cw_names,
+        request_names=request_names, plan_names=plan_names,
     )

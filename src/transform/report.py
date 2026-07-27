@@ -39,14 +39,15 @@ class ReportRow:
     birom: int
     request_ref: bytes | None
     plan_ref: bytes | None
+    request_name: str
+    plan_name: str
     contractor_warehouse: str
 
     def as_row(self) -> list[object]:
         return [
             self.channel, self.analytic_group, self.source, self.qty_pcs, self.qty_mass,
             self.ruchnik, self.reserve, self.vid_dogovor_d, self.period, self.vid_plana,
-            self.birom, self.request_ref.hex() if self.request_ref else None,
-            self.plan_ref.hex() if self.plan_ref else None, self.contractor_warehouse,
+            self.birom, self.request_name, self.plan_name, self.contractor_warehouse,
         ]
 
 
@@ -73,6 +74,8 @@ def build_report(agg: list[AggRow], ctx: TransformContext) -> list[ReportRow]:
             birom=a.birom,
             request_ref=a.request_ref,
             plan_ref=a.plan_ref,
+            request_name=_name(ctx.request_names, a.request_ref),
+            plan_name=_name(ctx.plan_names, a.plan_ref),
             contractor_warehouse=_name(ctx.cw_names, a.cw_field3_ref),
         )
         for a in agg
