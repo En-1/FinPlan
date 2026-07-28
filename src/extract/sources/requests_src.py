@@ -1,7 +1,9 @@
 """B3 ЗаяУтв / B4 ЗаяФакт / B5 ЗаяНеСогл — строки #таб из заявок (ВыборкаЭталон.sel, стр. 314-568).
 
-B3 ЗаяУтв: нетто = ЕСЛИ Авторезервирование ТО Σ(резерв) ИНАЧЕ MAX(0, заявка − коррект). Резерв (fan-out)
-  и #Коррект (с фильтром @Свойство) — LEFT JOIN; КС1 = КС резервирования; Период = бакет ДатаУтверждения.
+B3 ЗаяУтв: нетто = ЕСЛИ Авторезервирование ТО Σ(проведённый резерв) ИНАЧЕ MAX(0, заявка − коррект).
+  Резерв — CTE `rez` (ТОЛЬКО проведённые: INNER JOIN к шапке rh.Проведен=0x01; пре-агрегация по
+  документу-резерву — не считаем непроведённые/удалённые и не размножаем заявку построчно); #Коррект
+  (с фильтром @Свойство) — LEFT JOIN; КС1 = КС резервирования; Период = бакет ДатаУтверждения.
 B4 ЗаяФакт: заявка «как есть», Период = бакет Дата, КС1 = КС заявки. Line-level.
 B5 ЗаяНеСогл: как B4, но Статус <> @Статус (дополнение к «Утверждён» — спец-GUID не нужен, research §8),
   Период = «Мес» (→ None). Line-level.
@@ -62,24 +64,36 @@ zaya AS (
          AND n.ОсновнойПоставщик IN (?, ?)
     WHERE zt.AdmDeleted IS NULL
     GROUP BY zt.Ссылка, zt.Номенклатура
+),
+rez AS (
+    -- Только ПРОВЕДЁННЫЕ резервирования (INNER JOIN к шапке), пре-агрегация по документу-резерву —
+    -- чтобы НЕ считать непроведённые/удалённые и НЕ размножать заявку построчно (ВыборкаЭталон.sel rez).
+    SELECT rt.Заявка AS req, rt.Номенклатура AS nom, rt.Ссылка AS res_doc,
+           rh.КонтрагентСклад AS cw,
+           SUM(rt.КоличествоШт) AS rqty, SUM(rt.Количество) AS rmass
+    FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] rt
+    JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] rh
+         ON rh.Ссылка = rt.Ссылка AND rh.Проведен = 0x01 AND rh.Дата > ?
+    WHERE rt.AdmDeleted IS NULL
+    GROUP BY rt.Заявка, rt.Номенклатура, rt.Ссылка, rh.КонтрагентСклад
 )
 SELECT
     dc.ВидДоговора AS contract_type_ref,
     ng.АналитическаяГруппа AS analytic_group_ref,
-    CAST(SUM(CASE WHEN z.Авторезервирование = 0x01 THEN rt.КоличествоШт
+    CAST(SUM(CASE WHEN z.Авторезервирование = 0x01 THEN rez.rqty
                   ELSE CASE WHEN zaya.zqty > COALESCE(kor.kqty, 0) THEN zaya.zqty - COALESCE(kor.kqty, 0) ELSE 0 END
              END) AS numeric(38,3)) AS qty_pcs,
-    CAST(SUM(CASE WHEN z.Авторезервирование = 0x01 THEN rt.Количество
+    CAST(SUM(CASE WHEN z.Авторезервирование = 0x01 THEN rez.rmass
                   ELSE CASE WHEN zaya.zmass > COALESCE(kor.kmass, 0) THEN zaya.zmass - COALESCE(kor.kmass, 0) ELSE 0 END
              END) AS numeric(38,3)) AS qty_mass,
-    CAST(SUM(rt.Количество) AS numeric(38,3)) AS reserve,
+    CAST(SUM(rez.rmass) AS numeric(38,3)) AS reserve,
     z.Авторазмещение AS auto_placement,
     z.Авторезервирование AS auto_reservation,
     zaya.req AS request_ref,
     z.СкладОтправитель AS warehouse_sender_ref,
     zaya.nom AS nomenclature_ref,
     z.КонтрагентСклад AS cw_channel_ref,
-    rh.КонтрагентСклад AS cw_field3_ref,
+    rez.cw AS cw_field3_ref,
     z.ДатаАктуальности AS actuality_date,
     {period} AS period
 FROM zaya
@@ -87,13 +101,10 @@ JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылк
 JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = zaya.nom
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
-LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] rt
-       ON rt.Заявка = zaya.req AND rt.Номенклатура = zaya.nom AND rt.AdmDeleted IS NULL
-LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] rh
-       ON rh.Ссылка = rt.Ссылка AND rh.Проведен = 0x01 AND rh.Дата > ?
+LEFT JOIN rez ON rez.req = zaya.req AND rez.nom = zaya.nom
 LEFT JOIN kor ON kor.req = zaya.req AND kor.nom = zaya.nom
 GROUP BY dc.ВидДоговора, ng.АналитическаяГруппа, z.Авторазмещение, z.Авторезервирование,
-         zaya.req, z.СкладОтправитель, zaya.nom, z.КонтрагентСклад, rh.КонтрагентСклад,
+         zaya.req, z.СкладОтправитель, zaya.nom, z.КонтрагентСклад, rez.cw,
          z.ДатаАктуальности, z.ДатаУтверждения, zaya.zqty, zaya.zmass, kor.kqty, kor.kmass
 """.format(period=_BUCKET.format(d="z.ДатаУтверждения"))
 
@@ -133,10 +144,10 @@ def fetch_zaya_utv(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow
         PROP_NOT_USE_FOR_AUTOPLACEMENT, _EMPTY_SERIES, period.date1,
         # zaya CTE
         STATUS_APPROVED, period.date0, period.date1, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY,
+        # rez CTE: rh.Дата > @Дата0
+        period.date0,
         # period bucket (ДатаУтверждения) in SELECT
         *_bucket_params(period),
-        # rh.Дата > @Дата0
-        period.date0,
     )
     rows = fetch_all(conn, _B3, params)
     result = [
