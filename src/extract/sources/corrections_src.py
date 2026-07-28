@@ -3,7 +3,8 @@
 Подзапрос `qual` — заявки, квалифицирующие область корректировок (Статус=@Статус, Дата>@Дата0,
 Проведен, ДатаУтверждения>=@Дата1, и есть позиция от @ОП/@ОП2). Затем ВСЕ корректировки этих заявок
 (фильтр поставщика — на заявке, не на строке корректировки — как в .sel). Фильтр @Свойство
-(ИспользоватьДляАвторазмещения): исключаются КС, у которых свойство = ИСТИНА. Line-level (агрегация — #таб3).
+(ИспользоватьДляАвторазмещения) УБРАН по решению владельца (params.md; как в #Коррект B3) — корректировки
+без учёта флага. Line-level (агрегация — #таб3).
 
 Биром для 'Коррект' всегда 1 (первая ветвь: не 'Остатки' и не '%Зая%') → источник сверяем напрямую.
 """
@@ -16,7 +17,6 @@ from decimal import Decimal
 import pyodbc
 
 from src.config.resolved_params import (
-    PROP_NOT_USE_FOR_AUTOPLACEMENT,
     STATUS_APPROVED,
     SUPPLIER_KOSTROMA_CHAIN_FACTORY,
     SUPPLIER_TOPAZ_KOYUZ,
@@ -48,10 +48,9 @@ JOIN (
 ) qual ON qual.request_ref = kt.Заявка
 JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = kt.Номенклатура
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
-LEFT JOIN bigsoft5_bi_storage.dbo.[РегистрыСведений.ЗначенияСвойствОбъектов] zs
-       ON zs.Объект = kd.КонтрагентСклад AND zs.Свойство = ?
+-- Фильтр @Свойство убран по решению владельца (params.md; как в #Коррект B3) —
+-- корректировки без учёта флага «ИспользоватьДляАвторазмещения».
 WHERE kd.Проведен = 0x01 AND kt.СерияНоменклатуры = ? AND kd.Дата >= ?
-  AND (zs.Значение_L = 0x00 OR zs.Значение_L IS NULL)
   AND kt.AdmDeleted IS NULL
 GROUP BY kt.Ссылка, kt.Номенклатура, kd.КонтрагентСклад, ng.АналитическаяГруппа
 """
@@ -62,7 +61,7 @@ _EMPTY_SERIES = b"\x00" * 16
 def fetch_corrections(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
     params = (
         STATUS_APPROVED, period.date0, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY, period.date1,
-        PROP_NOT_USE_FOR_AUTOPLACEMENT, _EMPTY_SERIES, period.date1,
+        _EMPTY_SERIES, period.date1,
     )
     rows = fetch_all(conn, _SQL, params)
     result = [

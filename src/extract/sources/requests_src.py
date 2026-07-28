@@ -3,7 +3,8 @@
 B3 ЗаяУтв: нетто = ЕСЛИ Авторезервирование ТО Σ(проведённый резерв) ИНАЧЕ MAX(0, заявка − коррект).
   Резерв — CTE `rez` (ТОЛЬКО проведённые: INNER JOIN к шапке rh.Проведен=0x01; пре-агрегация по
   документу-резерву — не считаем непроведённые/удалённые и не размножаем заявку построчно); #Коррект
-  (с фильтром @Свойство) — LEFT JOIN; КС1 = КС резервирования; Период = бакет ДатаУтверждения.
+  (БЕЗ фильтра @Свойство — убран по решению владельца, params.md) — LEFT JOIN; КС1 = КС резервирования;
+  Период = бакет ДатаУтверждения.
 B4 ЗаяФакт: заявка «как есть», Период = бакет Дата, КС1 = КС заявки. Line-level.
 B5 ЗаяНеСогл: как B4, но Статус <> @Статус (дополнение к «Утверждён» — спец-GUID не нужен, research §8),
   Период = «Мес» (→ None). Line-level.
@@ -19,7 +20,6 @@ from decimal import Decimal
 import pyodbc
 
 from src.config.resolved_params import (
-    PROP_NOT_USE_FOR_AUTOPLACEMENT,
     STATUS_APPROVED,
     SUPPLIER_KOSTROMA_CHAIN_FACTORY,
     SUPPLIER_TOPAZ_KOYUZ,
@@ -48,10 +48,11 @@ WITH kor AS (
          AND z.Статус = ? AND z.Дата > ? AND z.ДатаУтверждения >= ?
     JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n ON n.Ссылка = kt.Номенклатура
          AND n.ОсновнойПоставщик IN (?, ?)
-    LEFT JOIN bigsoft5_bi_storage.dbo.[РегистрыСведений.ЗначенияСвойствОбъектов] zs
-           ON zs.Объект = kd.КонтрагентСклад AND zs.Свойство = ?
+    -- Фильтр по @Свойству («ИспользоватьДляАвторазмещения») УБРАН по решению владельца (params.md):
+    -- корректировки вычитаются БЕЗ учёта флага. С фильтром терялись корректировки у КС с флагом=ИСТИНА
+    -- (напр. заявка ЗС00366061: ЗаяУтв 871 вместо 135 — корректировка 736 не вычиталась).
     WHERE kd.Проведен = 0x01 AND kt.СерияНоменклатуры = ? AND kd.Дата >= ?
-      AND (zs.Значение_L = 0x00 OR zs.Значение_L IS NULL) AND kt.AdmDeleted IS NULL
+      AND kt.AdmDeleted IS NULL
     GROUP BY kt.Заявка, kt.Номенклатура
 ),
 zaya AS (
@@ -141,7 +142,7 @@ def fetch_zaya_utv(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow
     params = (
         # kor CTE
         STATUS_APPROVED, period.date0, period.date1, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY,
-        PROP_NOT_USE_FOR_AUTOPLACEMENT, _EMPTY_SERIES, period.date1,
+        _EMPTY_SERIES, period.date1,
         # zaya CTE
         STATUS_APPROVED, period.date0, period.date1, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY,
         # rez CTE: rh.Дата > @Дата0
