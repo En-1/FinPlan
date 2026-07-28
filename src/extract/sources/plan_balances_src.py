@@ -1,11 +1,17 @@
 """B9a/B9b ОстатокПланов (ВыборкаЭталон.sel, стр. 793-872).
 
-B9a: по обороту размещений `РазмещениеВПланы.Обороты` — qty = Σ(КоличествоШт − КоличествоШтСобрано),
-     масса = qty × Номенклатура.СредняяМасса. Период = #ФаактДатаПлан.Поле1 (LEFT JOIN, без COALESCE).
-B9b (переделка): по `ОстаткиПланов.Итоги@3999` — qty = КоличествоШтКПоступлению, масса × СредняяМасса.
-     Только план ВидПлана14, АналГр=Цепи; орг2 ограничен АналГр=Серебро цепи (взаимоисключение с Цепи).
+B9a: остаток размещений = размещение − собрано, масса = qty × Номенклатура.СредняяМасса.
+     Период = #ФаактДатаПлан.Поле1 (LEFT JOIN, без COALESCE).
+     Размещение.КоличествоШт — по флагу `PLAN_BALANCES_FROM_DOCS` (как в B6):
+       - True (по умолчанию): из ПЛАН-ДОКУМЕНТОВ `Документы.План.Товары` (`КоличествоШт − КоличествоШтБрак`),
+         фильтры владельца (Проведён, Дата>@ДОО1, СостояниеПлана<>«Закрыт») + прежняя область B9a
+         (ДатаОкончанияОтгрузки≥ТД−1, Номер>10000, Организация, ВидПлана≠«на склад 14», хак ОстаткиПланов.Итоги).
+         Причина — регистр `РазмещениеВПланы.Обороты` в BI ОТСТАЁТ (свежий план не доезжает).
+       - False: из регистра `РазмещениеВПланы.Обороты.КоличествоШт` (прежнее поведение).
+     «Собрано» в обоих случаях — из `РазмещениеВПланы.Обороты`; джойн — Заявка+Номенклатура+КлючиАналитики+План.
+B9b (переделка): по `ОстаткиПланов.Итоги@3999` — qty = КоличествоШтКПоступлению (флаг не влияет).
 
-Line-level (агрегация — #таб3). Все таблицы регистров/итогов — `AdmDeleted IS NULL`.
+Line-level (агрегация — #таб3). Все таблицы регистров/итогов/.Товары — `AdmDeleted IS NULL`.
 Источник 'ОстатокПланов' → Биром=1 всегда → сверяется напрямую.
 """
 
@@ -21,6 +27,8 @@ from src.config.resolved_params import (
     ANALYTIC_GROUP_SILVER_CHAINS,
     ORG_SILVERLIGHT,
     ORG_ZOLOTO_I_STIL,
+    PLAN_BALANCES_FROM_DOCS,
+    PLAN_STATE_CLOSED,
     PLAN_TYPE_WAREHOUSE_14,
     PROP_PLAN_DATE_MARK,
 )
@@ -32,8 +40,8 @@ logger = logging.getLogger("finplan")
 
 _SENTINEL = "3999-11-01"
 
-_B9A = """
-WITH fdp AS (
+# Общая CTE периода (#ФаактДатаПлан) — одинакова для обоих вариантов B9a.
+_FDP = """fdp AS (
     SELECT dr.ДокументОснование AS plan_ref,
            CAST(DATEADD(month, DATEDIFF(month, 0, tp.ЗначениеОснования_T), 0) AS date) AS period_field
     FROM bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов_ДополнительныеРеквизиты] tp
@@ -41,7 +49,59 @@ WITH fdp AS (
     JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl0 ON pl0.Ссылка = dr.ДокументОснование
          AND pl0.Дата > DATEADD(month, -2, ?) AND pl0.Проведен = 0x01
     WHERE tp.СвойствоОснования = ? AND tp.AdmDeleted IS NULL
+)"""
+
+# B9a — размещение из ПЛАН-ДОКУМЕНТОВ (КолШт − Брак), собрано из регистра.
+_B9A_DOCS = """
+WITH """ + _FDP + """,
+plc AS (
+    SELECT pt.Заявка AS req, pt.Номенклатура AS nom, pt.КлючиАналитики AS ka, pt.Ссылка AS plan_ref,
+           SUM(pt.КоличествоШт - pt.КоличествоШтБрак) AS kol
+    FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] pt
+    JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = pt.Ссылка
+         AND pl.Проведен = 0x01 AND pl.Дата > ? AND pl.СостояниеПлана <> ?
+         AND pl.ДатаОкончанияОтгрузки >= DATEADD(day, -1, ?) AND pl.Номер > 10000
+         AND pl.Организация IN (?, ?) AND pl.ВидПлана <> ?
+    WHERE pt.AdmDeleted IS NULL
+    GROUP BY pt.Заявка, pt.Номенклатура, pt.КлючиАналитики, pt.Ссылка
+),
+sob AS (
+    SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka, План AS plan_ref,
+           SUM(КоличествоШтСобрано) AS sob
+    FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты]
+    WHERE AdmDeleted IS NULL
+    GROUP BY Заявка, Номенклатура, КлючиАналитики, План
 )
+SELECT
+    dc.ВидДоговора AS contract_type_ref,
+    ng.АналитическаяГруппа AS analytic_group_ref,
+    CAST(plc.kol - COALESCE(sob.sob, 0) AS numeric(38,3)) AS qty_pcs,
+    CAST((plc.kol - COALESCE(sob.sob, 0)) * nom.СредняяМасса AS numeric(38,3)) AS qty_mass,
+    z.Авторазмещение AS auto_placement,
+    z.Авторезервирование AS auto_reservation,
+    plc.req AS request_ref,
+    plc.plan_ref AS plan_ref,
+    z.КонтрагентСклад AS cw_ref,
+    z.ДатаАктуальности AS actuality_date,
+    plc.nom AS nomenclature_ref,
+    fdp.period_field AS period
+FROM plc
+JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = plc.nom
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
+LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = plc.req
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
+LEFT JOIN fdp ON fdp.plan_ref = plc.plan_ref
+LEFT JOIN sob ON sob.req = plc.req AND sob.nom = plc.nom AND sob.ka = plc.ka AND sob.plan_ref = plc.plan_ref
+JOIN (
+    SELECT DISTINCT План, Номенклатура
+    FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиПланов.Итоги]
+    WHERE Период = '3999-11-01' AND AdmDeleted IS NULL
+) opn ON opn.План = plc.plan_ref AND opn.Номенклатура = plc.nom
+"""
+
+# B9a — размещение из регистра РазмещениеВПланы.Обороты (прежнее поведение).
+_B9A_REG = """
+WITH """ + _FDP + """
 SELECT
     dc.ВидДоговора AS contract_type_ref,
     ng.АналитическаяГруппа AS analytic_group_ref,
@@ -62,10 +122,6 @@ LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатур
 LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = ob.Заявка
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
 LEFT JOIN fdp ON fdp.plan_ref = ob.План
--- BI-РЕКОНСТРУКЦИЯ (research §10): .sel бьёт по базовому регистру РазмещениеВПланы (баланс со списанием
--- размещений закрытых планов); в BI есть только .Обороты (валовой приход без расхода). Ограничиваем
--- размещение план+номенклатурой, у которой ещё есть непогашенный остаток в ОстаткиПланов.Итоги —
--- это ближайшая корректная трансляция (сводит к 131 810 vs golden 130 578, зазор ~0.9% — BI-ограничение).
 JOIN (
     SELECT DISTINCT План, Номенклатура
     FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиПланов.Итоги]
@@ -97,10 +153,22 @@ WHERE op.Период = ? AND pl.ДатаОкончанияОтгрузки >= ?
 def fetch_plan_balances(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
     result: list[TabRow] = []
 
-    b9a = fetch_all(conn, _B9A, (
-        period.date1, PROP_PLAN_DATE_MARK,
-        period.today, ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, PLAN_TYPE_WAREHOUSE_14,
-    ))
+    if PLAN_BALANCES_FROM_DOCS:
+        b9a_sql = _B9A_DOCS
+        b9a_params: tuple[object, ...] = (
+            period.date1, PROP_PLAN_DATE_MARK,                 # fdp
+            period.shipping_end1, PLAN_STATE_CLOSED,           # plc: Дата>@ДОО1, СостояниеПлана<>Закрыт
+            period.today,                                      # plc: ДатаОкончанияОтгрузки>=ТД-1
+            ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, PLAN_TYPE_WAREHOUSE_14,  # plc: Организация, ВидПлана<>14
+        )
+    else:
+        b9a_sql = _B9A_REG
+        b9a_params = (
+            period.date1, PROP_PLAN_DATE_MARK,                 # fdp
+            period.today, ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, PLAN_TYPE_WAREHOUSE_14,  # WHERE
+        )
+
+    b9a = fetch_all(conn, b9a_sql, b9a_params)
     for r in b9a:
         result.append(TabRow(
             source="ОстатокПланов",
@@ -125,5 +193,7 @@ def fetch_plan_balances(conn: pyodbc.Connection, period: PeriodParams) -> list[T
             cw_channel_ref=None, cw_field3_ref=None, actuality_date=None,
         ))
 
-    logger.info("B9a/B9b ОстатокПланов: строк #таб=%d (B9a=%d, B9b=%d)", len(result), len(b9a), len(b9b))
+    logger.info("B9a/B9b ОстатокПланов: строк #таб=%d (B9a=%d, B9b=%d, размещение из %s)",
+                len(result), len(b9a), len(b9b),
+                "план-документов" if PLAN_BALANCES_FROM_DOCS else "регистра")
     return result
