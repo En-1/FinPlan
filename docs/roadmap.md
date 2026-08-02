@@ -84,6 +84,12 @@
 - **Особенности данных 1С** (BI-формат Рарус, отсутствие `УеПоНоменклатуре` → расчёт **без УЕ**,
   остатки из `.Итоги@3999`, составной `КонтрагентСклад`) учесть на 1, 4 и в `formula-verifier`
   (см. заметки по синхронизации в памяти проекта).
+- **Свежесть данных BI неравномерна** (замер 2026-08-02, [docs/data-freshness.md](data-freshness.md)):
+  документы и *движения* регистров — минуты; агрегаты `.Итоги`/`.Обороты` — **часы**;
+  `РезервированиеТоваровСоСклада.Итоги` — **данные 2023 года** (в B6 резерв фактически не вычитается →
+  кандидат на расхождение ~2×). Свежесть определяется по `MAX(AdmInserted)`. Правки чтения —
+  [docs/task-spec-data-freshness.md](task-spec-data-freshness.md), **до этапа 3** (в БД нельзя писать
+  завышенные остатки). Чип `task_3598f09a` не закрывать до подтверждения пересчётом.
 - **~15 GUID-параметров** выборки (`Выборка.sql`, блок `DECLARE ... --TODO`) подтверждены на этапе 1
   (T040, 2026-07-23; см. `specs/001-vygruzka-i-sverka-dannyh/params.md`). Один параметр вне исходного
   списка остаётся открытым: GUID статуса заявки «несогласована» (перечисление без таблицы имён в BI) —
@@ -99,3 +105,4 @@
 - Возможности сервиса (produce/consume) — [docs/service-catalog-entry.yml](service-catalog-entry.yml).
 - Приёмка отчёта запуска «== 1С» (этап 2) — [../specs/002-otchet-po-zapusku/acceptance-launch-report.md](../specs/002-otchet-po-zapusku/acceptance-launch-report.md).
 - Микро-таск CSV-сверки — [docs/task-spec-comparison-csv.md](task-spec-comparison-csv.md).
+- Свежесть данных BI (замер + правила) — [docs/data-freshness.md](data-freshness.md); правки чтения — [docs/task-spec-data-freshness.md](task-spec-data-freshness.md).
