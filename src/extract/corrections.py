@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 import pyodbc
 
@@ -20,6 +20,7 @@ from src.config.resolved_params import (
     SUPPLIER_TOPAZ_KOYUZ,
 )
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.models.request import RequestLine
 
 logger = logging.getLogger("finplan")
@@ -38,7 +39,7 @@ WITH ЗаявкиОсновныхПоставщиков AS (
         AND з.Дата > ?
         AND з.Проведен = 0x01
         AND (ном.ОсновнойПоставщик = ? OR ном.ОсновнойПоставщик = ?)
-        AND з.ДатаУтверждения >= ?
+        AND з.ДатаУтверждения >= ?{cut_qual}
 )
 SELECT
     кт.Заявка         AS request_ref,
@@ -50,7 +51,7 @@ JOIN bigsoft5_bi_storage.dbo.[Документы.КорректировкаЗа�
 JOIN ЗаявкиОсновныхПоставщиков AS подз ON подз.request_ref = кт.Заявка
 WHERE
     к.Проведен = 0x01
-    AND к.Дата >= ?
+    AND к.Дата >= ?{cut_main}
 GROUP BY кт.Заявка, кт.Номенклатура
 """
 
@@ -63,7 +64,9 @@ class CorrectionTotal:
     qty: float
 
 
-def extract_corrections(conn: pyodbc.Connection, date0: date, date1: date) -> list[CorrectionTotal]:
+def extract_corrections(
+    conn: pyodbc.Connection, date0: date, date1: date, as_of: datetime | None = None
+) -> list[CorrectionTotal]:
     params = (
         STATUS_APPROVED,
         date0,
@@ -72,7 +75,10 @@ def extract_corrections(conn: pyodbc.Connection, date0: date, date1: date) -> li
         date1,
         date1,
     )
-    rows = fetch_all(conn, CORRECTIONS_QUERY, params)
+    sql = CORRECTIONS_QUERY.format(
+        cut_qual=as_of_clause(as_of, "зт", "з"), cut_main=as_of_clause(as_of, "кт", "к")
+    )
+    rows = fetch_all(conn, sql, params)
     return [
         CorrectionTotal(
             request_ref=row.request_ref,

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from dataclasses import dataclass
 
 import pyodbc
 
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.models.request import RequestLine
 
 logger = logging.getLogger("finplan")
@@ -18,7 +20,7 @@ SELECT DISTINCT
     rt.Номенклатура  AS nomenclature_ref
 FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] AS rt
 JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] AS r ON r.Ссылка = rt.Ссылка
-WHERE r.Проведен = 0x01
+WHERE r.Проведен = 0x01{cut}
 """
 
 
@@ -28,8 +30,10 @@ class ReservationKey:
     nomenclature_ref: bytes
 
 
-def extract_reservation_keys(conn: pyodbc.Connection) -> set[tuple[bytes, bytes]]:
-    rows = fetch_all(conn, RESERVATIONS_QUERY)
+def extract_reservation_keys(
+    conn: pyodbc.Connection, as_of: datetime | None = None
+) -> set[tuple[bytes, bytes]]:
+    rows = fetch_all(conn, RESERVATIONS_QUERY.format(cut=as_of_clause(as_of, "rt", "r")))
     return {(row.request_ref, row.nomenclature_ref) for row in rows}
 
 

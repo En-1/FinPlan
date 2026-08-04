@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from decimal import Decimal
 
 import pyodbc
@@ -22,6 +23,7 @@ from src.config.resolved_params import (
     SUPPLIER_TOPAZ_KOYUZ,
 )
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import TabRow
 
@@ -44,26 +46,32 @@ JOIN (
     JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n2 ON n2.Ссылка = зт.Номенклатура
     WHERE з.Статус = ? AND з.Дата > ? AND з.Проведен = 0x01
       AND n2.ОсновнойПоставщик IN (?, ?) AND з.ДатаУтверждения >= ?
-      AND зт.AdmDeleted IS NULL
+      AND зт.AdmDeleted IS NULL{cut_qual}
 ) qual ON qual.request_ref = kt.Заявка
 JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = kt.Номенклатура
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
 -- Фильтр @Свойство убран по решению владельца (params.md; как в #Коррект B3) —
 -- корректировки без учёта флага «ИспользоватьДляАвторазмещения».
 WHERE kd.Проведен = 0x01 AND kt.СерияНоменклатуры = ? AND kd.Дата >= ?
-  AND kt.AdmDeleted IS NULL
+  AND kt.AdmDeleted IS NULL{cut_main}
 GROUP BY kt.Ссылка, kt.Номенклатура, kd.КонтрагентСклад, ng.АналитическаяГруппа
 """
 
 _EMPTY_SERIES = b"\x00" * 16
 
 
-def fetch_corrections(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
+def fetch_corrections(
+    conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
+) -> list[TabRow]:
+    sql = _SQL.format(
+        cut_qual=as_of_clause(as_of, "зт", "з"),
+        cut_main=as_of_clause(as_of, "kt", "kd"),
+    )
     params = (
         STATUS_APPROVED, period.date0, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY, period.date1,
         _EMPTY_SERIES, period.date1,
     )
-    rows = fetch_all(conn, _SQL, params)
+    rows = fetch_all(conn, sql, params)
     result = [
         TabRow(
             source="Коррект",

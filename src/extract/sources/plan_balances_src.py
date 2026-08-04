@@ -2,22 +2,34 @@
 
 B9a: остаток размещений = размещение − собрано, масса = qty × Номенклатура.СредняяМасса.
      Период = #ФаактДатаПлан.Поле1 (LEFT JOIN, без COALESCE).
-     Размещение.КоличествоШт — по флагу `PLAN_BALANCES_FROM_DOCS` (как в B6):
-       - True (по умолчанию): из ПЛАН-ДОКУМЕНТОВ `Документы.План.Товары` (`КоличествоШт − КоличествоШтБрак`),
-         фильтры владельца (Проведён, Дата>@ДОО1, СостояниеПлана<>«Закрыт») + прежняя область B9a
-         (ДатаОкончанияОтгрузки≥ТД−1, Номер>10000, Организация, ВидПлана≠«на склад 14», хак ОстаткиПланов.Итоги).
-         Причина — регистр `РазмещениеВПланы.Обороты` в BI ОТСТАЁТ (свежий план не доезжает).
-       - False: из регистра `РазмещениеВПланы.Обороты.КоличествоШт` (прежнее поведение).
-     «Собрано» в обоих случаях — из `РазмещениеВПланы.Обороты`; джойн — Заявка+Номенклатура+КлючиАналитики+План.
-B9b (переделка): по `ОстаткиПланов.Итоги@3999` — qty = КоличествоШтКПоступлению (флаг не влияет).
+B9b: по `ОстаткиПланов.Итоги@3999` — qty = КоличествоШтКПоступлению.
 
-Line-level (агрегация — #таб3). Все таблицы регистров/итогов/.Товары — `AdmDeleted IS NULL`.
+## Что изменила фича 003
+
+1. **Удалён gate `opn`.** До фичи оба варианта B9a содержали
+   `JOIN (SELECT DISTINCT План, Номенклатура FROM ОстаткиПланов.Итоги WHERE Период = @3999) opn`.
+   Такого соединения **нет ни в одном авторитетном источнике**: в `ВыборкаЭталон.sel` блок B9a
+   (стр. 793–838) читает `РегистрНакопления.РазмещениеВПланы` и содержит единственное
+   `ЛЕВОЕ СОЕДИНЕНИЕ` — с `#ФаактДатаПлан`; в `Выборка.sql` (стр. 487–505) — то же.
+   `ОстаткиПланов` встречается только в B9b. Gate был изобретением реализации этапа 2 и работал как
+   механизм «планы, появившиеся после утреннего батча, молча выпадают» → занижение
+   (docs/data-freshness.md, «Находка»). Удалён (FR-013, research §5).
+
+2. **Единый срез (FR-012).** В `strict` размещение берётся из **регистра** `РазмещениеВПланы.Обороты`
+   — как в эталоне. Вариант «из план-документов» (`PLAN_BALANCES_FROM_DOCS`) смешивал моменты:
+   `plc` (документы, «сейчас») − `sob` (регистр, «утро»), и ошибка росла вместе со свежестью `plc`.
+   Он остаётся доступным только в политике `latest` (диагностика).
+
+Line-level (агрегация — #таб3). Все таблицы — `AdmDeleted IS NULL`; отсечка `AdmInserted <= as_of`
+применяется ко всем инкрементальным фактовым таблицам, но НЕ к снимку `ОстаткиПланов.Итоги`
+(обнулила бы его целиком — см. `src/config/source_registry.py::SourceTable.cutoff`).
 Источник 'ОстатокПланов' → Биром=1 всегда → сверяется напрямую.
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from decimal import Decimal
 
 import pyodbc
@@ -27,12 +39,12 @@ from src.config.resolved_params import (
     ANALYTIC_GROUP_SILVER_CHAINS,
     ORG_SILVERLIGHT,
     ORG_ZOLOTO_I_STIL,
-    PLAN_BALANCES_FROM_DOCS,
     PLAN_STATE_CLOSED,
     PLAN_TYPE_WAREHOUSE_14,
     PROP_PLAN_DATE_MARK,
 )
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import TabRow
 
@@ -48,10 +60,10 @@ _FDP = """fdp AS (
     JOIN bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов] dr ON dr.Ссылка = tp.Ссылка
     JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl0 ON pl0.Ссылка = dr.ДокументОснование
          AND pl0.Дата > DATEADD(month, -2, ?) AND pl0.Проведен = 0x01
-    WHERE tp.СвойствоОснования = ? AND tp.AdmDeleted IS NULL
+    WHERE tp.СвойствоОснования = ? AND tp.AdmDeleted IS NULL{cut_fdp}
 )"""
 
-# B9a — размещение из ПЛАН-ДОКУМЕНТОВ (КолШт − Брак), собрано из регистра.
+# B9a — размещение из ПЛАН-ДОКУМЕНТОВ (КолШт − Брак), собрано из регистра. Только для latest.
 _B9A_DOCS = """
 WITH """ + _FDP + """,
 plc AS (
@@ -62,14 +74,14 @@ plc AS (
          AND pl.Проведен = 0x01 AND pl.Дата > ? AND pl.СостояниеПлана <> ?
          AND pl.ДатаОкончанияОтгрузки >= DATEADD(day, -1, ?) AND pl.Номер > 10000
          AND pl.Организация IN (?, ?) AND pl.ВидПлана <> ?
-    WHERE pt.AdmDeleted IS NULL
+    WHERE pt.AdmDeleted IS NULL{cut_plc}
     GROUP BY pt.Заявка, pt.Номенклатура, pt.КлючиАналитики, pt.Ссылка
 ),
 sob AS (
     SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka, План AS plan_ref,
            SUM(КоличествоШтСобрано) AS sob
     FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты]
-    WHERE AdmDeleted IS NULL
+    WHERE AdmDeleted IS NULL{cut_sob}
     GROUP BY Заявка, Номенклатура, КлючиАналитики, План
 )
 SELECT
@@ -88,18 +100,13 @@ SELECT
 FROM plc
 JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = plc.nom
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
-LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = plc.req
+LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = plc.req{cut_z}
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
 LEFT JOIN fdp ON fdp.plan_ref = plc.plan_ref
 LEFT JOIN sob ON sob.req = plc.req AND sob.nom = plc.nom AND sob.ka = plc.ka AND sob.plan_ref = plc.plan_ref
-JOIN (
-    SELECT DISTINCT План, Номенклатура
-    FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиПланов.Итоги]
-    WHERE Период = '3999-11-01' AND AdmDeleted IS NULL
-) opn ON opn.План = plc.plan_ref AND opn.Номенклатура = plc.nom
 """
 
-# B9a — размещение из регистра РазмещениеВПланы.Обороты (прежнее поведение).
+# B9a — размещение из регистра РазмещениеВПланы.Обороты (ЭТАЛОННОЕ поведение, strict).
 _B9A_REG = """
 WITH """ + _FDP + """
 SELECT
@@ -119,19 +126,15 @@ FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.Размещ�
 JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = ob.План
 JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = ob.Номенклатура
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
-LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = ob.Заявка
+LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = ob.Заявка{cut_z}
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
 LEFT JOIN fdp ON fdp.plan_ref = ob.План
-JOIN (
-    SELECT DISTINCT План, Номенклатура
-    FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиПланов.Итоги]
-    WHERE Период = '3999-11-01' AND AdmDeleted IS NULL
-) opn ON opn.План = ob.План AND opn.Номенклатура = ob.Номенклатура
 WHERE pl.ДатаОкончанияОтгрузки >= DATEADD(day, -1, ?)
   AND pl.Номер > 10000 AND pl.Организация IN (?, ?) AND pl.ВидПлана <> ?
-  AND ob.AdmDeleted IS NULL
+  AND ob.AdmDeleted IS NULL{cut_reg}
 """
 
+# B9b — снимок ОстаткиПланов.Итоги@3999. Отсечка к снимку НЕ применяется (обнулила бы его).
 _B9B = """
 SELECT
     ng.АналитическаяГруппа AS analytic_group_ref,
@@ -146,15 +149,37 @@ LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатур
 WHERE op.Период = ? AND pl.ДатаОкончанияОтгрузки >= ? AND pl.Номер > 10000
   AND pl.ВидПлана = ? AND ng.АналитическаяГруппа = ?
   AND ( pl.Организация = ? OR (pl.Организация = ? AND ng.АналитическаяГруппа = ?) )
-  AND op.AdmDeleted IS NULL
+  AND op.AdmDeleted IS NULL{cut_b9b}
 """
 
 
-def fetch_plan_balances(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
+def build_b9a_sql(as_of: datetime | None, *, from_docs: bool) -> str:
+    """Собрать SQL блока B9a под выбранный источник размещения и отсечку (вынесено для тестов)."""
+    if from_docs:
+        return _B9A_DOCS.format(
+            cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
+            cut_plc=as_of_clause(as_of, "pt", "pl"),
+            cut_sob=as_of_clause(as_of, ""),
+            cut_z=as_of_clause(as_of, "z"),
+        )
+    return _B9A_REG.format(
+        cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
+        cut_reg=as_of_clause(as_of, "ob", "pl"),
+        cut_z=as_of_clause(as_of, "z"),
+    )
+
+
+def fetch_plan_balances(
+    conn: pyodbc.Connection,
+    period: PeriodParams,
+    as_of: datetime | None = None,
+    *,
+    placement_from_docs: bool = False,
+) -> list[TabRow]:
     result: list[TabRow] = []
 
-    if PLAN_BALANCES_FROM_DOCS:
-        b9a_sql = _B9A_DOCS
+    b9a_sql = build_b9a_sql(as_of, from_docs=placement_from_docs)
+    if placement_from_docs:
         b9a_params: tuple[object, ...] = (
             period.date1, PROP_PLAN_DATE_MARK,                 # fdp
             period.shipping_end1, PLAN_STATE_CLOSED,           # plc: Дата>@ДОО1, СостояниеПлана<>Закрыт
@@ -162,7 +187,6 @@ def fetch_plan_balances(conn: pyodbc.Connection, period: PeriodParams) -> list[T
             ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, PLAN_TYPE_WAREHOUSE_14,  # plc: Организация, ВидПлана<>14
         )
     else:
-        b9a_sql = _B9A_REG
         b9a_params = (
             period.date1, PROP_PLAN_DATE_MARK,                 # fdp
             period.today, ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, PLAN_TYPE_WAREHOUSE_14,  # WHERE
@@ -179,7 +203,7 @@ def fetch_plan_balances(conn: pyodbc.Connection, period: PeriodParams) -> list[T
             cw_channel_ref=r.cw_ref, cw_field3_ref=r.cw_ref, actuality_date=r.actuality_date,
         ))
 
-    b9b = fetch_all(conn, _B9B, (
+    b9b = fetch_all(conn, _B9B.format(cut_b9b=as_of_clause(as_of, "pl")), (
         _SENTINEL, period.today, PLAN_TYPE_WAREHOUSE_14, ANALYTIC_GROUP_CHAINS,
         ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, ANALYTIC_GROUP_SILVER_CHAINS,
     ))
@@ -195,5 +219,5 @@ def fetch_plan_balances(conn: pyodbc.Connection, period: PeriodParams) -> list[T
 
     logger.info("B9a/B9b ОстатокПланов: строк #таб=%d (B9a=%d, B9b=%d, размещение из %s)",
                 len(result), len(b9a), len(b9b),
-                "план-документов" if PLAN_BALANCES_FROM_DOCS else "регистра")
+                "план-документов" if placement_from_docs else "регистра")
     return result

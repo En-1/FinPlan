@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 import pyodbc
 
 from src.config.resolved_params import STATUS_APPROVED
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.extract.contractor_warehouse import resolve_contractor_warehouse
 from src.models.request import RequestLine
 
@@ -40,7 +41,7 @@ LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Контрагенты
 WHERE
     r.Проведен = 0x01
     AND r.Статус = ?
-    AND r.Дата >= ?
+    AND r.Дата >= ?{cut}
 """
 
 
@@ -49,7 +50,9 @@ class RequestsFilter:
     date1: date
 
 
-def extract_requests(conn: pyodbc.Connection, f: RequestsFilter) -> list[RequestLine]:
+def extract_requests(
+    conn: pyodbc.Connection, f: RequestsFilter, as_of: datetime | None = None
+) -> list[RequestLine]:
     """Выполнить выгрузку заявок (FR-002). Read-only (FR-011).
 
     Фильтр статуса покрывает только «Утвержден» — GUID статуса «несогласована» не резолвлен
@@ -60,7 +63,9 @@ def extract_requests(conn: pyodbc.Connection, f: RequestsFilter) -> list[Request
         "Фильтр статуса покрывает только 'Утвержден'; GUID статуса 'несогласована' не резолвлен "
         "(pending_params.py) — раздел 'requests' будет not_covered в отчёте о сверке"
     )
-    rows = fetch_all(conn, REQUESTS_QUERY, (STATUS_APPROVED, f.date1))
+    rows = fetch_all(
+        conn, REQUESTS_QUERY.format(cut=as_of_clause(as_of, "r", "rt")), (STATUS_APPROVED, f.date1)
+    )
     result: list[RequestLine] = []
     for row in rows:
         cw = resolve_contractor_warehouse(

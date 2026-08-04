@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 import pyodbc
 
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 
 logger = logging.getLogger("finplan")
 
@@ -24,7 +25,7 @@ SELECT
     SUM(КоличествоШт)         AS qty_pcs,
     SUM(КоличествоШтСобрано)  AS qty_pcs_assembled
 FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты]
-WHERE Период >= ? AND Период < ?
+WHERE Период >= ? AND Период < ?{cut}
 GROUP BY План, Номенклатура
 """
 
@@ -38,9 +39,11 @@ class PlanTurnoverRow:
 
 
 def extract_plan_turnovers(
-    conn: pyodbc.Connection, period_start: date, period_end: date
+    conn: pyodbc.Connection, period_start: date, period_end: date, as_of: datetime | None = None
 ) -> list[PlanTurnoverRow]:
-    rows = fetch_all(conn, PLAN_TURNOVERS_QUERY, (period_start, period_end))
+    rows = fetch_all(
+        conn, PLAN_TURNOVERS_QUERY.format(cut=as_of_clause(as_of, "")), (period_start, period_end)
+    )
     result = [
         PlanTurnoverRow(
             plan_ref=row.plan_ref,

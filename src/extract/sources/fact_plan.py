@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from decimal import Decimal
 
 import pyodbc
@@ -26,6 +27,7 @@ from src.config.resolved_params import (
     PROP_PLAN_DATE_MARK,
 )
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import SourceKind, TabRow
 
@@ -40,7 +42,7 @@ WITH fdp AS (
     JOIN bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов] dr ON dr.Ссылка = tp.Ссылка
     JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl0 ON pl0.Ссылка = dr.ДокументОснование
          AND pl0.Дата > DATEADD(month, -2, ?) AND pl0.Проведен = 0x01
-    WHERE tp.СвойствоОснования = ? AND tp.AdmDeleted IS NULL
+    WHERE tp.СвойствоОснования = ? AND tp.AdmDeleted IS NULL{cut_fdp}
 ),
 ri AS (
     SELECT Ссылка AS nom, Размер AS sz, AVG(СредняяМасса) AS avgmass
@@ -56,7 +58,7 @@ FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] pt
 JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = pt.Ссылка
 JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = pt.Номенклатура
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
-LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = pt.Заявка
+LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = pt.Заявка{cut_z}
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Склады] ws ON ws.Ссылка = z.КонтрагентСклад
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Контрагенты] kc ON kc.Ссылка = z.КонтрагентСклад
@@ -69,7 +71,7 @@ WHERE pl.Дата > ?
   AND pl.Организация IN (?, ?)
   AND COALESCE(ws.Наименование, kc.Наименование) NOT LIKE N'%ТОпаз%'
   AND NOT (vp.Наименование LIKE N'%клейм%' AND vp.Наименование NOT LIKE N'%повтор%')
-  AND pt.AdmDeleted IS NULL
+  AND pt.AdmDeleted IS NULL{cut_main}
 """
 
 _B1_SELECT = """
@@ -140,18 +142,33 @@ def _to_tab(row: pyodbc.Row, source: SourceKind) -> TabRow:
     )
 
 
-def fetch_fact_plan(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
+def _sql(select: str, as_of: datetime | None, tail: str = "") -> str:
+    """Собрать запрос блока с отсечкой согласованности (as_of=None → без отсечки, политика latest)."""
+    return (
+        _CTE.format(cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"))
+        + select
+        + _FROM_WHERE.format(
+            cut_main=as_of_clause(as_of, "pt", "pl"), cut_z=as_of_clause(as_of, "z")
+        )
+        + tail
+    )
+
+
+def fetch_fact_plan(
+    conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
+) -> list[TabRow]:
     """B1 ФактПлан — строки #таб."""
-    rows = fetch_all(conn, _CTE + _B1_SELECT + _FROM_WHERE, _params(period))
+    rows = fetch_all(conn, _sql(_B1_SELECT, as_of), _params(period))
     result = [_to_tab(r, "ФактПлан") for r in rows]
     logger.info("B1 ФактПлан: строк #таб=%d", len(result))
     return result
 
 
-def fetch_fact_brak(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
+def fetch_fact_brak(
+    conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
+) -> list[TabRow]:
     """B2 ФактБрак — строки #таб (только pt.КоличествоШт>0)."""
-    sql = _CTE + _B2_SELECT + _FROM_WHERE + " AND pt.КоличествоШт > 0"
-    rows = fetch_all(conn, sql, _params(period))
+    rows = fetch_all(conn, _sql(_B2_SELECT, as_of, " AND pt.КоличествоШт > 0"), _params(period))
     result = [_to_tab(r, "ФактБрак") for r in rows]
     logger.info("B2 ФактБрак: строк #таб=%d", len(result))
     return result

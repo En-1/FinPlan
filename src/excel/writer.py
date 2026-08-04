@@ -13,13 +13,57 @@ from decimal import Decimal
 from pathlib import Path
 
 from openpyxl import Workbook  # type: ignore[import-untyped]
+from openpyxl.styles import Font  # type: ignore[import-untyped]
 
+from src.models.run_metadata import RunMetadata
+from src.reconcile.freshness_report import humanize_lag
 from src.transform.report import COLUMNS, ReportRow
 
 logger = logging.getLogger("finplan")
 
 
-def write_report_xlsx(rows: list[ReportRow], output_dir: str, run_id: str, period: date) -> str:
+_LATEST_MARK = (
+    "НЕСОГЛАСОВАННЫЙ СРЕЗ — только для диагностики, не использовать для планирования"
+)
+
+
+def _write_metadata_sheet(wb: Workbook, run_metadata: RunMetadata) -> None:
+    """Лист «Метаданные»: as_of, политика, ограничивающие таблицы, свежесть источников (FR-017)."""
+    d = run_metadata.as_of_decision
+    ws = wb.create_sheet("Метаданные")
+    if d is not None and d.policy == "latest":
+        ws.append([_LATEST_MARK])
+        ws["A1"].font = Font(bold=True, color="FFC00000")
+    ws.append(["run_id", run_metadata.run_id])
+    ws.append(["Результат валиден", "да" if run_metadata.result_valid else "НЕТ (свежесть изменилась)"])
+    if d is None:
+        ws.append(["as_of", "не вычислялся"])
+        return
+    ws.append(["as_of", d.as_of.strftime("%Y-%m-%d %H:%M:%S") if d.as_of else "не применён (latest)"])
+    ws.append(["Политика as_of", d.policy])
+    ws.append(["Источник as_of", d.source])
+    ws.append(["Замер выполнен", d.measured_at.strftime("%Y-%m-%d %H:%M:%S")])
+    ws.append(["Отставание as_of", humanize_lag(d.lag_seconds)])
+    ws.append(["as_of опустили", ", ".join(d.limiting_tables) or "—"])
+    for w in d.warnings:
+        ws.append(["Предупреждение", w])
+    ws.append([])
+    ws.append(["Свежесть источников", "класс", "режим загрузки", "свежесть", "отставание", "в as_of"])
+    for f in d.freshness:
+        ws.append([
+            f.table, f.kind, f.load_mode,
+            f.vintage.strftime("%Y-%m-%d %H:%M:%S") if f.vintage else "нет данных",
+            humanize_lag(f.lag_seconds), "да" if f.in_as_of else "нет",
+        ])
+
+
+def write_report_xlsx(
+    rows: list[ReportRow],
+    output_dir: str,
+    run_id: str,
+    period: date,
+    run_metadata: RunMetadata | None = None,
+) -> str:
     """Записать отчёт в `<output_dir>/otchet_zapusk_<period>_<run_id>.xlsx`. Вернуть путь к файлу."""
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     filename = f"otchet_zapusk_{period.isoformat()}_{run_id[:8]}.xlsx"
@@ -40,6 +84,9 @@ def write_report_xlsx(rows: list[ReportRow], output_dir: str, run_id: str, perio
     for col in (5, 7):
         for row_cells in ws.iter_rows(min_row=2, min_col=col, max_col=col):
             row_cells[0].number_format = "0.000"
+
+    if run_metadata is not None:
+        _write_metadata_sheet(wb, run_metadata)
 
     wb.save(path)
     logger.info("Excel-отчёт сохранён: %s (строк=%d)", path, len(rows))

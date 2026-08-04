@@ -3,42 +3,67 @@
 Нетто (Поле1) на грануляции Заявка+Номенклатура+КлючиАналитики:
   Поле1 = Заказ − Корректировка − Собрано − Отправлено − резерв − (размещение − собрано_размещения)
 
-Размещение (Размещение.КоличествоШт) — по флагу `PLAN_BALANCES_FROM_DOCS`:
-  - True (по умолчанию): из ПЛАН-ДОКУМЕНТОВ `Документы.План.Товары` (Проведён, Дата > @ДОО1,
-    СостояниеПлана <> «Закрыт»), `КоличествоШт − КоличествоШтБрак`. Причина — производный регистр
-    `РазмещениеВПланы.Обороты` в BI ОТСТАЁТ (свежий план не доезжает); план-документы актуальны
-    (сверка: заявка 0178820630 → 238 = 1С, регистр давал 223).
-  - False: из `РазмещениеВПланы.Обороты.КоличествоШт` (прежнее поведение).
-  «Собрано» размещения в обоих случаях — из `РазмещениеВПланы.Обороты.КоличествоШтСобрано`
-  (у свежего плана оно 0, поэтому лаг регистра здесь не мешает). Джойн размещения с остатками —
-  по Заявка+Номенклатура+КлючиАналитики.
+## Резерв (фича 003, FR-006/FR-007)
 
-Резерв: `РезервированиеТоваровСоСклада.Итоги` (СерияНоменклатуры=@СерияНом, >0). В BI регистры резерва
-и остатков заявок не пересекаются по заявкам → вычет резерва фактически 0 (ограничение источника, не баг).
+Источник — **движения** `РегистрыНакопления.РезервированиеТоваровСоСклада`:
+`SUM(±КоличествоШт)` со знаком по `ВидДвижения` (0 приход, 1 расход), `Активность = 0x01`,
+`СерияНоменклатуры = @СерияНом`, отсечка по `AdmInserted <= as_of`, ключ
+Заявка+Номенклатура+ИДХарактеристики+ПартияГарнитурНомер, `HAVING SUM(...) > 0`.
+
+Прежний источник `РезервированиеТоваровСоСклада.Итоги` **удалён навсегда**: он содержит данные
+2023-09-24 (три независимых замера), ключи заявок 2026 в нём отсутствуют, поэтому резерв вычитался
+фактически как ноль. Замер вклада (specs/003-*/research.md §3): резерв затрагивает 935 из 4 323 заявок
+и уменьшает нетто примерно на 12 % (28 390 из 232 789 шт) — то есть дефект реальный, но расхождение
+B6 ≈ 2× с 1С-golden он **не объясняет** (прежняя гипотеза docs/data-freshness.md по величине не
+подтвердилась).
+
+Вывод резерва «из документов-регистраторов» **не реализуется**: 41 % расхода приходится на
+`Регистратор_TRef = 0x00002F31` — тип документа, не синхронизированный в BI (research §2), поэтому
+обязательная сверка REQ-2 не сошлась бы by design.
+
+## Источник остатков заявок (`REQUEST_BALANCES_SOURCE`, FR-010/FR-011)
+
+- `itogi` (по умолчанию) — снимок `ОстаткиЗаявок.Итоги@3999`. Выбран по результату **обязательной**
+  сверки REQ-3, а не по инерции: по общим ключам движения совпадают со снимком в 98,53 % случаев, но
+  содержат +43 762 ключа исторического хвоста, из-за чего нетто по движениям 483 225 против 233 425
+  (2,07 ×). Правило REQ-3 «не совпало → не внедрять» → переход заблокирован (research §4).
+- `moves` — только диагностика (воспроизводит замер).
+- `itogi_plus_delta` — снимок + движения, загруженные ПОСЛЕ снимка (аналог виртуальной `.Остатки`
+  в 1С). Задел: в `strict` выигрыша не даёт, т.к. `as_of` и так опущен до утреннего батча.
+
+## Размещение (FR-012)
+
+В `strict` источник — **регистр** `РазмещениеВПланы.Обороты` (как в эталоне: `.sel` стр. 681,
+`Выборка.sql` стр. 494). Вариант «из план-документов» (`PLAN_BALANCES_FROM_DOCS`) остаётся только для
+`latest`/диагностики: он смешивает срезы (`plc` «сейчас» − `sob` «утро»), и ошибка растёт вместе со
+свежестью `plc` (docs/data-freshness.md, правило 7).
 
 СрМ = ЕСЛИ Σ(Заявка.Товары.КоличествоШт)>0 ТО Σ(Количество)/Σ(КоличествоШт) ИНАЧЕ Номенклатура.СредняяМасса.
 WHERE Поле1>0 И (ДатаАктуальности > ТД+7дн ИЛИ КС.Наим ПОДОБНО %передел%/%упак%).
 Тип строки: ОстаткиНепр если НеПроизводится/¬Освоено/ВДоработке, иначе Остатки.
 
-Все .Итоги/.Обороты/.Товары — `AdmDeleted IS NULL`.
+Все таблицы — `AdmDeleted IS NULL`. Отсечка `AdmInserted <= as_of` — ко всем инкрементальным фактовым
+таблицам; к снимку `ОстаткиЗаявок.Итоги` отсечка НЕ применяется (обнулила бы его целиком, см.
+`src/config/source_registry.py::SourceTable.cutoff`).
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from decimal import Decimal
 from typing import cast
 
 import pyodbc
 
 from src.config.resolved_params import (
-    PLAN_BALANCES_FROM_DOCS,
     PLAN_STATE_CLOSED,
     STATUS_APPROVED,
     SUPPLIER_KOSTROMA_CHAIN_FACTORY,
     SUPPLIER_TOPAZ_KOYUZ,
 )
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import SourceKind, TabRow
 
@@ -47,7 +72,59 @@ logger = logging.getLogger("finplan")
 _SENTINEL = "3999-11-01"
 _EMPTY_SERIES = b"\x00" * 16
 
-# размещение.КоличествоШт из ПЛАН-ДОКУМЕНТОВ (актуально) + «собрано» из регистра. Ключ — Заявка+Ном+КА.
+_ITOGI = "bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок.Итоги]"
+_MOVES = "bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок]"
+
+# --- Резерв: движения регистра со знаком по ВидДвижения (FR-007) -----------------------------------
+_REZ = """rez AS (
+    SELECT Заявка AS req, Номенклатура AS nom, ИДХарактеристики AS idh, ПартияГарнитурНомер AS pgn,
+           SUM(CASE WHEN ВидДвижения = 0 THEN КоличествоШт ELSE -КоличествоШт END) AS kolost
+    FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РезервированиеТоваровСоСклада]
+    WHERE Активность = 0x01 AND СерияНоменклатуры = ? AND AdmDeleted IS NULL{cut}
+    GROUP BY Заявка, Номенклатура, ИДХарактеристики, ПартияГарнитурНомер
+    HAVING SUM(CASE WHEN ВидДвижения = 0 THEN КоличествоШт ELSE -КоличествоШт END) > 0
+)"""
+
+# --- Остатки заявок: три источника (FR-010/FR-011) -------------------------------------------------
+_OST_ITOGI = f"""ost AS (
+    SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka,
+           SUM(КоличествоШтЗаказ) AS zakaz, SUM(КоличествоШтКорректировка) AS korr,
+           SUM(КоличествоШтСобрано) AS sobr, SUM(КоличествоШтОтправлено) AS otpr
+    FROM {_ITOGI}
+    WHERE Период = ? AND AdmDeleted IS NULL
+    GROUP BY Заявка, Номенклатура, КлючиАналитики
+)"""
+
+_OST_MOVES = f"""ost AS (
+    SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka,
+           SUM(КоличествоШтЗаказ) AS zakaz, SUM(КоличествоШтКорректировка) AS korr,
+           SUM(КоличествоШтСобрано) AS sobr, SUM(КоличествоШтОтправлено) AS otpr
+    FROM {_MOVES}
+    WHERE Активность = 0x01 AND AdmDeleted IS NULL{{cut}}
+    GROUP BY Заявка, Номенклатура, КлючиАналитики
+)"""
+
+# Снимок + накат движений, загруженных ПОСЛЕ снимка (аналог виртуальной .Остатки в 1С).
+_OST_ITOGI_PLUS_DELTA = f"""ost AS (
+    SELECT req, nom, ka, SUM(zakaz) AS zakaz, SUM(korr) AS korr, SUM(sobr) AS sobr, SUM(otpr) AS otpr
+    FROM (
+        SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka,
+               КоличествоШтЗаказ AS zakaz, КоличествоШтКорректировка AS korr,
+               КоличествоШтСобрано AS sobr, КоличествоШтОтправлено AS otpr
+        FROM {_ITOGI}
+        WHERE Период = ? AND AdmDeleted IS NULL
+        UNION ALL
+        SELECT Заявка, Номенклатура, КлючиАналитики,
+               КоличествоШтЗаказ, КоличествоШтКорректировка,
+               КоличествоШтСобрано, КоличествоШтОтправлено
+        FROM {_MOVES}
+        WHERE Активность = 0x01 AND AdmDeleted IS NULL
+          AND AdmInserted > (SELECT MAX(AdmInserted) FROM {_ITOGI}){{cut}}
+    ) u
+    GROUP BY req, nom, ka
+)"""
+
+# --- Размещение: из план-документов (только latest/диагностика) ------------------------------------
 _RZM_DOCS = """rzm AS (
     SELECT p.req AS req, p.nom AS nom, p.ka AS ka, p.kol AS kol, COALESCE(s.sob, 0) AS sob
     FROM (
@@ -56,65 +133,61 @@ _RZM_DOCS = """rzm AS (
         FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] pt
         JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = pt.Ссылка
              AND pl.Проведен = 0x01 AND pl.Дата > ? AND pl.СостояниеПлана <> ?
-        WHERE pt.AdmDeleted IS NULL
+        WHERE pt.AdmDeleted IS NULL{cut_docs}
         GROUP BY pt.Заявка, pt.Номенклатура, pt.КлючиАналитики
     ) p
     LEFT JOIN (
         SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka, SUM(КоличествоШтСобрано) AS sob
         FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты]
-        WHERE AdmDeleted IS NULL
+        WHERE AdmDeleted IS NULL{cut_reg}
         GROUP BY Заявка, Номенклатура, КлючиАналитики
     ) s ON s.req = p.req AND s.nom = p.nom AND s.ka = p.ka
 )"""
 
-# размещение из регистра РазмещениеВПланы.Обороты (прежнее поведение). Ключ — Заявка+Ном+КА.
+# --- Размещение: из регистра (эталонное поведение, используется в strict) --------------------------
 _RZM_REG = """rzm AS (
     SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka,
            SUM(КоличествоШт) AS kol, SUM(КоличествоШтСобрано) AS sob
     FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты]
-    WHERE AdmDeleted IS NULL
+    WHERE AdmDeleted IS NULL{cut_reg}
     GROUP BY Заявка, Номенклатура, КлючиАналитики
 )"""
 
 _SQL_TEMPLATE = """
-WITH rez AS (
-    SELECT Заявка AS req, Номенклатура AS nom, ИДХарактеристики AS idh, ПартияГарнитурНомер AS pgn,
-           SUM(КоличествоШт) AS kolost
-    FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РезервированиеТоваровСоСклада.Итоги]
-    WHERE Период = ? AND СерияНоменклатуры = ? AND КоличествоШт > 0 AND AdmDeleted IS NULL
-    GROUP BY Заявка, Номенклатура, ИДХарактеристики, ПартияГарнитурНомер
-),
+WITH {rez_cte},
 kamap AS (
     SELECT КлючиАналитики AS ka, MIN(ИДХарактеристики) AS idh, MIN(ПартияГарнитурНомер) AS pgn
-    FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] WHERE AdmDeleted IS NULL GROUP BY КлючиАналитики
+    FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары]
+    WHERE AdmDeleted IS NULL{cut_kamap}
+    GROUP BY КлючиАналитики
 ),
 {rzm_cte},
+{ost_cte},
 zt AS (
     SELECT Ссылка AS req, Номенклатура AS nom, КлючиАналитики AS ka,
            SUM(КоличествоШт) AS zqty, SUM(Количество) AS zmass
     FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары]
-    WHERE AdmDeleted IS NULL
+    WHERE AdmDeleted IS NULL{cut_zt}
     GROUP BY Ссылка, Номенклатура, КлючиАналитики
 ),
 netto AS (
     SELECT
-        o.Заявка AS req, o.Номенклатура AS nom, o.КлючиАналитики AS ka,
-        o.КоличествоШтЗаказ - o.КоличествоШтКорректировка - o.КоличествоШтСобрано - o.КоличествоШтОтправлено
+        o.req AS req, o.nom AS nom, o.ka AS ka,
+        o.zakaz - o.korr - o.sobr - o.otpr
           - COALESCE(rez.kolost, 0) - (COALESCE(rzm.kol, 0) - COALESCE(rzm.sob, 0)) AS pole1,
         CASE WHEN COALESCE(zt.zqty, 0) > 0
              THEN CAST(zt.zmass / zt.zqty AS numeric(10,3))
              ELSE n.СредняяМасса END AS srm,
         n.НеПроизводится AS not_produced, n.Освоено AS mastered, n.ВДоработке AS in_refine,
         n.НоменклатурнаяГруппа AS nom_group
-    FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок.Итоги] o
-    JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z0 ON z0.Ссылка = o.Заявка AND z0.Статус = ?
-    JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n ON n.Ссылка = o.Номенклатура
+    FROM ost o
+    JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z0 ON z0.Ссылка = o.req AND z0.Статус = ?{cut_z0}
+    JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n ON n.Ссылка = o.nom
          AND n.ОсновнойПоставщик IN (?, ?)
-    LEFT JOIN kamap km ON km.ka = o.КлючиАналитики
-    LEFT JOIN rez ON rez.req = o.Заявка AND rez.nom = o.Номенклатура AND rez.idh = km.idh AND rez.pgn = km.pgn
-    LEFT JOIN rzm ON rzm.req = o.Заявка AND rzm.nom = o.Номенклатура AND rzm.ka = o.КлючиАналитики
-    LEFT JOIN zt ON zt.req = o.Заявка AND zt.nom = o.Номенклатура AND zt.ka = o.КлючиАналитики
-    WHERE o.Период = ? AND o.AdmDeleted IS NULL
+    LEFT JOIN kamap km ON km.ka = o.ka
+    LEFT JOIN rez ON rez.req = o.req AND rez.nom = o.nom AND rez.idh = km.idh AND rez.pgn = km.pgn
+    LEFT JOIN rzm ON rzm.req = o.req AND rzm.nom = o.nom AND rzm.ka = o.ka
+    LEFT JOIN zt ON zt.req = o.req AND zt.nom = o.nom AND zt.ka = o.ka
 )
 SELECT
     dc.ВидДоговора AS contract_type_ref,
@@ -131,7 +204,7 @@ SELECT
     z.КонтрагентСклад AS cw_ref,
     z.ДатаАктуальности AS actuality_date
 FROM netto
-JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = netto.req
+JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = netto.req{cut_z}
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = netto.nom_group
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Склады] ws ON ws.Ссылка = z.КонтрагентСклад
@@ -143,25 +216,54 @@ WHERE netto.pole1 > 0
 """
 
 
-def fetch_balances(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
-    sql = _SQL_TEMPLATE.format(rzm_cte=_RZM_DOCS if PLAN_BALANCES_FROM_DOCS else _RZM_REG)
-    params: tuple[object, ...]
-    if PLAN_BALANCES_FROM_DOCS:
-        params = (
-            _SENTINEL, _EMPTY_SERIES,                       # rez CTE (Период, СерияНоменклатуры)
-            period.shipping_end1, PLAN_STATE_CLOSED,        # rzm-docs (Дата > @ДОО1, СостояниеПлана <> Закрыт)
-            STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY,  # netto joins
-            _SENTINEL,                                      # netto o.Период
-            period.today,                                   # ДатаАктуальности > ТД+7
-        )
-    else:
-        params = (
-            _SENTINEL, _EMPTY_SERIES,                       # rez CTE
-            STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY,  # netto joins
-            _SENTINEL,                                      # netto o.Период
-            period.today,                                   # ДатаАктуальности > ТД+7
-        )
-    rows = fetch_all(conn, sql, params)
+def build_balances_sql(
+    as_of: datetime | None, *, placement_from_docs: bool, request_source: str
+) -> str:
+    """Собрать SQL блока B6 под выбранные источники и отсечку (вынесено для тестируемости)."""
+    if request_source == "itogi":
+        ost_cte = _OST_ITOGI
+    elif request_source == "moves":
+        ost_cte = _OST_MOVES.format(cut=as_of_clause(as_of, ""))
+    elif request_source == "itogi_plus_delta":
+        ost_cte = _OST_ITOGI_PLUS_DELTA.format(cut=as_of_clause(as_of, ""))
+    else:  # pragma: no cover — значение валидируется в settings.load_request_balances_source
+        raise ValueError(f"Неизвестный источник остатков заявок: {request_source!r}")
+
+    rzm_cte = (
+        _RZM_DOCS.format(cut_docs=as_of_clause(as_of, "pt", "pl"), cut_reg=as_of_clause(as_of, ""))
+        if placement_from_docs
+        else _RZM_REG.format(cut_reg=as_of_clause(as_of, ""))
+    )
+    return _SQL_TEMPLATE.format(
+        rez_cte=_REZ.format(cut=as_of_clause(as_of, "")),
+        cut_kamap=as_of_clause(as_of, ""),
+        rzm_cte=rzm_cte,
+        ost_cte=ost_cte,
+        cut_zt=as_of_clause(as_of, ""),
+        cut_z0=as_of_clause(as_of, "z0"),
+        cut_z=as_of_clause(as_of, "z"),
+    )
+
+
+def fetch_balances(
+    conn: pyodbc.Connection,
+    period: PeriodParams,
+    as_of: datetime | None = None,
+    *,
+    placement_from_docs: bool = False,
+    request_source: str = "itogi",
+) -> list[TabRow]:
+    sql = build_balances_sql(
+        as_of, placement_from_docs=placement_from_docs, request_source=request_source
+    )
+    params: list[object] = [_EMPTY_SERIES]                       # rez CTE (СерияНоменклатуры)
+    if placement_from_docs:
+        params += [period.shipping_end1, PLAN_STATE_CLOSED]      # rzm-docs (Дата > @ДОО1, <> Закрыт)
+    if request_source in ("itogi", "itogi_plus_delta"):
+        params += [_SENTINEL]                                    # ost CTE (Период снимка)
+    params += [STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY]
+    params += [period.today]                                     # ДатаАктуальности > ТД+7
+    rows = fetch_all(conn, sql, tuple(params))
     result = [
         TabRow(
             source=cast(SourceKind, r.source),
@@ -174,6 +276,8 @@ def fetch_balances(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow
         )
         for r in rows
     ]
-    logger.info("B6 Остатки: строк #таб=%d (размещение из %s)",
-                len(result), "план-документов" if PLAN_BALANCES_FROM_DOCS else "регистра")
+    logger.info(
+        "B6 Остатки: строк #таб=%d (остатки из %s, размещение из %s)",
+        len(result), request_source, "план-документов" if placement_from_docs else "регистра",
+    )
     return result

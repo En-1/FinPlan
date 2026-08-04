@@ -24,12 +24,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 import pyodbc
 
 from src.config.resolved_params import STATUS_APPROVED, SUPPLIER_KOSTROMA_CHAIN_FACTORY, SUPPLIER_TOPAZ_KOYUZ
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 
 logger = logging.getLogger("finplan")
 
@@ -83,7 +84,7 @@ JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] A
 WHERE
     ост.Период = ?
     AND з.Статус = ?
-    AND (ном.ОсновнойПоставщик = ? OR ном.ОсновнойПоставщик = ?)
+    AND (ном.ОсновнойПоставщик = ? OR ном.ОсновнойПоставщик = ?){cut}
 """
 
 
@@ -102,9 +103,11 @@ def extract_plan_balances(conn: pyodbc.Connection) -> list[PlanBalanceRow]:
     return result
 
 
-def extract_request_balances(conn: pyodbc.Connection) -> list[RequestBalanceRow]:
+def extract_request_balances(
+    conn: pyodbc.Connection, as_of: datetime | None = None
+) -> list[RequestBalanceRow]:
     params = (SENTINEL_PERIOD, STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY)
-    rows = fetch_all(conn, REQUEST_BALANCES_QUERY, params)
+    rows = fetch_all(conn, REQUEST_BALANCES_QUERY.format(cut=as_of_clause(as_of, "з")), params)
     result = [
         RequestBalanceRow(
             request_ref=row.request_ref,

@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 import pyodbc
 
 from src.config.resolved_params import METAL_GOLD, PLAN_STATE_CLOSED, PLAN_TYPE_EXCLUDED_RECUT
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.models.plan import PlanLine
 
 logger = logging.getLogger("finplan")
@@ -45,7 +46,7 @@ WHERE
     AND p.Дата >= ?
     AND p.Номер > 10000
     AND ном.ОсновнойМеталл = ?
-    AND p.СостояниеПлана = ?
+    AND p.СостояниеПлана = ?{cut}
 """
 
 
@@ -66,9 +67,11 @@ def build_plans_params(f: PlansFilter) -> tuple[object, ...]:
     )
 
 
-def extract_plans(conn: pyodbc.Connection, f: PlansFilter) -> list[PlanLine]:
-    """Выполнить выгрузку планов (FR-001). Read-only (FR-011)."""
-    rows = fetch_all(conn, PLANS_QUERY, build_plans_params(f))
+def extract_plans(
+    conn: pyodbc.Connection, f: PlansFilter, as_of: datetime | None = None
+) -> list[PlanLine]:
+    """Выполнить выгрузку планов (FR-001). Read-only (FR-011), отсечка по as_of (фича 003)."""
+    rows = fetch_all(conn, PLANS_QUERY.format(cut=as_of_clause(as_of, "p", "pt")), build_plans_params(f))
     result = [
         PlanLine(
             plan_ref=row.plan_ref,

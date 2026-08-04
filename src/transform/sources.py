@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 
 import pyodbc
 
@@ -39,21 +40,48 @@ class CoverageNote:
 COVERAGE_NOTES: tuple[CoverageNote, ...] = (
     CoverageNote("Перезаказ", "Блок 'Перезаказ' (.sel) не перенесён — задокументированный пробел (~10 строк)."),
     CoverageNote("Монт", "Колонка 'Монт' (УЕ) не считается — регистр УеПоНоменклатуре не синхронизирован."),
-    CoverageNote("src_Остатки", "BI-семантика ОстаткиЗаявок.Итоги (кумулятив vs текущий остаток) — нетто завышен, см. research §10."),
-    CoverageNote("src_ОстатокПланов", "BI-реконструкция РазмещениеВПланы (нет базового регистра) — зазор ~1%, см. research §10."),
+    CoverageNote(
+        "src_Остатки",
+        "Источник — снимок ОстаткиЗаявок.Итоги на as_of прогона (осознанный выбор: переход на движения "
+        "заблокирован гейтом REQ-3 — они исторически неполны и дали бы 2,07×; specs/003-*/research.md §4). "
+        "Резерв с фичи 003 вычитается из движений регистра (ранее — из мёртвой .Итоги 2023 г., т.е. как ноль).",
+    ),
+    CoverageNote(
+        "src_ОстатокПланов",
+        "Источник — эталонный регистр РазмещениеВПланы.Обороты (как в ВыборкаЭталон.sel стр. 793-838). "
+        "Неэталонный gate по ОстаткиПланов.Итоги удалён в фиче 003 (specs/003-*/research.md §5); "
+        "смешанный срез plc/sob устранён — блок читается на одном as_of.",
+    ),
+    CoverageNote(
+        "B8_СОстСУ",
+        "Блок B8 «СОстСУ» не перенесён: @ВидУстан/@СкладОтпр не резолвлены. Верхняя граница вклада "
+        "измерена (до 1 686 259 шт по одному виду установки) — specs/003-*/research.md §7.",
+    ),
 )
 
 
-def build_tab(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
-    """Собрать `#таб` из всех источников B1–B9."""
+def build_tab(
+    conn: pyodbc.Connection,
+    period: PeriodParams,
+    as_of: datetime | None = None,
+    *,
+    placement_from_docs: bool = False,
+    request_source: str = "itogi",
+) -> list[TabRow]:
+    """Собрать `#таб` из всех источников B1–B9 на единый момент `as_of` (принцип IX)."""
     rows: list[TabRow] = []
-    rows += fetch_fact_plan(conn, period)      # B1
-    rows += fetch_fact_brak(conn, period)      # B2
-    rows += fetch_zaya_utv(conn, period)       # B3
-    rows += fetch_zaya_fakt(conn, period)      # B4
-    rows += fetch_zaya_nesogl(conn, period)    # B5
-    rows += fetch_balances(conn, period)       # B6 (Остатки/ОстаткиНепр)
-    rows += fetch_corrections(conn, period)    # B7
-    rows += fetch_plan_balances(conn, period)  # B9a/B9b
-    logger.info("Собран #таб: всего строк=%d", len(rows))
+    rows += fetch_fact_plan(conn, period, as_of)      # B1
+    rows += fetch_fact_brak(conn, period, as_of)      # B2
+    rows += fetch_zaya_utv(conn, period, as_of)       # B3
+    rows += fetch_zaya_fakt(conn, period, as_of)      # B4
+    rows += fetch_zaya_nesogl(conn, period, as_of)    # B5
+    rows += fetch_balances(                           # B6 (Остатки/ОстаткиНепр)
+        conn, period, as_of,
+        placement_from_docs=placement_from_docs, request_source=request_source,
+    )
+    rows += fetch_corrections(conn, period, as_of)    # B7
+    rows += fetch_plan_balances(                      # B9a/B9b
+        conn, period, as_of, placement_from_docs=placement_from_docs,
+    )
+    logger.info("Собран #таб: всего строк=%d (as_of=%s)", len(rows), as_of)
     return rows

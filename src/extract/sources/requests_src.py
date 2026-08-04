@@ -15,6 +15,7 @@ B5 ЗаяНеСогл: как B4, но Статус <> @Статус (допол
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from decimal import Decimal
 
 import pyodbc
@@ -25,6 +26,7 @@ from src.config.resolved_params import (
     SUPPLIER_TOPAZ_KOYUZ,
 )
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import SourceKind, TabRow
 
@@ -52,7 +54,7 @@ WITH kor AS (
     -- корректировки вычитаются БЕЗ учёта флага. С фильтром терялись корректировки у КС с флагом=ИСТИНА
     -- (напр. заявка ЗС00366061: ЗаяУтв 871 вместо 135 — корректировка 736 не вычиталась).
     WHERE kd.Проведен = 0x01 AND kt.СерияНоменклатуры = ? AND kd.Дата >= ?
-      AND kt.AdmDeleted IS NULL
+      AND kt.AdmDeleted IS NULL{cut_kor}
     GROUP BY kt.Заявка, kt.Номенклатура
 ),
 zaya AS (
@@ -63,7 +65,7 @@ zaya AS (
          AND z.Статус = ? AND z.Дата > ? AND z.Проведен = 0x01 AND z.ДатаУтверждения >= ?
     JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n ON n.Ссылка = zt.Номенклатура
          AND n.ОсновнойПоставщик IN (?, ?)
-    WHERE zt.AdmDeleted IS NULL
+    WHERE zt.AdmDeleted IS NULL{cut_zaya}
     GROUP BY zt.Ссылка, zt.Номенклатура
 ),
 rez AS (
@@ -75,7 +77,7 @@ rez AS (
     FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] rt
     JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] rh
          ON rh.Ссылка = rt.Ссылка AND rh.Проведен = 0x01 AND rh.Дата > ?
-    WHERE rt.AdmDeleted IS NULL
+    WHERE rt.AdmDeleted IS NULL{cut_rez}
     GROUP BY rt.Заявка, rt.Номенклатура, rt.Ссылка, rh.КонтрагентСклад
 )
 SELECT
@@ -98,7 +100,7 @@ SELECT
     z.ДатаАктуальности AS actuality_date,
     {period} AS period
 FROM zaya
-JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = zaya.req
+JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = zaya.req{cut_out}
 JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = zaya.nom
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
@@ -107,7 +109,7 @@ LEFT JOIN kor ON kor.req = zaya.req AND kor.nom = zaya.nom
 GROUP BY dc.ВидДоговора, ng.АналитическаяГруппа, z.Авторазмещение, z.Авторезервирование,
          zaya.req, z.СкладОтправитель, zaya.nom, z.КонтрагентСклад, rez.cw,
          z.ДатаАктуальности, z.ДатаУтверждения, zaya.zqty, zaya.zmass, kor.kqty, kor.kmass
-""".format(period=_BUCKET.format(d="z.ДатаУтверждения"))
+""".replace("{period}", _BUCKET.format(d="z.ДатаУтверждения"))
 
 # ---------- B4 ЗаяФакт / B5 ЗаяНеСогл (line-level) ----------
 _B4B5 = """
@@ -130,7 +132,7 @@ JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n
      AND nom.ОсновнойПоставщик IN (?, ?)
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
-WHERE z.Проведен = 0x01 AND zt.AdmDeleted IS NULL AND {status} AND z.Дата >= ?
+WHERE z.Проведен = 0x01 AND zt.AdmDeleted IS NULL AND {status} AND z.Дата >= ?{cut}
 """
 
 
@@ -138,7 +140,15 @@ def _bucket_params(period: PeriodParams) -> tuple[object, ...]:
     return (period.date3, period.date3, period.date2, period.date2, period.date1)
 
 
-def fetch_zaya_utv(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
+def fetch_zaya_utv(
+    conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
+) -> list[TabRow]:
+    sql = _B3.format(
+        cut_kor=as_of_clause(as_of, "kt", "kd", "z"),
+        cut_zaya=as_of_clause(as_of, "zt", "z"),
+        cut_rez=as_of_clause(as_of, "rt", "rh"),
+        cut_out=as_of_clause(as_of, "z"),
+    )
     params = (
         # kor CTE
         STATUS_APPROVED, period.date0, period.date1, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY,
@@ -150,7 +160,7 @@ def fetch_zaya_utv(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow
         # period bucket (ДатаУтверждения) in SELECT
         *_bucket_params(period),
     )
-    rows = fetch_all(conn, _B3, params)
+    rows = fetch_all(conn, sql, params)
     result = [
         TabRow(
             source="ЗаяУтв",
@@ -170,9 +180,12 @@ def fetch_zaya_utv(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow
 
 
 def _fetch_b4b5(conn: pyodbc.Connection, period: PeriodParams, *, source: SourceKind,
-                status_clause: str, status_val: bytes, with_period: bool) -> list[TabRow]:
+                status_clause: str, status_val: bytes, with_period: bool,
+                as_of: datetime | None = None) -> list[TabRow]:
     period_col = (", " + _BUCKET.format(d="z.Дата") + " AS period") if with_period else ""
-    sql = _B4B5.format(period_col=period_col, status=status_clause)
+    sql = _B4B5.format(
+        period_col=period_col, status=status_clause, cut=as_of_clause(as_of, "zt", "z")
+    )
     # порядок ? в тексте: [бакет периода в SELECT] -> [supplier в JOIN] -> [status, date1 в WHERE]
     params: list[object] = []
     if with_period:
@@ -194,12 +207,16 @@ def _fetch_b4b5(conn: pyodbc.Connection, period: PeriodParams, *, source: Source
     return result
 
 
-def fetch_zaya_fakt(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
+def fetch_zaya_fakt(
+    conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
+) -> list[TabRow]:
     return _fetch_b4b5(conn, period, source="ЗаяФакт", status_clause="z.Статус = ?",
-                       status_val=STATUS_APPROVED, with_period=True)
+                       status_val=STATUS_APPROVED, with_period=True, as_of=as_of)
 
 
-def fetch_zaya_nesogl(conn: pyodbc.Connection, period: PeriodParams) -> list[TabRow]:
+def fetch_zaya_nesogl(
+    conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
+) -> list[TabRow]:
     # B5: Статус <> @Статус (дополнение к «Утверждён»); Период = «Мес» → None.
     return _fetch_b4b5(conn, period, source="ЗаяНеСогл", status_clause="z.Статус <> ?",
-                       status_val=STATUS_APPROVED, with_period=False)
+                       status_val=STATUS_APPROVED, with_period=False, as_of=as_of)
