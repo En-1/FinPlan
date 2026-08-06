@@ -79,10 +79,16 @@
   идемпотентность / версия+аудит / откат — конституция, принцип III); проверка вторым человеком.
 - **Расчётные этапы (6–8)** критичны к корректности: до реализации — golden-master; перед MR —
   `formula-verifier` (на `model: opus`), а также `verifier` / `code-reviewer` на opus.
-- **Баланс работает в рамках одного `as_of`** (конституция, принцип IX — поправка 1.1.0). Этапы 6–8
-  складывают части отчёта в тождество, поэтому **MUST** комбинировать только строки с одним `as_of`;
-  смешение срезов ломает баланс структурно (допуском не компенсируется). Предусловие — фича 003
-  ([docs/task-spec-data-freshness.md](task-spec-data-freshness.md)) до этапа 3.
+- **Баланс работает в рамках одного `as_of`** (конституция, принцип IX; поправки 1.1.0 и **1.2.0**).
+  Этапы 6–8 складывают части отчёта в тождество, поэтому **MUST** комбинировать только строки с одним
+  `as_of`; смешение срезов ломает баланс структурно (допуском не компенсируется). Предусловие —
+  фича 003 ([task-spec-data-freshness.md](task-spec-data-freshness.md) +
+  [task-spec-asof-max.md](task-spec-asof-max.md)) до этапа 3.
+- **Цена согласованности (принята 2026-08-05).** `as_of = MAX(vintage не-откатываемых источников)` →
+  момент отчёта диктуют таблицы-снимки, то есть ≈ **утренний батч**; документы откатываются к нему, и
+  свежие часы отбрасываются. Отчёт **объявляет** свой момент и печатает разрыв по каждому источнику.
+  Свежесть вернётся, когда у планов появится свежий путь к «собрано» (сейчас его нет). Правило
+  `as_of = MIN` **отменено**: оно давало рост B6 +1 371 из +1 370 и делало сверку с 1С незакрываемой.
   **Фича 003 — `in-progress`, НЕ закрыта** (`specs/003-edinyj-moment-as-of/`, 2026-08-04). Инфраструктура
   момента данных реализована и работает: `as_of` прогона + отсечка по `AdmInserted`, политика
   `strict|latest`, реестр источников, резерв из движений (мёртвая `Резервирование.Итоги` удалена),
@@ -131,4 +137,4 @@
 - Возможности сервиса (produce/consume) — [docs/service-catalog-entry.yml](service-catalog-entry.yml).
 - Приёмка отчёта запуска «== 1С» (этап 2) — [../specs/002-otchet-po-zapusku/acceptance-launch-report.md](../specs/002-otchet-po-zapusku/acceptance-launch-report.md).
 - Микро-таск CSV-сверки — [docs/task-spec-comparison-csv.md](task-spec-comparison-csv.md).
-- Свежесть данных BI (замер + правила) — [docs/data-freshness.md](data-freshness.md); правки чтения — [docs/task-spec-data-freshness.md](task-spec-data-freshness.md).
+- Свежесть данных BI (замеры + правила) — [docs/data-freshness.md](data-freshness.md); правки чтения — [docs/task-spec-data-freshness.md](task-spec-data-freshness.md); переход на `as_of = MAX` — [docs/task-spec-asof-max.md](task-spec-asof-max.md).
