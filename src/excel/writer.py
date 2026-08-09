@@ -36,6 +36,16 @@ def _write_metadata_sheet(wb: Workbook, run_metadata: RunMetadata) -> None:
         ws["A1"].font = Font(bold=True, color="FFC00000")
     ws.append(["run_id", run_metadata.run_id])
     ws.append(["Результат валиден", "да" if run_metadata.result_valid else "НЕТ (свежесть изменилась)"])
+    # Строка обязательна и когда проверка выполнена, и когда нет: иначе читатель .xlsx не может
+    # отличить «тождество сошлось» от «тождество не считалось» (найдено на гейте verifier).
+    ws.append([
+        "Тождество баланса",
+        "проверено (база блока + публикуемое население)"
+        if run_metadata.invariant_checked
+        else "НЕ ПРОВЕРЯЛОСЬ: " + (run_metadata.invariant_skip_reason or "причина не указана"),
+    ])
+    if not run_metadata.invariant_checked:
+        ws[f"A{ws.max_row}"].font = Font(bold=True, color="FFC00000")
     if d is None:
         ws.append(["as_of", "не вычислялся"])
         return
@@ -44,16 +54,28 @@ def _write_metadata_sheet(wb: Workbook, run_metadata: RunMetadata) -> None:
     ws.append(["Источник as_of", d.source])
     ws.append(["Замер выполнен", d.measured_at.strftime("%Y-%m-%d %H:%M:%S")])
     ws.append(["Отставание as_of", humanize_lag(d.lag_seconds)])
-    ws.append(["as_of опустили", ", ".join(d.limiting_tables) or "—"])
+    ws.append(["as_of задали", ", ".join(d.limiting_tables) or "—"])
+    ws.append([
+        "Остаточный разрыв",
+        f"{len(d.residual_gaps)} источник(ов), максимум {humanize_lag(d.max_gap_seconds)}"
+        if d.residual_gaps
+        else "нет — все источники не старше as_of",
+    ])
     for w in d.warnings:
         ws.append(["Предупреждение", w])
     ws.append([])
-    ws.append(["Свежесть источников", "класс", "режим загрузки", "свежесть", "отставание", "в as_of"])
+    ws.append([
+        "Свежесть источников", "вид", "класс загрузки", "свежесть", "изменена",
+        "отставание", "разрыв к as_of", "в as_of",
+    ])
     for f in d.freshness:
+        gap = f.gap_seconds(d.as_of)
         ws.append([
             f.table, f.kind, f.load_mode,
             f.vintage.strftime("%Y-%m-%d %H:%M:%S") if f.vintage else "нет данных",
-            humanize_lag(f.lag_seconds), "да" if f.in_as_of else "нет",
+            f.last_touch.strftime("%Y-%m-%d %H:%M:%S") if f.last_touch else "—",
+            humanize_lag(f.lag_seconds), f"+{humanize_lag(gap)}" if gap else "—",
+            "да" if f.in_as_of else "нет",
         ])
 
 

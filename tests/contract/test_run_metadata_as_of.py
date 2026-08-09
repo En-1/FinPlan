@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from src.models.freshness import AsOfDecision, PropagationResult, SourceFreshness
+from src.models.freshness import AsOfDecision, PropagationResult, SourceFreshness, SourceGap
 from src.models.run_metadata import PeriodParams, RunMetadata
 
 NOW = datetime(2026, 8, 4, 12, 6, 46)
@@ -15,17 +15,31 @@ PERIOD = PeriodParams(
     today=date(2026, 7, 24), shipping_end1=date(2026, 1, 1), shipping_end2=date(2026, 12, 31),
 )
 
+RESERVE_AT = datetime(2026, 8, 4, 8, 2, 43)
+
 DECISION = AsOfDecision(
-    policy="strict", as_of=AS_OF, source="min_fact", measured_at=NOW,
+    policy="strict", as_of=AS_OF, source="max_non_rollbackable", measured_at=NOW,
     freshness=(
-        SourceFreshness("РегистрыНакопления.РезервированиеТоваровСоСклада", "fact", AS_OF, NOW, ("B6",)),
+        SourceFreshness(
+            "РегистрыНакопления.РезервированиеТоваровСоСклада", "fact", RESERVE_AT, NOW, ("B6",),
+        ),
+        SourceFreshness(
+            "РегистрыНакопления.ОстаткиЗаявок.Итоги", "fact", AS_OF, NOW, ("B6",),
+            load_mode="snapshot",
+        ),
         SourceFreshness(
             "Справочники.Склады", "dimension", datetime(2026, 7, 31, 13), NOW, ("ctx",),
             in_as_of=False,
         ),
     ),
-    limiting_tables=("РегистрыНакопления.РезервированиеТоваровСоСклада",),
+    limiting_tables=("РегистрыНакопления.ОстаткиЗаявок.Итоги",),
     warnings=("as_of = утренний батч",),
+    residual_gaps=(
+        SourceGap(
+            "РегистрыНакопления.РезервированиеТоваровСоСклада", "incremental",
+            int((AS_OF - RESERVE_AT).total_seconds()), RESERVE_AT,
+        ),
+    ),
 )
 
 
@@ -50,10 +64,33 @@ def test_as_of_dict_has_required_contract_keys() -> None:
     for key in (
         "as_of", "as_of_policy", "as_of_source", "as_of_measured_at", "as_of_lag_seconds",
         "limiting_tables", "as_of_warnings", "source_freshness", "propagation", "result_valid",
+        "residual_gaps", "max_residual_gap_seconds",
     ):
         assert key in d, key
     assert d["as_of"] == AS_OF.isoformat()
     assert d["as_of_policy"] == "strict"
+    assert d["as_of_source"] == "max_non_rollbackable"
+
+
+def test_residual_gaps_are_part_of_audit() -> None:
+    """FR-036: downstream обязан видеть, какие источники до объявленного момента не доехали."""
+    d = _metadata().as_of_dict()
+    gaps = d["residual_gaps"]
+    assert isinstance(gaps, list) and gaps
+    assert gaps[0]["table"] == "РегистрыНакопления.РезервированиеТоваровСоСклада"
+    assert gaps[0]["gap_seconds"] == int((AS_OF - RESERVE_AT).total_seconds())
+    assert d["max_residual_gap_seconds"] == gaps[0]["gap_seconds"]
+
+
+def test_source_freshness_carries_class_and_rollbackability() -> None:
+    """Класс и откатываемость — часть аудита: от них зависит, отсекался ли источник (FR-033)."""
+    rows = _metadata().as_of_dict()["source_freshness"]
+    assert isinstance(rows, list)
+    by_table = {r["table"]: r for r in rows}
+    snapshot = by_table["РегистрыНакопления.ОстаткиЗаявок.Итоги"]
+    assert snapshot["load_mode"] == "snapshot"
+    assert snapshot["rollbackable"] is False
+    assert by_table["РегистрыНакопления.РезервированиеТоваровСоСклада"]["rollbackable"] is True
 
 
 def test_freshness_of_every_table_including_dimensions_is_audited() -> None:

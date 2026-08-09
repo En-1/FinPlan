@@ -1,4 +1,21 @@
-"""Отсечка согласованности `AdmInserted <= as_of` — единая точка формирования условия (фича 003).
+"""Отсечка согласованности по времени загрузки/изменения — единая точка формирования условия (фича 003).
+
+## По какой колонке (поправка 2026-08-06, правило 14 / FR-034)
+
+Ось отсечки — `COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted)`, а не только `AdmInserted`. Причина
+измерена: в BI строки массово меняются **на месте** (у `Документы.Заявка` 98 % строк имеют
+`AdmUpdated > AdmInserted`), и `AdmInserted` тогда отвечает на вопрос «когда строка появилась», а не
+«когда она стала такой, какой мы её читаем». Отсечка по `AdmInserted` пропускала бы в расчёт значения,
+изменённые ПОСЛЕ объявленного момента.
+
+Объём эффекта замерен (2026-08-06, `as_of = 08:05:19`): переход на `COALESCE` исключает 36 строк из
+2 572 383 в `Документы.Заявка` и 897 из 26 319 111 в `Документы.Заявка.Товары` — то есть ровно
+изменённые после `as_of`, и ничего больше.
+
+Наличие колонок проверяется по схеме (`freshness.update_time_tables`): у всех фактовых таблиц BI есть
+все три, но молча ослаблять отсечку при изменении схемы нельзя — отсутствие колонки у отсекаемой
+таблицы останавливает прогон.
+
 
 ## Почему литерал, а не параметр `?`
 
@@ -33,6 +50,44 @@ from datetime import datetime
 
 _ISO = "%Y-%m-%dT%H:%M:%S.%f"
 
+#: Колонки оси отсечки в порядке приоритета (правило 14). Порядок не менять: `AdmUpdated` — штатное
+#: время изменения, `AdmUpdatedEx` — его расширенный вариант у части таблиц, `AdmInserted` — время
+#: загрузки для строк, которых ещё не касались.
+CUT_COLUMNS: tuple[str, ...] = ("AdmUpdated", "AdmUpdatedEx", "AdmInserted")
+
+
+def cut_expression(alias: str) -> str:
+    """Выражение оси отсечки для алиаса таблицы (пустой алиас — таблица без префикса)."""
+    prefix = f"{alias}." if alias else ""
+    return "COALESCE(" + ", ".join(f"{prefix}{c}" for c in CUT_COLUMNS) + ")"
+
+
+def cutoff_as_of(table: str, as_of: datetime | None) -> datetime | None:
+    """`as_of` для таблицы или `None`, если отсечка к ней не применяется — решает РЕЕСТР.
+
+    Вызывается на месте формирования SQL, чтобы класс источника (`incremental` / `snapshot` /
+    `upsert_aggregate`) был единственной точкой правды: смена класса в реестре обязана сама убрать или
+    вернуть отсечку во всех блоках. Иначе появление upsert-агрегата приходилось бы вспоминать руками в
+    каждом запросе — а забытая отсечка не падает, она молча меняет числа.
+
+    Таблица вне реестра — **отказ**, а не «отсечка не применяется»: иначе опечатка в имени давала бы
+    ровно тот же результат, что «класс запрещает отсечку», и защита исчезала бы без единого сигнала
+    (найдено на code-review). Имена подавать константами `source_registry.TABLE_*`.
+    """
+    from src.config.source_registry import BY_NAME
+    from src.models.errors import FreshnessError
+
+    src = BY_NAME.get(table)
+    if src is None:
+        raise FreshnessError(
+            f"Таблица {table!r} отсутствует в реестре источников — класс загрузки неизвестен, "
+            "отсечка не формируется. Молча читать её целиком нельзя: именно так теряется отсечка "
+            "(src/config/source_registry.py, константы TABLE_*)"
+        )
+    if not src.cutoff:
+        return None
+    return as_of
+
 
 def as_of_literal(as_of: datetime) -> str:
     """`datetime` → SQL-литерал `datetime2`. Отказывает на любом не-`datetime` значении."""
@@ -63,8 +118,4 @@ def as_of_clause(as_of: datetime | None, *aliases: str) -> str:
     if as_of is None:
         return ""
     bound = f"DATEADD(microsecond, 1, {as_of_literal(as_of)})"
-    parts = [
-        f" AND {alias}.AdmInserted < {bound}" if alias else f" AND AdmInserted < {bound}"
-        for alias in aliases
-    ]
-    return "".join(parts)
+    return "".join(f" AND {cut_expression(alias)} < {bound}" for alias in aliases)

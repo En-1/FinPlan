@@ -34,6 +34,7 @@ from decimal import Decimal
 
 import pyodbc
 
+from src.config.source_registry import TABLE_PLACEMENT_TURNOVERS
 from src.config.resolved_params import (
     ANALYTIC_GROUP_CHAINS,
     ANALYTIC_GROUP_SILVER_CHAINS,
@@ -44,13 +45,14 @@ from src.config.resolved_params import (
     PROP_PLAN_DATE_MARK,
 )
 from src.db.connection import fetch_all
-from src.db.cutoff import as_of_clause
+from src.db.cutoff import as_of_clause, cutoff_as_of
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import TabRow
 
 logger = logging.getLogger("finplan")
 
 _SENTINEL = "3999-11-01"
+
 
 # Общая CTE периода (#ФаактДатаПлан) — одинакова для обоих вариантов B9a.
 _FDP = """fdp AS (
@@ -155,16 +157,19 @@ WHERE op.Период = ? AND pl.ДатаОкончанияОтгрузки >= ?
 
 def build_b9a_sql(as_of: datetime | None, *, from_docs: bool) -> str:
     """Собрать SQL блока B9a под выбранный источник размещения и отсечку (вынесено для тестов)."""
+    # `РазмещениеВПланы.Обороты` — upsert-агрегат, отсечка к нему не применяется (решает реестр).
+    # Шапка плана (`pl`) — обычный документ, её отсечка остаётся.
+    placement_cut = cutoff_as_of(TABLE_PLACEMENT_TURNOVERS, as_of)
     if from_docs:
         return _B9A_DOCS.format(
             cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
             cut_plc=as_of_clause(as_of, "pt", "pl"),
-            cut_sob=as_of_clause(as_of, ""),
+            cut_sob=as_of_clause(placement_cut, ""),
             cut_z=as_of_clause(as_of, "z"),
         )
     return _B9A_REG.format(
         cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
-        cut_reg=as_of_clause(as_of, "ob", "pl"),
+        cut_reg=as_of_clause(placement_cut, "ob") + as_of_clause(as_of, "pl"),
         cut_z=as_of_clause(as_of, "z"),
     )
 

@@ -10,6 +10,7 @@ from src.models.freshness import (
     InvariantViolation,
     PropagationResult,
     SourceFreshness,
+    SourceGap,
 )
 from src.reconcile.freshness_report import (
     render_all,
@@ -22,11 +23,18 @@ from src.reconcile.freshness_report import (
 NOW = datetime(2026, 8, 4, 12, 6, 46)
 AS_OF = datetime(2026, 8, 4, 8, 9, 43)
 
+SNAPSHOT_AT = datetime(2026, 8, 4, 8, 16, 52)
+
 FRESHNESS = (
     SourceFreshness("РегистрыНакопления.РезервированиеТоваровСоСклада", "fact", AS_OF, NOW, ("B6",)),
     SourceFreshness(
         "РегистрыНакопления.ОстаткиЗаявок.Итоги", "fact",
-        datetime(2026, 8, 4, 8, 16, 52), NOW, ("B6",), load_mode="snapshot",
+        SNAPSHOT_AT, NOW, ("B6",), load_mode="snapshot",
+    ),
+    SourceFreshness(
+        "РегистрыНакопления.РазмещениеВПланы.Обороты", "fact",
+        datetime(2026, 8, 4, 3, 0), NOW, ("B6", "B9a"), load_mode="upsert_aggregate",
+        last_touch=SNAPSHOT_AT,
     ),
     SourceFreshness("Документы.Заявка", "fact", datetime(2026, 8, 4, 11, 42), NOW, ("B3",)),
     SourceFreshness(
@@ -36,10 +44,22 @@ FRESHNESS = (
     SourceFreshness("Документы.ПустаяТаблица", "dimension", None, NOW, ("ctx",), in_as_of=False),
 )
 
+# Действующее правило (поправка 2026-08-06): as_of = MAX(watermark) не-откатываемых источников,
+# поэтому момент задают снимок и upsert-агрегат, а движения резерва имеют остаточный разрыв.
 STRICT = AsOfDecision(
-    policy="strict", as_of=AS_OF, source="min_fact", measured_at=NOW, freshness=FRESHNESS,
-    limiting_tables=("РегистрыНакопления.РезервированиеТоваровСоСклада",),
+    policy="strict", as_of=SNAPSHOT_AT, source="max_non_rollbackable", measured_at=NOW,
+    freshness=FRESHNESS,
+    limiting_tables=(
+        "РегистрыНакопления.ОстаткиЗаявок.Итоги",
+        "РегистрыНакопления.РазмещениеВПланы.Обороты",
+    ),
     warnings=("as_of = утренний батч, внутридневные изменения не учтены",),
+    residual_gaps=(
+        SourceGap(
+            "РегистрыНакопления.РезервированиеТоваровСоСклада", "incremental",
+            int((SNAPSHOT_AT - AS_OF).total_seconds()), AS_OF,
+        ),
+    ),
 )
 
 LATEST = AsOfDecision(
@@ -52,15 +72,23 @@ def test_header_contains_all_required_fields() -> None:
     text = render_as_of_header(STRICT, error_hours=24, warn_hours=12, result_valid=True)
     for expected in (
         "=== Момент данных (as_of) ===",
-        "2026-08-04 08:09:43",
+        "2026-08-04 08:16:52",
         "политика             : strict",
-        "источник as_of       : min_fact",
-        "as_of опустили",
+        "источник as_of       : max_non_rollbackable",
+        "as_of задали",
+        "остаточный разрыв    : 1 источник(ов), максимум 7 мин 9 с",
         "результат валиден    : да",
         "ПРЕДУПРЕЖДЕНИЕ:",
         "порог warn 12 ч / отказ 24 ч",
     ):
         assert expected in text, expected
+
+
+def test_header_states_the_rule_that_produces_as_of() -> None:
+    """Правило `MIN` отменено: шапка обязана называть действующее (иначе читатель поймёт неверно)."""
+    text = render_as_of_header(STRICT, error_hours=24, warn_hours=12, result_valid=True)
+    assert "MAX по НЕ-откатываемым источникам" in text
+    assert "MIN" not in text
 
 
 def test_header_marks_invalid_result() -> None:
@@ -77,7 +105,7 @@ def test_latest_policy_is_marked_in_header() -> None:
 def test_freshness_table_orders_fact_first_and_stalest_on_top() -> None:
     lines = render_freshness_table(FRESHNESS).splitlines()[2:]
     kinds = [line.split()[0] for line in lines]
-    assert kinds == ["fact", "fact", "fact", "dimension", "dimension"]
+    assert kinds == ["fact", "fact", "fact", "fact", "dimension", "dimension"]
     assert "РезервированиеТоваровСоСклада" in lines[0], "самая отставшая фактовая — сверху"
 
 
@@ -85,7 +113,21 @@ def test_freshness_table_marks_dimensions_and_empty_tables() -> None:
     text = render_freshness_table(FRESHNESS)
     assert "(в as_of не входит)" in text
     assert "нет данных" in text, "пустая таблица печатается явно, а не как «свежая»"
-    assert "snapshot" in text, "режим загрузки виден: снимок нельзя откатить"
+    assert "snapshot" in text, "класс загрузки виден: снимок нельзя откатить"
+
+
+def test_freshness_table_prints_class_and_residual_gap() -> None:
+    """FR-033/FR-036: класс — рядом со свежестью; разрыв к `as_of` — по каждому источнику."""
+    text = render_freshness_table(FRESHNESS, STRICT.as_of)
+    assert "upsert_aggregate" in text, "класс upsert-агрегата обязан быть виден: он не отсекается"
+    assert "+7 мин 9 с" in text, "остаточный разрыв движений резерва не должен замалчиваться"
+
+
+def test_upsert_aggregate_watermark_is_its_last_touch() -> None:
+    """У upsert-агрегата `AdmInserted` не отвечает на вопрос «на какой момент таблица актуальна»."""
+    placement = next(f for f in FRESHNESS if f.table.endswith("Обороты"))
+    assert placement.watermark == SNAPSHOT_AT
+    assert placement.is_rollbackable is False
 
 
 def test_propagation_section_reports_every_status() -> None:
@@ -128,6 +170,6 @@ def test_lag_of_empty_table_is_none() -> None:
 
 
 def test_decision_lag_matches_measurement() -> None:
-    assert STRICT.lag_seconds == int((NOW - AS_OF).total_seconds())
+    assert STRICT.lag_seconds == int((NOW - SNAPSHOT_AT).total_seconds())
     assert LATEST.lag_seconds is None
-    assert STRICT.measured_at - timedelta(seconds=STRICT.lag_seconds or 0) == AS_OF
+    assert STRICT.measured_at - timedelta(seconds=STRICT.lag_seconds or 0) == SNAPSHOT_AT

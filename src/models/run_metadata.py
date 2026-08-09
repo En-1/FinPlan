@@ -46,6 +46,11 @@ class RunMetadata:
     propagation: tuple[PropagationResult, ...] = ()
     freshness_end: tuple[SourceFreshness, ...] = ()
     result_valid: bool = True
+    # Выполнялась ли блокирующая проверка тождества баланса. Публикуемый артефакт обязан это называть:
+    # при диагностических источниках инвариант не определён, и отчёт без пометки выглядел бы
+    # «прошедшим все проверки» (найдено на гейте verifier).
+    invariant_checked: bool = True
+    invariant_skip_reason: str | None = None
 
     @property
     def as_of(self) -> datetime | None:
@@ -64,14 +69,30 @@ class RunMetadata:
             "as_of_lag_seconds": d.lag_seconds,
             "limiting_tables": list(d.limiting_tables),
             "as_of_warnings": list(d.warnings),
+            # Остаточные разрывы — часть аудита, а не только человекочитаемого отчёта: downstream
+            # (этап 3) обязан видеть, какие источники до объявленного момента не доехали (FR-036).
+            "residual_gaps": [
+                {
+                    "table": g.table,
+                    "load_mode": g.load_mode,
+                    "gap_seconds": g.gap_seconds,
+                    "watermark": g.watermark.isoformat() if g.watermark else None,
+                }
+                for g in d.residual_gaps
+            ],
+            "max_residual_gap_seconds": d.max_gap_seconds,
             "source_freshness": [
                 {
                     "table": f.table,
                     "kind": f.kind,
                     "load_mode": f.load_mode,
+                    "rollbackable": f.is_rollbackable,
                     "in_as_of": f.in_as_of,
                     "vintage": f.vintage.isoformat() if f.vintage else None,
+                    "last_touch": f.last_touch.isoformat() if f.last_touch else None,
+                    "watermark": f.watermark.isoformat() if f.watermark else None,
                     "lag_seconds": f.lag_seconds,
+                    "gap_seconds": f.gap_seconds(d.as_of),
                 }
                 for f in d.freshness
             ],
@@ -86,4 +107,6 @@ class RunMetadata:
                 for p in self.propagation
             ],
             "result_valid": self.result_valid,
+            "invariant_checked": self.invariant_checked,
+            "invariant_skip_reason": self.invariant_skip_reason,
         }

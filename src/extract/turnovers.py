@@ -13,10 +13,13 @@ from datetime import date, datetime
 
 import pyodbc
 
+from src.config.source_registry import TABLE_PLACEMENT_TURNOVERS
 from src.db.connection import fetch_all
-from src.db.cutoff import as_of_clause
+from src.db.cutoff import as_of_clause, cutoff_as_of
 
 logger = logging.getLogger("finplan")
+
+
 
 PLAN_TURNOVERS_QUERY = """
 SELECT
@@ -41,8 +44,13 @@ class PlanTurnoverRow:
 def extract_plan_turnovers(
     conn: pyodbc.Connection, period_start: date, period_end: date, as_of: datetime | None = None
 ) -> list[PlanTurnoverRow]:
+    # Класс таблицы — upsert-агрегат, поэтому отсечка к ней не применяется (решает реестр через
+    # `cutoff_as_of`): прошлых значений ресурсов в BI нет, а удаление бакетов текущего батча искажает
+    # обороты (правило 12 docs/data-freshness.md).
     rows = fetch_all(
-        conn, PLAN_TURNOVERS_QUERY.format(cut=as_of_clause(as_of, "")), (period_start, period_end)
+        conn,
+        PLAN_TURNOVERS_QUERY.format(cut=as_of_clause(cutoff_as_of(TABLE_PLACEMENT_TURNOVERS, as_of), "")),
+        (period_start, period_end),
     )
     result = [
         PlanTurnoverRow(

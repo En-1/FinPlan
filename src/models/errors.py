@@ -40,3 +40,19 @@ class FreshnessChangedError(FinplanRunError):
     """Свежесть на финише не совпала со свежестью на старте — результат невалиден (FR-020)."""
 
     exit_code = 14
+
+
+class CutoffOrderError(FinplanRunError):
+    """Вычитаемое отсечено строже уменьшаемого — систематическая ошибка баланса (FR-035).
+
+    Отдельный код возврата, а не `InvariantError`: это дефект **момента данных**, а не арифметики, и
+    лечится он выбором `as_of` (правило 12–13 docs/data-freshness.md), а не правкой формулы.
+    """
+
+    exit_code = 15
+
+
+class SourceClassError(FinplanRunError):
+    """Класс загрузки источника не определяется или не совпадает с объявленным в реестре (FR-033)."""
+
+    exit_code = 16

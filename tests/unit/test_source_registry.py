@@ -15,6 +15,7 @@ from src.config.source_registry import (
     FORBIDDEN_TABLES,
     PROPAGATION_PAIRS,
     REGISTRY,
+    non_rollbackable_tables,
 )
 
 SRC = Path(__file__).resolve().parents[2] / "src"
@@ -81,6 +82,28 @@ def test_snapshot_tables_are_never_cut() -> None:
     for t in REGISTRY:
         if t.load_mode == "snapshot":
             assert t.cutoff is False
+
+
+def test_non_rollbackable_tables_are_never_cut_and_define_as_of() -> None:
+    """Три класса (FR-032/FR-033): не-откатываемые читаются целиком и задают `as_of` через MAX."""
+    for t in REGISTRY:
+        if t.load_mode in ("snapshot", "upsert_aggregate"):
+            assert t.rollbackable is False
+            assert t.cutoff is False, f"{t.name}: отсечка не-откатываемой таблицы искажает вычитаемое"
+            assert t.in_as_of_max is t.in_as_of
+        else:
+            assert t.rollbackable is True
+            assert t.in_as_of_max is False
+
+
+def test_placement_turnovers_is_declared_upsert_aggregate() -> None:
+    """Замер 2026-08-05: 83 % строк обновлены на месте, 61 209 за закрытые периоды — правило 12."""
+    assert BY_NAME["РегистрыНакопления.РазмещениеВПланы.Обороты"].load_mode == "upsert_aggregate"
+
+
+def test_non_rollbackable_set_is_not_empty() -> None:
+    """Если не-откатываемых нет, `as_of` уходит в fallback `MIN` — это должно быть видно, а не случиться."""
+    assert non_rollbackable_tables(), "B6/B9b читают снимки — они обязаны быть в реестре"
 
 
 def test_propagation_pairs_reference_registered_tables() -> None:

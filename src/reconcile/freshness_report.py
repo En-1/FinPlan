@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from src.models.freshness import (
     AsOfDecision,
     InvariantViolation,
@@ -24,6 +26,7 @@ __all__ = [
     "render_as_of_header",
     "render_freshness_table",
     "render_invariant_diagnostics",
+    "render_invariant_status",
     "render_propagation",
 ]
 
@@ -32,17 +35,28 @@ def render_as_of_header(
 ) -> str:
     """Шапка «Момент данных (as_of)» — первый раздел отчёта о сверке (FR-016)."""
     as_of = decision.as_of.strftime(_DT) if decision.as_of else "не применён (политика latest)"
+    gap = (
+        f"{len(decision.residual_gaps)} источник(ов), максимум "
+        f"{humanize_lag(decision.max_gap_seconds)}"
+        if decision.residual_gaps
+        else "нет — все источники не старше as_of"
+    )
     lines = [
         "=== Момент данных (as_of) ===",
         f"as_of                : {as_of}"
         + (" (серверное время BI)" if decision.as_of else ""),
         f"политика             : {decision.policy}"
-        + (" (as_of = MIN по фактовым таблицам)" if decision.policy == "strict" else ""),
+        + (
+            " (as_of = MAX по НЕ-откатываемым источникам)"
+            if decision.policy == "strict"
+            else ""
+        ),
         f"источник as_of       : {decision.source}",
         f"замер выполнен       : {decision.measured_at.strftime(_DT)}",
         f"отставание as_of     : {humanize_lag(decision.lag_seconds)}"
         f"  (порог warn {warn_hours:g} ч / отказ {error_hours:g} ч)",
-        f"as_of опустили       : {', '.join(decision.limiting_tables) or '—'}",
+        f"as_of задали         : {', '.join(decision.limiting_tables) or '—'}",
+        f"остаточный разрыв    : {gap}",
         f"результат валиден    : {'да' if result_valid else 'НЕТ — свежесть изменилась к финалу'}",
     ]
     for w in decision.warnings:
@@ -50,19 +64,33 @@ def render_as_of_header(
     return "\n".join(lines)
 
 
-def render_freshness_table(freshness: tuple[SourceFreshness, ...]) -> str:
-    """Раздел «Свежесть источников»: сначала fact, затем dimension; отставшие сверху (FR-015)."""
+def render_freshness_table(
+    freshness: tuple[SourceFreshness, ...], as_of: datetime | None = None
+) -> str:
+    """Раздел «Свежесть источников»: сначала fact, затем dimension; отставшие сверху (FR-015, FR-036).
+
+    Колонка `класс` — класс загрузки (`incremental` / `snapshot` / `upsert_aggregate`): от него зависит,
+    отсекается ли таблица и участвует ли её момент в `as_of`, поэтому он печатается рядом со свежестью
+    (FR-033). Колонка `разрыв` — остаточное отставание источника от `as_of` (FR-036).
+    """
     def sort_key(f: SourceFreshness) -> tuple[int, float]:
         # None-свежесть — в самое начало своей группы: это причина отказа, а не «свежая таблица».
-        return (0 if f.in_as_of else 1, -1.0 if f.vintage is None else f.vintage.timestamp())
+        return (0 if f.in_as_of else 1, -1.0 if f.watermark is None else f.watermark.timestamp())
 
-    rows = ["=== Свежесть источников ===", f"{'класс':<10} {'режим':<12} {'таблица':<62} {'свежесть':<20} {'отставание':<18} блоки"]
+    rows = [
+        "=== Свежесть источников ===",
+        f"{'вид':<10} {'класс':<17} {'таблица':<62} {'свежесть':<20} {'изменена':<20} "
+        f"{'отставание':<18} {'разрыв к as_of':<16} блоки",
+    ]
     for f in sorted(freshness, key=sort_key):
         vintage = f.vintage.strftime(_DT) if f.vintage else "нет данных"
+        touched = f.last_touch.strftime(_DT) if f.last_touch else "—"
+        gap = f.gap_seconds(as_of)
         suffix = "" if f.in_as_of else "  (в as_of не входит)"
         rows.append(
-            f"{f.kind:<10} {f.load_mode:<12} {f.table:<62} {vintage:<20} "
-            f"{humanize_lag(f.lag_seconds):<18} {','.join(f.blocks)}{suffix}"
+            f"{f.kind:<10} {f.load_mode:<17} {f.table:<62} {vintage:<20} {touched:<20} "
+            f"{humanize_lag(f.lag_seconds):<18} "
+            f"{('+' + humanize_lag(gap) if gap else '—'):<16} {','.join(f.blocks)}{suffix}"
         )
     return "\n".join(rows)
 
@@ -85,6 +113,22 @@ def render_propagation(results: tuple[PropagationResult, ...]) -> str:
             f"{r.documents_with_movements:>8}  {r.status}{extra}"
         )
     return "\n".join(rows)
+
+
+def render_invariant_status(checked: bool, reason: str | None = None) -> str:
+    """Раздел «Тождество баланса» — выполнялась ли блокирующая проверка (FR-023/FR-037).
+
+    Нужен потому, что артефакт публикуется и в конфигурациях, где инвариант не определён (остатки из
+    `moves`/`itogi_plus_delta`, размещение из план-документов). Тогда читатель .xlsx/отчёта видел бы
+    отчёт, прошедший «все проверки», хотя тождество не считалось вообще (найдено на гейте verifier).
+    """
+    header = "=== Тождество баланса (блокирующая проверка) ==="
+    if checked:
+        return f"{header}\nвыполнена: тождество базы блока и публикуемое население сошлись"
+    return (
+        f"{header}\nНЕ ВЫПОЛНЯЛАСЬ — результат тождеством не проверен"
+        + (f". Причина: {reason}" if reason else "")
+    )
 
 
 def render_invariant_diagnostics(
@@ -118,6 +162,8 @@ def render_all(
     error_hours: float,
     warn_hours: float,
     result_valid: bool,
+    invariant_checked: bool = True,
+    invariant_skip_reason: str | None = None,
 ) -> str:
     """Все разделы фичи 003 в фиксированном порядке (contracts/freshness-report.md)."""
     return "\n\n".join(
@@ -125,8 +171,9 @@ def render_all(
             render_as_of_header(
                 decision, error_hours=error_hours, warn_hours=warn_hours, result_valid=result_valid
             ),
-            render_freshness_table(decision.freshness),
+            render_freshness_table(decision.freshness, decision.as_of),
             render_propagation(propagation),
+            render_invariant_status(invariant_checked, invariant_skip_reason),
             render_invariant_diagnostics(row_violations),
         ]
     )

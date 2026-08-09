@@ -1,8 +1,13 @@
-"""Отсечка `AdmInserted <= as_of` в SQL всех блоков — FR-002, FR-003, FR-006, FR-013, FR-027.
+"""Отсечка по времени загрузки/изменения в SQL всех блоков — FR-002, FR-003, FR-006, FR-013, FR-027,
+FR-034.
 
 Проверяется текст запроса, а не результат: цель — гарантировать, что отсечка физически присутствует у
-каждой инкрементальной фактовой таблицы и физически ОТСУТСТВУЕТ у снимков (иначе снимок обнулился бы) и
-у справочников. Такую ошибку нельзя увидеть по числам — она проявляется тихо.
+каждой инкрементальной фактовой таблицы и физически ОТСУТСТВУЕТ у снимков (иначе снимок обнулился бы),
+у upsert-агрегатов (иначе теряются бакеты текущего батча) и у справочников. Такую ошибку нельзя увидеть
+по числам — она проявляется тихо.
+
+Поправка 2026-08-06: ось отсечки — `COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted)`, поэтому тесты
+проверяют именно её. Отсечка по одному `AdmInserted` пропускала бы строки, изменённые после `as_of`.
 """
 
 from __future__ import annotations
@@ -13,14 +18,19 @@ from datetime import datetime
 import pytest
 
 from src.db.cutoff import as_of_clause, as_of_literal
-from src.extract.sources.balances_src import build_balances_sql
+from src.extract.sources.balances_src import (
+    _PUBLICATION_FILTER,
+    build_balances_netto_sql,
+    build_balances_sql,
+)
 from src.extract.sources.plan_balances_src import build_b9a_sql
 
 AS_OF = datetime(2026, 8, 4, 8, 9, 43)
-# Граница — `< as_of + 1 мкс`, а не `<= as_of`: `AdmInserted` имеет точность datetime2(7), а Python
+# Граница — `< as_of + 1 мкс`, а не `<= as_of`: колонки имеют точность datetime2(7), а Python
 # datetime — только микросекунды (см. обоснование в src/db/cutoff.py).
 _CUT_RE = re.compile(
-    r"(?:(\w+)\.)?AdmInserted < DATEADD\(microsecond, 1, CONVERT\(datetime2, '[0-9T:.\-]+', 126\)\)"
+    r"COALESCE\((?:(\w+)\.)?AdmUpdated, (?:\w+\.)?AdmUpdatedEx, (?:\w+\.)?AdmInserted\)"
+    r" < DATEADD\(microsecond, 1, CONVERT\(datetime2, '[0-9T:.\-]+', 126\)\)"
 )
 
 
@@ -42,12 +52,21 @@ def test_clause_is_empty_without_as_of() -> None:
 
 def test_clause_covers_every_alias() -> None:
     clause = as_of_clause(AS_OF, "z", "zt")
-    assert clause.count("z.AdmInserted") == 1
-    assert clause.count("zt.AdmInserted") == 1
+    assert _CUT_RE.findall(clause) == ["z", "zt"]
 
 
 def test_clause_without_alias_has_no_prefix() -> None:
-    assert as_of_clause(AS_OF, "").strip().startswith("AND AdmInserted <")
+    assert as_of_clause(AS_OF, "").strip().startswith("AND COALESCE(AdmUpdated,")
+
+
+def test_clause_uses_update_time_axis_not_insert_only() -> None:
+    """FR-034/правило 14: в BI строки массово меняются на месте — `AdmInserted` не описывает состояние.
+
+    Замер 2026-08-06: у `Документы.Заявка` 98 % строк имеют `AdmUpdated > AdmInserted`. Отсечка только
+    по `AdmInserted` пропускала бы в расчёт значения, изменённые ПОСЛЕ объявленного момента.
+    """
+    clause = as_of_clause(AS_OF, "z")
+    assert "COALESCE(z.AdmUpdated, z.AdmUpdatedEx, z.AdmInserted)" in clause
 
 
 def test_clause_widens_bound_by_one_microsecond() -> None:
@@ -98,11 +117,61 @@ def test_b6_has_no_cutoff_in_latest(request_source: str) -> None:
 
 
 def test_b6_snapshot_table_is_not_cut() -> None:
-    """Снимок `ОстаткиЗаявок.Итоги` не отсекается: `<= as_of` обнулил бы его целиком (research §1)."""
+    """Снимок `ОстаткиЗаявок.Итоги` не отсекается: отсечка обнулила бы его целиком (research §1)."""
     sql = build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi")
     snapshot_cte = sql.split("ost AS (")[1].split("),\nzt AS (")[0]
     assert "ОстаткиЗаявок.Итоги" in snapshot_cte
-    assert "AdmInserted <=" not in snapshot_cte
+    assert not _CUT_RE.search(snapshot_cte)
+
+
+def test_b6_upsert_aggregate_is_not_cut() -> None:
+    """`РазмещениеВПланы.Обороты` — upsert-агрегат: отсечка режет бакеты текущего батча (FR-033).
+
+    Именно так возникал рост B6 на +1 371 шт при `as_of = MIN`: вычитаемое оказывалось урезано строже
+    уменьшаемого-снимка. Правило 12–13: не-откатываемые источники читаются целиком и задают `as_of`.
+    """
+    sql = build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi")
+    rzm_cte = sql.split("rzm AS (")[1].split("\n),")[0]
+    assert "РазмещениеВПланы.Обороты" in rzm_cte
+    assert not _CUT_RE.search(rzm_cte)
+
+
+def test_b6_reserve_movements_are_cut() -> None:
+    """Движения резерва — инкрементальный источник: их отсечка обязательна (FR-034)."""
+    sql = build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi")
+    rez_cte = sql.split("rez AS (")[1].split("kamap AS (")[0]
+    assert "[РегистрыНакопления.РезервированиеТоваровСоСклада]" in rez_cte
+    assert _CUT_RE.search(rez_cte)
+
+
+def test_b6_base_population_variant_drops_publication_filter_only() -> None:
+    """FR-037.1: инвариант считает ТОТ ЖЕ запрос, отличие — только фильтр публикации."""
+    published = build_balances_sql(
+        AS_OF, placement_from_docs=False, request_source="itogi", published=True
+    )
+    base = build_balances_sql(
+        AS_OF, placement_from_docs=False, request_source="itogi", published=False
+    )
+    assert "netto.pole1 > 0" in published and "netto.pole1 > 0" not in base
+    # `ДатаАктуальности` есть и в SELECT (атрибут строки) — признак фильтра именно `DATEADD(day, 7`.
+    assert "DATEADD(day, 7," in published and "DATEADD(day, 7," not in base
+    # Всё остальное совпадает дословно: иначе инвариант проверял бы не то, что публикуется.
+    assert base.replace("\n\n", "\n") == published.replace(_PUBLICATION_FILTER, "").replace(
+        "\n\n", "\n"
+    )
+
+
+def test_netto_sql_reuses_the_production_query_text() -> None:
+    """FR-037.1: член `netto` инварианта — это тот же запрос, только с агрегатом вместо строк."""
+    rows_sql = build_balances_sql(
+        AS_OF, placement_from_docs=False, request_source="itogi", published=False
+    )
+    totals_sql = build_balances_netto_sql(
+        AS_OF, placement_from_docs=False, request_source="itogi", published=False
+    )
+    common = rows_sql.split("pub AS (")[0]
+    assert totals_sql.startswith(common), "CTE продуктивного пути должны совпадать дословно"
+    assert "GROUP BY source" in totals_sql and "SELECT * FROM pub" not in totals_sql
 
 
 def test_b6_keeps_soft_delete_filter_everywhere() -> None:
@@ -132,6 +201,64 @@ def test_b6_placement_source_follows_flag() -> None:
 def test_b6_rejects_unknown_request_source() -> None:
     with pytest.raises(ValueError):
         build_balances_sql(AS_OF, placement_from_docs=False, request_source="whatever")
+
+
+# --- Ни один SQL-строитель не отсекает НЕ-откатываемую таблицу (FR-033) ---------------------------
+
+def test_no_sql_builder_cuts_a_non_rollbackable_table() -> None:
+    """Общая страховка вместо точечных проверок по блокам (пробел найден на гейте verifier).
+
+    Раньше «тихая отсечка снимка/агрегата» была закрыта тестами только для CTE `ost`/`rzm` блока B6, а
+    в `_B9B`, `turnovers.py` и `extract/balances.py` — нет. Дефект этого класса по числам не виден:
+    снимок обнуляется, агрегат теряет бакеты текущего батча. Поэтому проверяем ВСЕ строители сразу.
+    """
+    from src.config.source_registry import BY_NAME
+    from src.extract.balances import PLAN_BALANCES_QUERY, REQUEST_BALANCES_QUERY
+    from src.extract.sources.plan_balances_src import _B9B
+    from src.extract.turnovers import PLAN_TURNOVERS_QUERY
+
+    non_rollbackable = [t.name for t in BY_NAME.values() if not t.rollbackable]
+    assert non_rollbackable, "в реестре обязаны быть не-откатываемые таблицы — иначе тест бессмыслен"
+
+    builders: dict[str, str] = {
+        "B6/itogi": build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi"),
+        "B6/moves": build_balances_sql(AS_OF, placement_from_docs=False, request_source="moves"),
+        "B6/itogi_plus_delta": build_balances_sql(
+            AS_OF, placement_from_docs=False, request_source="itogi_plus_delta"
+        ),
+        "B6/docs": build_balances_sql(AS_OF, placement_from_docs=True, request_source="itogi"),
+        "B9a/reg": build_b9a_sql(AS_OF, from_docs=False),
+        "B9a/docs": build_b9a_sql(AS_OF, from_docs=True),
+        "B9b": _B9B.format(cut_b9b=as_of_clause(AS_OF, "pl")),
+        "turnovers": PLAN_TURNOVERS_QUERY.format(cut=""),
+        "extract/balances plan": PLAN_BALANCES_QUERY,
+        "extract/balances request": REQUEST_BALANCES_QUERY.format(cut=as_of_clause(AS_OF, "з")),
+    }
+    _KEYWORDS = {"JOIN", "LEFT", "WHERE", "ON", "GROUP", "AND", "UNION", "ORDER", "SELECT"}
+    for name, sql in builders.items():
+        for table in non_rollbackable:
+            if f"[{table}]" not in sql:
+                continue
+            idx = sql.index(f"[{table}]") + len(f"[{table}]")
+            after = sql[idx:].lstrip()
+            word = re.match(r"(\w+)", after)
+            alias = word.group(1) if word and word.group(1).upper() not in _KEYWORDS else ""
+            if alias:
+                assert alias not in _cut_aliases(sql), (
+                    f"{name}: отсечка навешена на не-откатываемую таблицу {table} (алиас {alias}) — "
+                    "снимок обнулится, агрегат потеряет бакеты текущего батча"
+                )
+            elif not any(f"[{t.name}]" in sql for t in BY_NAME.values() if t.rollbackable):
+                # Таблица без алиаса; если в запросе НЕТ ни одной откатываемой таблицы, любая отсечка
+                # относится к ней — значит её быть не должно вовсе (случай turnovers.py и
+                # PLAN_BALANCES_QUERY).
+                assert not _CUT_RE.search(sql), (
+                    f"{name}: отсечка в запросе, читающем только не-откатываемую таблицу {table}"
+                )
+            # Оставшийся случай — не-откатываемая таблица без алиаса рядом с откатываемой в одном CTE
+            # (`itogi_plus_delta`: снимок UNION ALL движения). Текстом их отсечки не различить, поэтому
+            # он закрыт отдельными тестами `test_b6_snapshot_table_is_not_cut` и
+            # `test_b6_upsert_aggregate_is_not_cut`, которые режут ровно нужный CTE.
 
 
 # --- B9a ------------------------------------------------------------------------------------------

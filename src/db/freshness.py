@@ -1,16 +1,25 @@
 """Свежесть источников BI, момент данных `as_of` и проверка доезда движений (фича 003).
 
-Рамка — принцип IX конституции: отчёт описывает ОДИН момент по оси `AdmInserted`.
+Рамка — принцип IX конституции: отчёт описывает ОДИН момент по оси времени загрузки/изменения.
 
-Ключевые решения (обоснование — specs/003-edinyj-moment-as-of/research.md):
-  * свежесть таблицы = `MAX(AdmInserted)`; ось `Период` (бизнес-дата) для отсечки НЕ годится —
-    у части регистров легитимны движения с датами до 3024/3687 года (research §1, правило 8);
-  * `as_of = MIN(свежесть)` считается **только по фактовым** таблицам: `MIN` по всем дал бы
-    2026-04-27 (последняя правка `КлассификаторВидовПланов`) и любой прогон падал бы по порогу;
+Ключевые решения (обоснование — specs/003-edinyj-moment-as-of/research.md и plan.md → B1–B3):
+  * у таблицы снимаются ДВЕ метки: `vintage = MAX(AdmInserted)` (когда загружены строки) и
+    `last_touch = MAX(COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted))` (когда их касались). Решения
+    принимаются по `watermark = last_touch or vintage` — по той же оси, по которой идёт отсечка;
+  * **`as_of = MAX(watermark)` по НЕ-откатываемым фактовым** (снимки + upsert-агрегаты). Правило
+    `as_of = MIN` **ОТМЕНЕНО** поправкой конституции 1.2.0: момент диктуют те источники, которые
+    нельзя откатить, а `as_of` ниже их момента создаёт смешанный срез внутри одной формулы (замерено:
+    из +1 370 роста B6 ровно +1 371 давало само правило `MIN`);
+  * если не-откатываемых источников нет — fallback `MIN(watermark)` по инкрементальным фактовым: там
+    откат возможен, и минимум — единственный момент, на который данные есть у всех;
+  * справочники-измерения в расчёт `as_of` не входят: `MIN` по всем дал бы 2026-04-27 (последняя
+    правка `КлассификаторВидовПланов`) и любой прогон падал бы по порогу (research §1);
+  * ось `Период` (бизнес-дата) для отсечки НЕ годится — у части регистров легитимны движения с датами
+    до 3024/3687 года (research §1, правило 8);
   * свежесть снимается **по одной таблице за запрос**: `UNION ALL` на 25 таблиц занимал 27–38 с и
     однажды получил deadlock от параллельно пишущего BI-загрузчика;
-  * `MAX(AdmInserted)` — необходимый, но не достаточный индикатор: он не отличает «новых строк не
-    было» от «загрузка встала», поэтому дополняется проверкой доезда (`propagation_check`).
+  * `MAX(...)` — необходимый, но не достаточный индикатор: он не отличает «новых строк не было» от
+    «загрузка встала», поэтому дополняется проверкой доезда (`propagation_check`).
 """
 
 from __future__ import annotations
@@ -21,7 +30,6 @@ from datetime import date, datetime
 import pyodbc
 
 from src.config.source_registry import (
-    BY_NAME,
     PROPAGATION_PAIRS,
     REGISTRY,
     PropagationPair,
@@ -29,7 +37,7 @@ from src.config.source_registry import (
 )
 from src.config.settings import AsOfThresholds
 from src.db.connection import fetch_all
-from src.db.cutoff import as_of_clause
+from src.db.cutoff import CUT_COLUMNS, as_of_clause, cut_expression, cutoff_as_of
 from src.models.errors import FreshnessChangedError, FreshnessError, StaleDataError
 from src.models.freshness import (
     AsOfDecision,
@@ -37,6 +45,7 @@ from src.models.freshness import (
     AsOfSource,
     PropagationResult,
     SourceFreshness,
+    SourceGap,
     humanize_lag,
 )
 
@@ -65,7 +74,7 @@ def server_now(conn: pyodbc.Connection) -> datetime:
 _SOFT_DELETE_SQL = """
 SELECT TABLE_NAME AS name
 FROM bigsoft5_bi_storage.INFORMATION_SCHEMA.COLUMNS
-WHERE COLUMN_NAME = N'AdmDeleted'
+WHERE COLUMN_NAME = N'AdmDeleted' AND TABLE_SCHEMA = N'dbo'
 """
 
 
@@ -81,28 +90,74 @@ def soft_delete_tables(conn: pyodbc.Connection) -> frozenset[str]:
     return frozenset(r.name for r in fetch_all(conn, _SOFT_DELETE_SQL))
 
 
-def table_vintage(
-    conn: pyodbc.Connection, table: str, soft_delete: frozenset[str] | None = None
-) -> datetime | None:
-    """`MAX(AdmInserted)`; `None` — таблица пуста (свежесть неопределима).
+_UPDATE_TIME_SQL = f"""
+SELECT TABLE_NAME AS name, COUNT(*) AS cnt
+FROM bigsoft5_bi_storage.INFORMATION_SCHEMA.COLUMNS
+WHERE COLUMN_NAME IN ({", ".join("N'" + c + "'" for c in CUT_COLUMNS)})
+  AND TABLE_SCHEMA = N'dbo'
+GROUP BY TABLE_NAME
+HAVING COUNT(*) = {len(CUT_COLUMNS)}
+"""
+
+
+def update_time_tables(conn: pyodbc.Connection) -> frozenset[str]:
+    """Таблицы, у которых есть ВСЕ колонки оси отсечки (`COALESCE(AdmUpdated, AdmUpdatedEx, ...)`).
+
+    Берётся из схемы по той же причине, что и `soft_delete_tables`: состав служебных колонок BI —
+    факт схемы, а не наше предположение. Замер 2026-08-06: у всех 16 фактовых таблиц есть все три
+    колонки, но проверка остаётся в коде — при изменении схемы отсечка должна упасть, а не тихо
+    ослабнуть (FR-034).
+    """
+    return frozenset(r.name for r in fetch_all(conn, _UPDATE_TIME_SQL))
+
+
+def assert_cut_columns_present(
+    available: frozenset[str], registry: tuple[SourceTable, ...] = REGISTRY
+) -> None:
+    """Проверить, что у каждой отсекаемой таблицы есть колонки оси отсечки (FR-034)."""
+    missing = sorted(t.name for t in registry if t.cutoff and t.name not in available)
+    if missing:
+        raise FreshnessError(
+            "У отсекаемых таблиц отсутствуют колонки оси отсечки "
+            f"({', '.join(CUT_COLUMNS)}): {', '.join(missing)}. "
+            "Молча отсекать по одному `AdmInserted` нельзя — строки, изменённые после as_of, попали бы "
+            "в расчёт (правило 14 docs/data-freshness.md)"
+        )
+
+
+def table_freshness(
+    conn: pyodbc.Connection,
+    table: str,
+    soft_delete: frozenset[str] | None = None,
+    update_time: frozenset[str] | None = None,
+) -> tuple[datetime | None, datetime | None]:
+    """`(vintage, last_touch)`; `(None, None)` — таблица пуста (свежесть неопределима).
 
     Где колонка `AdmDeleted` есть — считаем по живым строкам (FR-027): иначе свежесть могла бы
     определяться мягко удалённой строкой, то есть `as_of` объявлял бы момент, которого в читаемых
-    данных нет.
+    данных нет. Где есть колонки оси отсечки — дополнительно снимается `last_touch`: для
+    upsert-таблиц именно он, а не `vintage`, отвечает «на какой момент таблица актуальна».
     """
     where = " WHERE AdmDeleted IS NULL" if soft_delete and table in soft_delete else ""
+    touch = (
+        f", MAX({cut_expression('')}) AS last_touch"
+        if update_time is None or table in update_time
+        else ", CAST(NULL AS datetime2) AS last_touch"
+    )
     row = fetch_all(
         conn,
-        f"SELECT MAX(AdmInserted) AS vintage FROM bigsoft5_bi_storage.dbo.[{table}]{where}",
+        f"SELECT MAX(AdmInserted) AS vintage{touch} "
+        f"FROM bigsoft5_bi_storage.dbo.[{table}]{where}",
     )[0]
     vintage: datetime | None = row.vintage
-    return vintage
+    last_touch: datetime | None = row.last_touch
+    return vintage, last_touch
 
 
 def snapshot(
     conn: pyodbc.Connection, registry: tuple[SourceTable, ...] = REGISTRY
 ) -> tuple[SourceFreshness, ...]:
-    """Снять свежесть всех таблиц реестра (FR-001).
+    """Снять свежесть всех таблиц реестра (FR-001, FR-034).
 
     `measured_at` берётся **после** обхода таблиц: замер идёт ~20 с, и таблица, догрузившаяся в это
     окно, дала бы `vintage > measured_at` (это ловилось валидацией `SourceFreshness` как «ошибка
@@ -110,26 +165,33 @@ def snapshot(
     отставание считается консервативно (не занижается).
     """
     soft_delete = soft_delete_tables(conn)
-    vintages = {src.name: table_vintage(conn, src.name, soft_delete) for src in registry}
+    update_time = update_time_tables(conn)
+    assert_cut_columns_present(update_time, registry)
+    measured = {
+        src.name: table_freshness(conn, src.name, soft_delete, update_time) for src in registry
+    }
     measured_at = server_now(conn)
     result: list[SourceFreshness] = []
     for src in registry:
+        vintage, last_touch = measured[src.name]
         result.append(
             SourceFreshness(
                 table=src.name,
                 kind=src.kind,
-                vintage=vintages[src.name],
+                vintage=vintage,
                 measured_at=measured_at,
                 blocks=src.blocks,
                 in_as_of=src.in_as_of,
                 load_mode=src.load_mode,
                 note=src.note,
+                last_touch=last_touch,
             )
         )
     logger.info(
-        "Свежесть снята: таблиц=%d (фактовых=%d), момент замера=%s",
+        "Свежесть снята: таблиц=%d (фактовых=%d, не-откатываемых=%d), момент замера=%s",
         len(result),
         sum(1 for f in result if f.in_as_of),
+        sum(1 for f in result if f.in_as_of and not f.is_rollbackable),
         measured_at,
     )
     return tuple(result)
@@ -168,7 +230,7 @@ def decide_as_of(
     if not fact:
         raise FreshnessError("В реестре нет фактовых таблиц — as_of вычислить невозможно")
 
-    empty = [f.table for f in fact if f.vintage is None]
+    empty = [f.table for f in fact if f.watermark is None]
     if empty:
         raise FreshnessError(
             "Свежесть фактовых таблиц неопределима (таблицы пусты): "
@@ -176,34 +238,66 @@ def decide_as_of(
             + ". Молча считать их свежими нельзя — прогон остановлен (FR-005)"
         )
 
-    vintages = {f.table: f.vintage for f in fact if f.vintage is not None}
-    min_vintage = min(vintages.values())
+    marks = {f.table: f.watermark for f in fact if f.watermark is not None}
+    fixed = {t: m for t, m in marks.items() if not _by_table(fact, t).is_rollbackable}
 
+    # Правило 12: момент диктуют НЕ-откатываемые источники. `as_of` ниже их момента не устраняет
+    # смешанный срез, а создаёт его внутри формулы: база-снимок читается целиком, а вычитаемые
+    # оказываются урезаны (замер: +1 371 шт роста B6 из +1 370 наблюдённых давало само правило MIN).
+    baseline = max(fixed.values()) if fixed else None
     source: AsOfSource
     if cli_as_of is not None:
-        if cli_as_of > min_vintage:
+        if baseline is not None and cli_as_of < baseline:
             raise FreshnessError(
-                f"Переданный --as-of {cli_as_of} новее минимальной свежести фактовых таблиц "
-                f"{min_vintage}: часть данных на этот момент ещё не загружена в BI"
+                f"Переданный --as-of {cli_as_of} раньше момента не-откатываемых источников "
+                f"{baseline} ({', '.join(sorted(t for t, m in fixed.items() if m == baseline))}): "
+                "они читаются целиком, поэтому такой as_of вернул бы смешанный срез внутри формулы "
+                "(правило 12 docs/data-freshness.md, конституция 1.2.0)"
+            )
+        if cli_as_of > measured_at:
+            raise FreshnessError(
+                f"Переданный --as-of {cli_as_of} новее серверного времени BI {measured_at}: "
+                "момент из будущего объявить нельзя"
             )
         as_of = cli_as_of
         source = "cli"
+    elif baseline is not None:
+        as_of = baseline
+        source = "max_non_rollbackable"
     else:
-        as_of = min_vintage
-        source = "min_fact"
+        # Не-откатываемых источников нет — все таблицы можно откатить, и единственный момент, на
+        # который данные есть у всех, это минимум их watermark'ов.
+        as_of = min(marks.values())
+        source = "min_incremental"
 
-    limiting = tuple(sorted(t for t, v in vintages.items() if v == min_vintage))
+    limiting = tuple(
+        sorted(t for t, m in (fixed if source != "min_incremental" else marks).items() if m == as_of)
+    )
+
+    # Кто «виноват» в отставании: обычно это таблицы, задавшие момент; при явном `--as-of` они могут не
+    # совпасть ни с одной таблицей — тогда называем самые отставшие фактовые, иначе текст обрывался бы
+    # на «Отставшие таблицы: » (найдено на code-review). Формулировка та же, что в отчёте: «as_of задали».
+    if limiting:
+        blamed = f"as_of задали: {', '.join(limiting)}"
+    else:
+        stalest = sorted(
+            (f for f in fact if f.watermark is not None), key=lambda f: f.watermark or measured_at
+        )[:3]
+        blamed = (
+            "as_of задан явно (--as-of); самые отставшие фактовые источники: "
+            + ", ".join(f"{f.table} ({f.watermark:%Y-%m-%d %H:%M:%S})" for f in stalest)
+        )
 
     lag_seconds = int((measured_at - as_of).total_seconds())
     if lag_seconds > thresholds.error_hours * 3600:
         raise StaleDataError(
             f"as_of {as_of} старше порога отказа ({thresholds.error_hours} ч): отставание "
-            f"{humanize_lag(lag_seconds)}. Отставшие таблицы: {', '.join(limiting)}"
+            f"{humanize_lag(lag_seconds)}. {blamed}"
         )
     if lag_seconds > thresholds.warn_hours * 3600:
         warnings.append(
             f"as_of отстаёт на {humanize_lag(lag_seconds)} — больше порога предупреждения "
-            f"({thresholds.warn_hours} ч). Отставшие таблицы: {', '.join(limiting)}"
+            f"({thresholds.warn_hours} ч). {blamed}"
         )
 
     if period_end is not None and as_of.date() < period_end:
@@ -212,33 +306,43 @@ def decide_as_of(
             "отчитываться за период, данных по которому в BI ещё нет, нельзя (FR-019)"
         )
 
-    # Остаточная несогласованность снимков. Таблицу-снимок нельзя откатить к as_of: у всех её строк
-    # одно значение AdmInserted, и условие `<= as_of` обнулило бы её целиком. Поэтому снимок читается
-    # целиком, а если его момент новее as_of — это остаточное расхождение, которое MUST быть раскрыто,
-    # а не скрыто (принцип V). Величина — минуты (снимки 08:16–08:17 против as_of 08:09 на замере №4),
-    # против часов и суток до фичи, но замалчивать её нельзя.
-    residual = tuple(
-        f"{f.table} (снимок {f.vintage:%Y-%m-%d %H:%M:%S}, +{humanize_lag(int((f.vintage - as_of).total_seconds()))})"
+    # Остаточный разрыв по КАЖДОМУ фактовому источнику (FR-036). После перехода на `as_of = MAX`
+    # разрыв означает не «источник новее объявленного момента» (такие строки отсекаются), а
+    # «источник до объявленного момента не доехал»: его батч прошёл раньше. Отсечкой это не лечится
+    # — сдвиг as_of вниз лишь вернул бы смешанный срез, — поэтому разрыв РАСКРЫВАЕТСЯ (принцип V).
+    #
+    # Справочники-измерения в разрывы не включаются: они не входят в as_of и не являются членами
+    # вычитаний, а их редкие правки дали бы разрыв в месяцы и утопили бы значимые минуты (research §1).
+    gaps = tuple(
+        SourceGap(
+            table=f.table, load_mode=f.load_mode,
+            gap_seconds=gap, watermark=f.watermark,
+        )
         for f in fact
-        if f.load_mode == "snapshot" and f.vintage is not None and f.vintage > as_of
+        for gap in (f.gap_seconds(as_of),)
+        if gap is not None
     )
-    if residual:
+    if gaps:
+        worst = max(gaps, key=lambda g: g.gap_seconds)
         warnings.append(
-            "ОСТАТОЧНАЯ НЕСОГЛАСОВАННОСТЬ: таблицы-снимки новее as_of и не могут быть откачены "
-            "(перезаписываются целиком, отсечка обнулила бы их): " + "; ".join(residual)
+            "ОСТАТОЧНАЯ НЕСОГЛАСОВАННОСТЬ: источников, отставших от as_of — "
+            f"{len(gaps)}, максимум {humanize_lag(worst.gap_seconds)} ({worst.table}). "
+            "Их батч прошёл раньше объявленного момента; отсечкой это не устраняется "
+            "(снижение as_of вернуло бы смешанный срез — правило 12): "
+            + "; ".join(f"{g.table} +{humanize_lag(g.gap_seconds)}" for g in gaps)
         )
 
     daily = tuple(t for t in limiting if t in DAILY_BATCH_TABLES)
     if daily:
         warnings.append(
             "as_of = утренний батч, внутридневные изменения не учтены. "
-            "as_of опустили таблицы суточной каденции: " + ", ".join(daily) + ". "
+            "as_of задали таблицы суточной каденции: " + ", ".join(daily) + ". "
             "Это осознанный обмен «свежесть → согласованность» (принято владельцем, FR-031)"
         )
 
     logger.info(
-        "as_of=%s (source=%s, отставание %s), ограничивают: %s",
-        as_of, source, humanize_lag(lag_seconds), ", ".join(limiting),
+        "as_of=%s (source=%s, отставание %s), задают момент: %s; отставших источников: %d",
+        as_of, source, humanize_lag(lag_seconds), ", ".join(limiting) or "—", len(gaps),
     )
     return AsOfDecision(
         policy="strict",
@@ -248,7 +352,16 @@ def decide_as_of(
         freshness=freshness,
         limiting_tables=limiting,
         warnings=tuple(warnings),
+        residual_gaps=gaps,
     )
+
+
+def _by_table(freshness: list[SourceFreshness], table: str) -> SourceFreshness:
+    """Запись свежести по имени таблицы (в пределах одного замера имена уникальны)."""
+    for f in freshness:
+        if f.table == table:
+            return f
+    raise FreshnessError(f"Свежесть таблицы {table} отсутствует в замере")
 
 
 def recheck(
@@ -265,9 +378,11 @@ def recheck(
     прогон воспроизводимым. Поэтому невалидным результат объявляется в двух случаях, когда отсечка
     НЕ защищает:
 
-    1. **Изменился момент таблицы-снимка** — снимок читается целиком (отсечка к нему не применяется),
-       поэтому его перестроение во время прогона реально смешивает данные: часть блоков посчитана до
-       перестроения, часть после.
+    1. **Изменился момент НЕ-откатываемой таблицы** (снимок или upsert-агрегат) — она читается
+       целиком, отсечка к ней не применяется, поэтому её перестроение во время прогона реально
+       смешивает данные: часть блоков посчитана до перестроения, часть после. С поправкой 2026-08-06
+       сюда попал и `РазмещениеВПланы.Обороты`: его строки переписываются на месте, и `AdmInserted`
+       при этом не меняется — поэтому сравнивается `watermark`, а не `vintage`.
     2. **Свежесть фактовой таблицы «поехала назад»** — данные исчезли или таблица перезалита; тогда
        объявленный `as_of` больше не описывает то, что было прочитано.
 
@@ -282,14 +397,14 @@ def recheck(
     arrived: list[str] = []
     for f in freshness_end:
         prev = before.get(f.table)
-        if prev is None or prev.vintage == f.vintage:
+        if prev is None or prev.watermark == f.watermark:
             continue
-        if f.load_mode == "snapshot" and f.in_as_of:
+        if f.in_as_of and not f.is_rollbackable:
             rebuilt_snapshots.append(f.table)
         elif (
             f.in_as_of
-            and prev.vintage is not None
-            and (f.vintage is None or f.vintage < prev.vintage)
+            and prev.watermark is not None
+            and (f.watermark is None or f.watermark < prev.watermark)
         ):
             moved_back.append(f.table)
         else:
@@ -299,7 +414,7 @@ def recheck(
         reasons = []
         if rebuilt_snapshots:
             reasons.append(
-                "перестроены таблицы-снимки (читаются целиком, отсечка их не защищает): "
+                "перестроены НЕ-откатываемые таблицы (читаются целиком, отсечка их не защищает): "
                 + ", ".join(sorted(rebuilt_snapshots))
             )
         if moved_back:
@@ -320,19 +435,6 @@ def recheck(
     return freshness_end
 
 
-def _cut_for(table: str, as_of: datetime | None) -> datetime | None:
-    """`as_of` для таблицы или `None`, если отсечка к ней не применяется.
-
-    Решение принимается **по реестру** (`SourceTable.cutoff`), а не по «`as_of` задан». Иначе отсечка
-    навешивалась бы и на таблицу-снимок, чей единственный `AdmInserted` заведомо новее `as_of`, —
-    запрос всегда возвращал бы 0 строк (найдено на code-review).
-    """
-    src = BY_NAME.get(table)
-    if src is None or not src.cutoff:
-        return None
-    return as_of
-
-
 def _fresh_posted_documents(
     conn: pyodbc.Connection, document: str, as_of: datetime | None, sample_size: int
 ) -> list[tuple[bytes, datetime]]:
@@ -342,13 +444,17 @@ def _fresh_posted_documents(
     нет (проверено: `AdmDeleted` есть у `*.Товары` и таблиц регистров, но не у `Документы.Заявка` /
     `Документы.План` / `Документы.УстановкаМестаХраненияСерийНоменклатуры`). Мягкое удаление шапок BI
     не отслеживает, поэтому источника ложного `lag` из-за удалённых документов тут не возникает.
+
+    Отсечка спрашивается у РЕЕСТРА через `cutoff_as_of` — той же функции, что и в блоках отчёта: свой
+    локальный вариант этого решения (был `_cut_for`) для неизвестной таблицы молча возвращал «без
+    отсечки», то есть два разных поведения на один вопрос (найдено на гейте verifier).
     """
     rows = fetch_all(
         conn,
         f"SELECT TOP {int(sample_size)} Ссылка AS ref, AdmInserted AS ins "
         f"FROM bigsoft5_bi_storage.dbo.[{document}] "
         f"WHERE Проведен = 0x01"
-        f"{as_of_clause(_cut_for(document, as_of), '')} ORDER BY AdmInserted DESC",
+        f"{as_of_clause(cutoff_as_of(document, as_of), '')} ORDER BY AdmInserted DESC",
         (),
     )
     return [(bytes(r.ref), r.ins) for r in rows]

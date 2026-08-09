@@ -94,11 +94,12 @@ def test_recheck_tolerates_ordinary_arrivals(conn) -> None:  # type: ignore[no-u
 
     start = snapshot(conn)
     shifted = tuple(
-        f if f.load_mode == "snapshot" or not f.in_as_of or f.vintage is None
+        f if not f.is_rollbackable or not f.in_as_of or f.vintage is None
         else type(f)(
             table=f.table, kind=f.kind, vintage=f.vintage - timedelta(minutes=5),
             measured_at=f.measured_at, blocks=f.blocks, in_as_of=f.in_as_of,
             load_mode=f.load_mode, note=f.note,
+            last_touch=None if f.last_touch is None else f.last_touch - timedelta(minutes=5),
         )
         for f in start
     )

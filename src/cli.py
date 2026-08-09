@@ -11,6 +11,7 @@ import logging
 import sys
 from collections.abc import Callable
 from datetime import date, datetime
+from decimal import Decimal
 from typing import cast
 
 import click
@@ -26,6 +27,7 @@ from src.config.resolved_params import (
     PLAN_TYPE_EXCLUDED_RECUT,
     STATUS_APPROVED,
 )
+from src.config.source_registry import TABLE_REQUEST_BALANCES_TOTALS
 from src.config.settings import (
     AsOfThresholds,
     load_as_of_policy,
@@ -51,7 +53,12 @@ from src.extract.requests import RequestsFilter, extract_requests
 from src.extract.reservations import apply_reservations, extract_reservation_keys
 from src.extract.turnovers import extract_plan_turnovers
 from src.models.errors import FinplanRunError
-from src.models.freshness import AsOfDecision, AsOfPolicy, SourceFreshness
+from src.models.freshness import (
+    AsOfDecision,
+    AsOfPolicy,
+    InvariantViolation,
+    SourceFreshness,
+)
 from src.models.plan import PlanLine
 from src.models.reconciliation_report import ReconciliationSection
 from src.models.request import RequestLine
@@ -313,13 +320,21 @@ def build_report_cmd(
     """
     from src.config.settings import load_report_output_dir
     from src.excel.writer import write_report_xlsx
-    from src.reconcile.balance_terms import fetch_balance_terms, fetch_row_terms
+    from src.reconcile.balance_terms import (
+        fetch_balance_terms,
+        fetch_published_terms,
+        fetch_row_terms,
+        invariant_is_defined,
+    )
+    from src.reconcile.cutoff_gate import assert_cutoff_order, formulas_for
     from src.reconcile.freshness_report import render_all
     from src.reconcile.invariants import (
         assert_block_identity,
+        assert_published_identity,
         check_identity,
         row_diagnostics,
     )
+    from src.reconcile.invariants import PublishedTerms
     from src.reconcile.launch_reconcile import reconcile_launch
     from src.reconcile.request_balances_check import check_request_balances
     from src.transform.aggregate import aggregate
@@ -357,6 +372,15 @@ def build_report_cmd(
             "план-документов" if placement_from_docs else "регистра",
         )
 
+        # Гейт «вычитаемое не строже уменьшаемого» (FR-035) — ДО тяжёлых запросов: если момент выбран
+        # так, что отсечка режет вычитаемое, считать отчёт бессмысленно, он был бы завышен системно.
+        watermarks = {f.table: f.watermark for f in freshness_start}
+        assert_cutoff_order(
+            formulas_for(placement_from_docs=placement_from_docs, request_source=req_source),
+            as_of,
+            watermarks,
+        )
+
         propagation = propagation_check(conn, as_of)
         tab = build_tab(
             conn, period, as_of,
@@ -365,28 +389,87 @@ def build_report_cmd(
         ctx = load_context(conn, tab)
         # Обязательная сверка REQ-3: доказывает (или опровергает) применимость движений как источника
         # остатков заявок. Результат печатается всегда — решение должно быть видно числами (принцип V).
+        # Имя таблицы — константой реестра: с литералом опечатка дала бы `vintage = None`, и
+        # обязательная сверка REQ-3 тихо не выполнилась бы (найдено на гейте verifier).
         itogi_vintage = next(
-            (f.vintage for f in freshness_start
-             if f.table == "РегистрыНакопления.ОстаткиЗаявок.Итоги"), None
+            (f.vintage for f in freshness_start if f.table == TABLE_REQUEST_BALANCES_TOTALS), None
         )
         req_check = check_request_balances(conn, itogi_vintage) if itogi_vintage else None
-
-        terms = fetch_balance_terms(conn, as_of)
-        row_violations = row_diagnostics(fetch_row_terms(conn, as_of))
-        # Блокирующий assert — только в strict. В latest четыре члена читаются на четырёх разных
-        # моментах (отсечки нет), поэтому падение было бы артефактом политики, а не дефектом чисел.
-        if decision.policy == "strict":
-            assert_block_identity([terms])
-        elif check_identity(terms) is not None:
+        if itogi_vintage is None:
             logger.warning(
-                "Тождество баланса не сходится, но политика latest — это ожидаемо "
-                "(члены сняты на разных моментах); блокировка не применяется"
+                "СВЕРКА REQ-3 НЕ ВЫПОЛНЕНА: свежесть снимка %s неопределима (таблица пуста). "
+                "Решение об источнике остатков заявок в этом прогоне числами не подтверждено",
+                TABLE_REQUEST_BALANCES_TOTALS,
             )
+
+        # Инвариант определён только для ЭТАЛОННОЙ конфигурации источников: независимые члены считаются
+        # по снимку `.Итоги` + регистру размещений. При диагностических источниках (`moves`,
+        # `itogi_plus_delta`, `--placement-source docs`) продуктивный путь считает другое население, и
+        # падение говорило бы о выборе источника, а не о дефекте формулы (найдено на code-review).
+        invariant_defined = invariant_is_defined(
+            placement_from_docs=placement_from_docs, request_source=req_source
+        )
+        terms = None
+        produced: dict[str, PublishedTerms] = {}
+        published_terms: tuple[PublishedTerms, ...] = ()
+        row_violations: tuple[InvariantViolation, ...] | None = None
+        invariant_skip_reason = (
+            None
+            if invariant_defined
+            else (
+                "определён только для остатков itogi и размещения из регистра; выбрано: остатки="
+                f"{req_source}, размещение="
+                + ("план-документы" if placement_from_docs else "регистр")
+            )
+        )
+        if not invariant_defined:
+            logger.warning(
+                "ИНВАРИАНТ БАЛАНСА НЕ ВЫПОЛНЕН: он определён только для остатков из itogi и размещения "
+                "из регистра, а выбраны остатки=%s, размещение=%s. Результат годен для диагностики, "
+                "но НЕ проверен тождеством (принцип V: молча пропускать проверку нельзя)",
+                req_source, "план-документы" if placement_from_docs else "регистр",
+            )
+        else:
+            terms = fetch_balance_terms(
+                conn, period, as_of,
+                placement_from_docs=placement_from_docs, request_source=req_source,
+            )
+            row_violations = row_diagnostics(fetch_row_terms(conn, as_of))
+            # Блокирующий assert — только в strict. В latest члены читаются на разных моментах (отсечки
+            # нет), поэтому падение было бы артефактом политики, а не дефектом чисел.
+            if decision.policy == "strict":
+                assert_block_identity([terms])
+                # Публикуемое население (FR-037.2): сверяем то, что реально ушло в #таб, с независимым
+                # пересчётом. Тождество на базе блока этого не покрывает — фильтр `Поле1 > 0` меняет
+                # состав строк, а пользователь читает именно опубликованные числа.
+                # Сверяем и суммы, и ЧИСЛО СТРОК: мутация фильтра `Поле1 > 0` → `>= 0` меняет состав
+                # публикуемых строк втрое, не меняя сумм (найдено гейтом formula-verifier).
+                produced = {
+                    src: PublishedTerms(
+                        source=src,
+                        qty_pcs=sum((r.qty_pcs for r in tab if r.source == src), Decimal(0)),
+                        rows=sum(1 for r in tab if r.source == src),
+                    )
+                    for src in ("Остатки", "ОстаткиНепр")
+                }
+                published_terms = fetch_published_terms(conn, period, as_of)
+                assert_published_identity(produced, published_terms)
+            elif check_identity(terms) is not None:
+                logger.warning(
+                    "Тождество баланса не сходится, но политика latest — это ожидаемо "
+                    "(члены сняты на разных моментах); блокировка не применяется"
+                )
         freshness_end = recheck(conn, freshness_start)
 
     run_metadata = RunMetadata(
         period_params=period, run_id=run_metadata.run_id, as_of_decision=decision,
         propagation=propagation, freshness_end=freshness_end, result_valid=True,
+        invariant_checked=invariant_defined and decision.policy == "strict",
+        invariant_skip_reason=(
+            invariant_skip_reason
+            if invariant_skip_reason is not None
+            else ("политика latest: члены сняты на разных моментах" if decision.policy != "strict" else None)
+        ),
     )
     agg = aggregate(tab, ctx)
     report_rows = build_report_rows(agg, ctx)
@@ -400,6 +483,8 @@ def build_report_cmd(
     freshness_sections = render_all(
         decision, propagation, row_violations,
         error_hours=thresholds.error_hours, warn_hours=thresholds.warn_hours, result_valid=True,
+        invariant_checked=run_metadata.invariant_checked,
+        invariant_skip_reason=run_metadata.invariant_skip_reason,
     )
     click.echo(freshness_sections)
     if req_check is not None:
@@ -428,9 +513,42 @@ def build_report_cmd(
                     if req_check is not None
                     else None
                 ),
-                "balance_identity": {
-                    "left": str(terms.left), "right": str(terms.right), "delta": str(terms.left - terms.right)
-                },
+                "balance_identity": (
+                    {
+                        "checked": False,
+                        "reason": (
+                            "инвариант определён только для остатков itogi и размещения из регистра; "
+                            f"выбрано: остатки={req_source}, размещение="
+                            + ("план-документы" if placement_from_docs else "регистр")
+                        ),
+                    }
+                    if terms is None
+                    else {
+                        "checked": True,
+                        "left": str(terms.left), "right": str(terms.right),
+                        "delta": str(terms.left - terms.right),
+                        "netto_from_production_sql": str(terms.netto),
+                        "published": {
+                            src: {
+                                "produced_qty_pcs": str(produced[src].qty_pcs),
+                                "produced_rows": produced[src].rows,
+                                "independent_qty_pcs": str(
+                                    next(
+                                        (p.qty_pcs for p in published_terms if p.source == src),
+                                        Decimal(0),
+                                    )
+                                ),
+                                "independent_rows": next(
+                                    (p.rows for p in published_terms if p.source == src), 0
+                                ),
+                            }
+                            for src in ("Остатки", "ОстаткиНепр")
+                            if src in produced
+                        }
+                        if produced
+                        else None,
+                    }
+                ),
                 "reconciliation": recon.as_dict(),
             },
             ensure_ascii=False,
@@ -464,8 +582,30 @@ def freshness_cmd(
         render_all(
             decision, propagation, None,  # построчная диагностика в этой команде не снимается
             error_hours=thresholds.error_hours, warn_hours=thresholds.warn_hours, result_valid=True,
+            invariant_checked=False,
+            invariant_skip_reason="команда freshness отчёт не считает — тождество проверять нечему",
         )
     )
+
+
+@cli.command("classify-sources")
+@click.option("--strict-classes/--report-only", "strict_classes", default=True,
+              help="Падать при расхождении класса с реестром (по умолчанию) или только напечатать")
+def classify_sources_cmd(strict_classes: bool) -> None:
+    """Измерить класс загрузки каждого фактового источника и сверить с реестром (FR-033).
+
+    Тяжёлые запросы (полное сканирование, до ~8 с на 26 млн строк), поэтому команда отдельная и в
+    прод-прогон не входит: класс меняется при смене поведения загрузчика BI, а не каждый день.
+    Место в приёмке — quickstart.md.
+    """
+    from src.db.source_classification import assert_classification, render, verify_registry
+
+    configure_logging()
+    with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        checks = verify_registry(conn)
+    click.echo(render(checks))
+    if strict_classes:
+        assert_classification(checks)
 
 
 def main() -> None:

@@ -42,9 +42,20 @@ B6 ≈ 2× с 1С-golden он **не объясняет** (прежняя гип
 WHERE Поле1>0 И (ДатаАктуальности > ТД+7дн ИЛИ КС.Наим ПОДОБНО %передел%/%упак%).
 Тип строки: ОстаткиНепр если НеПроизводится/¬Освоено/ВДоработке, иначе Остатки.
 
-Все таблицы — `AdmDeleted IS NULL`. Отсечка `AdmInserted <= as_of` — ко всем инкрементальным фактовым
-таблицам; к снимку `ОстаткиЗаявок.Итоги` отсечка НЕ применяется (обнулила бы его целиком, см.
-`src/config/source_registry.py::SourceTable.cutoff`).
+Все таблицы — `AdmDeleted IS NULL`.
+
+## Отсечка (поправка 2026-08-06)
+
+Ось отсечки — `COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted) <= as_of`, а не только `AdmInserted`: в BI
+строки массово меняются на месте, и `AdmInserted` не описывает состояние строки (правило 14).
+
+Отсечка применяется только к **инкрементальным** таблицам. НЕ применяется:
+* к снимку `ОстаткиЗаявок.Итоги` — обнулила бы его целиком;
+* к **upsert-агрегату** `РазмещениеВПланы.Обороты` — прошлых значений его бакетов в BI нет, и отсечка не
+  откатывает состояние, а урезает вычитаемое строже уменьшаемого (замерено: +1 371 шт роста B6).
+
+Решение принимает РЕЕСТР: `cutoff_as_of(<таблица>, as_of)`; вручную по месту отсечка не навешивается —
+см. `src/config/source_registry.py::SourceTable.cutoff`.
 """
 
 from __future__ import annotations
@@ -56,6 +67,7 @@ from typing import cast
 
 import pyodbc
 
+from src.config.source_registry import TABLE_PLACEMENT_TURNOVERS, TABLE_RESERVE_MOVES
 from src.config.resolved_params import (
     PLAN_STATE_CLOSED,
     STATUS_APPROVED,
@@ -63,7 +75,7 @@ from src.config.resolved_params import (
     SUPPLIER_TOPAZ_KOYUZ,
 )
 from src.db.connection import fetch_all
-from src.db.cutoff import as_of_clause
+from src.db.cutoff import as_of_clause, cutoff_as_of
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import SourceKind, TabRow
 
@@ -71,6 +83,7 @@ logger = logging.getLogger("finplan")
 
 _SENTINEL = "3999-11-01"
 _EMPTY_SERIES = b"\x00" * 16
+
 
 _ITOGI = "bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок.Итоги]"
 _MOVES = "bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок]"
@@ -188,7 +201,8 @@ netto AS (
     LEFT JOIN rez ON rez.req = o.req AND rez.nom = o.nom AND rez.idh = km.idh AND rez.pgn = km.pgn
     LEFT JOIN rzm ON rzm.req = o.req AND rzm.nom = o.nom AND rzm.ka = o.ka
     LEFT JOIN zt ON zt.req = o.req AND zt.nom = o.nom AND zt.ka = o.ka
-)
+),
+pub AS (
 SELECT
     dc.ВидДоговора AS contract_type_ref,
     ng.АналитическаяГруппа AS analytic_group_ref,
@@ -209,17 +223,44 @@ LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатур
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Склады] ws ON ws.Ссылка = z.КонтрагентСклад
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Контрагенты] kc ON kc.Ссылка = z.КонтрагентСклад
-WHERE netto.pole1 > 0
+{publication_filter}
+)
+{final_select}
+"""
+
+# Фильтр публикации (`Поле1 > 0` + ДатаАктуальности/передел/упак) вынесен в отдельный блок, чтобы
+# инвариант мог считать ОДИН И ТОТ ЖЕ запрос на двух населениях: базе блока (без фильтра) и на
+# публикуемом (с фильтром) — FR-037. Собирать инвариант из другого текста запроса означало бы
+# проверять не то, что публикуется.
+_PUBLICATION_FILTER = """WHERE netto.pole1 > 0
   AND ( z.ДатаАктуальности > DATEADD(day, 7, ?)
         OR COALESCE(ws.Наименование, kc.Наименование) LIKE N'%передел%'
-        OR COALESCE(ws.Наименование, kc.Наименование) LIKE N'%упак%' )
-"""
+        OR COALESCE(ws.Наименование, kc.Наименование) LIKE N'%упак%' )"""
+
+# Итоговая выборка: строки блока (продуктивный путь) либо их агрегат по виду строк (член `netto`
+# инварианта). Вынесена в параметр, потому что T-SQL не позволяет обернуть `WITH ...` в подзапрос —
+# а собрать инвариант из ДРУГОГО текста запроса нельзя (тогда он проверял бы не то, что публикуется).
+_FINAL_ROWS = "SELECT * FROM pub"
+_FINAL_TOTALS = (
+    "SELECT source, CAST(SUM(qty_pcs) AS numeric(38,3)) AS netto, COUNT(*) AS rows_cnt\n"
+    "FROM pub\nGROUP BY source"
+)
 
 
 def build_balances_sql(
-    as_of: datetime | None, *, placement_from_docs: bool, request_source: str
+    as_of: datetime | None,
+    *,
+    placement_from_docs: bool,
+    request_source: str,
+    published: bool = True,
+    totals_only: bool = False,
 ) -> str:
-    """Собрать SQL блока B6 под выбранные источники и отсечку (вынесено для тестируемости)."""
+    """Собрать SQL блока B6 под выбранные источники и отсечку (вынесено для тестируемости).
+
+    `published=False` — та же формула на базе блока (без фильтра публикации). Нужна инварианту
+    (FR-037): тождество проверяется и на базе, и на публикуемом населении, но обязательно по тому же
+    тексту запроса, который даёт числа отчёта.
+    """
     if request_source == "itogi":
         ost_cte = _OST_ITOGI
     elif request_source == "moves":
@@ -229,20 +270,69 @@ def build_balances_sql(
     else:  # pragma: no cover — значение валидируется в settings.load_request_balances_source
         raise ValueError(f"Неизвестный источник остатков заявок: {request_source!r}")
 
+    # `РазмещениеВПланы.Обороты` — upsert-агрегат: отсечка к нему НЕ применяется (решает реестр через
+    # `cutoff_as_of`). Отсечка резала бы бакеты текущего батча, то есть вычитаемое строже уменьшаемого.
+    cut_placement = as_of_clause(cutoff_as_of(TABLE_PLACEMENT_TURNOVERS, as_of), "")
     rzm_cte = (
-        _RZM_DOCS.format(cut_docs=as_of_clause(as_of, "pt", "pl"), cut_reg=as_of_clause(as_of, ""))
+        _RZM_DOCS.format(cut_docs=as_of_clause(as_of, "pt", "pl"), cut_reg=cut_placement)
         if placement_from_docs
-        else _RZM_REG.format(cut_reg=as_of_clause(as_of, ""))
+        else _RZM_REG.format(cut_reg=cut_placement)
     )
     return _SQL_TEMPLATE.format(
-        rez_cte=_REZ.format(cut=as_of_clause(as_of, "")),
+        # И резерв спрашивает реестр: иначе при смене его класса продуктивный член остался бы отсечён,
+        # а независимый — нет, и тождество упало бы с неверной причиной (гейт formula-verifier).
+        rez_cte=_REZ.format(cut=as_of_clause(cutoff_as_of(TABLE_RESERVE_MOVES, as_of), "")),
         cut_kamap=as_of_clause(as_of, ""),
         rzm_cte=rzm_cte,
         ost_cte=ost_cte,
         cut_zt=as_of_clause(as_of, ""),
         cut_z0=as_of_clause(as_of, "z0"),
         cut_z=as_of_clause(as_of, "z"),
+        publication_filter=_PUBLICATION_FILTER if published else "",
+        final_select=_FINAL_TOTALS if totals_only else _FINAL_ROWS,
     )
+
+
+def build_balances_netto_sql(
+    as_of: datetime | None,
+    *,
+    placement_from_docs: bool,
+    request_source: str,
+    published: bool,
+) -> str:
+    """Сумма `Поле1` ПРОДУКТИВНОГО пути расчёта B6 — член `netto` инварианта (FR-037.1).
+
+    Оборачивает ровно тот запрос, который публикует строки блока, поэтому мутация в его CTE (`rez`,
+    `rzm`) меняет этот член, но не меняет независимые члены тождества — тождество расходится. Прежняя
+    редакция считала `netto` отдельным запросом «по той же формуле», из-за чего одинаковая ошибка
+    сокращалась в обеих частях и Δ оставалась нулевой (доказано подстановкой ошибок на гейте).
+    """
+    return build_balances_sql(
+        as_of,
+        placement_from_docs=placement_from_docs,
+        request_source=request_source,
+        published=published,
+        totals_only=True,
+    )
+
+
+def balances_params(
+    period: PeriodParams,
+    *,
+    placement_from_docs: bool,
+    request_source: str,
+    published: bool = True,
+) -> tuple[object, ...]:
+    """Параметры запроса B6 в порядке `?` (общие для продуктивного пути и для инварианта)."""
+    params: list[object] = [_EMPTY_SERIES]                       # rez CTE (СерияНоменклатуры)
+    if placement_from_docs:
+        params += [period.shipping_end1, PLAN_STATE_CLOSED]      # rzm-docs (Дата > @ДОО1, <> Закрыт)
+    if request_source in ("itogi", "itogi_plus_delta"):
+        params += [_SENTINEL]                                    # ost CTE (Период снимка)
+    params += [STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY]
+    if published:
+        params += [period.today]                                 # ДатаАктуальности > ТД+7
+    return tuple(params)
 
 
 def fetch_balances(
@@ -256,13 +346,9 @@ def fetch_balances(
     sql = build_balances_sql(
         as_of, placement_from_docs=placement_from_docs, request_source=request_source
     )
-    params: list[object] = [_EMPTY_SERIES]                       # rez CTE (СерияНоменклатуры)
-    if placement_from_docs:
-        params += [period.shipping_end1, PLAN_STATE_CLOSED]      # rzm-docs (Дата > @ДОО1, <> Закрыт)
-    if request_source in ("itogi", "itogi_plus_delta"):
-        params += [_SENTINEL]                                    # ost CTE (Период снимка)
-    params += [STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY]
-    params += [period.today]                                     # ДатаАктуальности > ТД+7
+    params = balances_params(
+        period, placement_from_docs=placement_from_docs, request_source=request_source
+    )
     rows = fetch_all(conn, sql, tuple(params))
     result = [
         TabRow(
