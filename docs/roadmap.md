@@ -84,6 +84,12 @@
   `as_of`; смешение срезов ломает баланс структурно (допуском не компенсируется). Предусловие —
   фича 003 ([task-spec-data-freshness.md](task-spec-data-freshness.md) +
   [task-spec-asof-max.md](task-spec-asof-max.md)) до этапа 3.
+- **Предел воспроизводимости (найден фичей 003, конституция 1.3.0).** BI переписывает значения
+  фактовых строк, **не меняя ни один `Adm*`** (замерено дважды) → `as_of` не идентифицирует данные, и
+  два прогона на одном `as_of` могут разойтись неотличимо от ошибки расчёта. Отсечка этого не видит
+  принципиально. Обязательное следствие: **отпечаток входов** в аудите записи
+  ([task-spec-audit-hardening.md](task-spec-audit-hardening.md)) — **до этапа 3**, иначе требование
+  принципа III «на каких входах» формально невыполнимо, а этапы 6–8 не могут доверять совпадению `as_of`.
 - **Цена согласованности (принята 2026-08-05).** `as_of = MAX(vintage не-откатываемых источников)` →
   момент отчёта диктуют таблицы-снимки, то есть ≈ **утренний батч**; документы откатываются к нему, и
   свежие часы отбрасываются. Отчёт **объявляет** свой момент и печатает разрыв по каждому источнику.
@@ -143,4 +149,4 @@
 - Возможности сервиса (produce/consume) — [docs/service-catalog-entry.yml](service-catalog-entry.yml).
 - Приёмка отчёта запуска «== 1С» (этап 2) — [../specs/002-otchet-po-zapusku/acceptance-launch-report.md](../specs/002-otchet-po-zapusku/acceptance-launch-report.md).
 - Микро-таск CSV-сверки — [docs/task-spec-comparison-csv.md](task-spec-comparison-csv.md).
-- Свежесть данных BI (замеры + правила) — [docs/data-freshness.md](data-freshness.md); правки чтения — [docs/task-spec-data-freshness.md](task-spec-data-freshness.md); переход на `as_of = MAX` — [docs/task-spec-asof-max.md](task-spec-asof-max.md).
+- Свежесть данных BI (замеры + правила) — [docs/data-freshness.md](data-freshness.md); правки чтения — [docs/task-spec-data-freshness.md](task-spec-data-freshness.md); переход на `as_of = MAX` — [docs/task-spec-asof-max.md](task-spec-asof-max.md); укрепление до этапа 3 — [docs/task-spec-audit-hardening.md](task-spec-audit-hardening.md).
