@@ -5,6 +5,10 @@
 .env
 .env.*
 !.env.example
+.credentials.local
+.credentials.*
+*.local.json
+!.claude/settings.local.json.example
 
 # Артефакты прогона (Excel-отчёты, временные выгрузки)
 /output/
