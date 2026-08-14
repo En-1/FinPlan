@@ -188,4 +188,5 @@
 - Приёмка отчёта запуска «== 1С» (этап 2) — [../specs/002-otchet-po-zapusku/acceptance-launch-report.md](../specs/002-otchet-po-zapusku/acceptance-launch-report.md).
 - Микро-таск CSV-сверки — [docs/task-spec-comparison-csv.md](task-spec-comparison-csv.md).
 - Свежесть данных BI (замеры + правила) — [docs/data-freshness.md](data-freshness.md); правки чтения — [docs/task-spec-data-freshness.md](task-spec-data-freshness.md); переход на `as_of = MAX` — [docs/task-spec-asof-max.md](task-spec-asof-max.md); укрепление до этапа 3 — [docs/task-spec-audit-hardening.md](task-spec-audit-hardening.md).
+- **Этап 2.5 — task-spec:** [docs/task-spec-capture-register.md](task-spec-capture-register.md) · **записка передачи планирующего чата:** [docs/handover-2026-08-14.md](handover-2026-08-14.md).
 - **Контракт регистра выборки (этап 2.5)** — [docs/contracts/capture-register-v1.md](contracts/capture-register-v1.md). Состав полей обсуждается отдельно.
