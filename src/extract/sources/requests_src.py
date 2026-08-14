@@ -101,7 +101,7 @@ SELECT
     {period} AS period
 FROM zaya
 JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = zaya.req{cut_out}
-JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = zaya.nom
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = zaya.nom
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
 LEFT JOIN rez ON rez.req = zaya.req AND rez.nom = zaya.nom

@@ -40,17 +40,17 @@ def _ctx(ks: KsAttr | None = None, flags: dict | None = None, shish: dict | None
 
 
 def test_no_document_ref_is_osp() -> None:
-    assert classify_channel(_row(request_ref=None), _ctx()) == "ОСП"
+    assert classify_channel(_row(request_ref=None), _ctx()) == "Остатки ОСП"
 
 
 def test_retail_by_subdivision_parent() -> None:
     ks = KsAttr(cw_ref=CW, kind="Склад", subdivision_parent_ref=RETAIL_DEPT_CLOSED)
-    assert classify_channel(_row(), _ctx(ks)) == "Розн"
+    assert classify_channel(_row(), _ctx(ks)) == "Розница"
 
 
 def test_retail_by_business_direction() -> None:
     ks = KsAttr(cw_ref=CW, kind="Склад", business_direction=BUSINESS_RETAIL)
-    assert classify_channel(_row(), _ctx(ks)) == "Розн"
+    assert classify_channel(_row(), _ctx(ks)) == "Розница"
 
 
 def test_ecom() -> None:
@@ -60,7 +60,7 @@ def test_ecom() -> None:
 
 def test_vystavka_but_not_kazah() -> None:
     ks = KsAttr(cw_ref=CW, kind="Склад", subdivision_name="Выставка Москва")
-    assert classify_channel(_row(), _ctx(ks)) == "Выст"
+    assert classify_channel(_row(), _ctx(ks)) == "Остатки Выст"
 
 
 def test_kazahstan() -> None:
@@ -70,28 +70,28 @@ def test_kazahstan() -> None:
 
 def test_ved_by_head_flag() -> None:
     ks = KsAttr(cw_ref=CW, kind="Контрагент", head_ref=HEAD)
-    assert classify_channel(_row(), _ctx(ks, flags={HEAD: ChannelFlags(ved=True)})) == "ВЭД"
+    assert classify_channel(_row(), _ctx(ks, flags={HEAD: ChannelFlags(ved=True)})) == "Клиенты ВЭД"
 
 
 def test_seteviki_by_head_flag() -> None:
     ks = KsAttr(cw_ref=CW, kind="Контрагент", head_ref=HEAD)
-    assert classify_channel(_row(), _ctx(ks, flags={HEAD: ChannelFlags(brusov=True)})) == "Сетевики+ТМ"
+    assert classify_channel(_row(), _ctx(ks, flags={HEAD: ChannelFlags(brusov=True)})) == "Клиенты Сетевики"
 
 
 def test_surikov_by_head_flag() -> None:
     ks = KsAttr(cw_ref=CW, kind="Контрагент", head_ref=HEAD)
-    assert classify_channel(_row(), _ctx(ks, flags={HEAD: ChannelFlags(surikov=True)})) == "Суриков"
+    assert classify_channel(_row(), _ctx(ks, flags={HEAD: ChannelFlags(surikov=True)})) == "Клиенты ОСП"
 
 
 def test_default_osp() -> None:
     ks = KsAttr(cw_ref=CW, kind="Контрагент", name="Прочий контрагент")
-    assert classify_channel(_row(), _ctx(ks)) == "ОСП"
+    assert classify_channel(_row(), _ctx(ks)) == "Остатки ОСП"
 
 
 def test_branch_order_retail_wins_over_ved() -> None:
     # Розница проверяется раньше ВЭД: НБ=Розница + ВЭД-флаг → всё равно Розн.
     ks = KsAttr(cw_ref=CW, kind="Склад", business_direction=BUSINESS_RETAIL, head_ref=HEAD)
-    assert classify_channel(_row(), _ctx(ks, flags={HEAD: ChannelFlags(ved=True)})) == "Розн"
+    assert classify_channel(_row(), _ctx(ks, flags={HEAD: ChannelFlags(ved=True)})) == "Розница"
 
 
 def test_ruchnik() -> None:

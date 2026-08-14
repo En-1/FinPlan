@@ -21,6 +21,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import cast
 
+from src.capture.channels import rename_legacy_keys
+from src.capture.model import CaptureRow
 from src.transform.aggregate import AggRow
 
 logger = logging.getLogger("finplan")
@@ -71,9 +73,20 @@ class LaunchReconciliation:
 
 
 def _load_golden(path: str) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]]]:
+    """Загрузить эталон и привести имена каналов к отчётным (FR-016).
+
+    `golden_baseline.json` снят до переименования и содержит ПРЕЖНИЕ имена (`Розн`, `Выст`,
+    `Сетевики+ТМ`, `Суриков`, `ОСП`). Отчёт после FR-013 отдаёт отчётные — без словаря сверка «в лоб»
+    показала бы расхождение **100 %** по каждой строке каналов, и это выглядело бы как дефект расчёта,
+    хотя разошлись только имена.
+
+    Переименовывается **сторона эталона**, а не наша: `ВыборкаЭталон.sel` и golden-мастер объявлены
+    неизменяемыми входными артефактами (`docs/contracts/capture-register-v1.md` §4.5).
+    """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     by_source = cast("dict[str, dict[str, float]]", data.get("by_source", {}))
-    by_channel = cast("dict[str, dict[str, float]]", data.get("by_channel", {}))
+    by_channel_raw = cast("dict[str, dict[str, float]]", data.get("by_channel", {}))
+    by_channel = cast("dict[str, dict[str, float]]", rename_legacy_keys(by_channel_raw))
     return by_source, by_channel
 
 
@@ -82,8 +95,7 @@ def _within_tol(dp: int, dm: Decimal) -> bool:
 
 
 def reconcile_launch(agg: list[AggRow], golden_baseline_path: str) -> LaunchReconciliation:
-    golden_src, golden_ch = _load_golden(golden_baseline_path)
-
+    """Сверка по агрегатам отчёта (живой путь)."""
     src_pcs: dict[str, int] = {}
     src_mass: dict[str, Decimal] = {}
     ch_pcs: dict[str, int] = {}
@@ -94,6 +106,37 @@ def reconcile_launch(agg: list[AggRow], golden_baseline_path: str) -> LaunchReco
         src_pcs[a.source] = src_pcs.get(a.source, 0) + pcs
         src_mass[a.source] = src_mass.get(a.source, Decimal(0)) + a.qty
         ch_pcs[a.channel] = ch_pcs.get(a.channel, 0) + pcs
+    return reconcile_totals(src_pcs, src_mass, ch_pcs, golden_baseline_path)
+
+
+def reconcile_capture(rows: list[CaptureRow], golden_baseline_path: str) -> LaunchReconciliation:
+    """Та же сверка, но по строкам захвата (FR-031).
+
+    Логика сравнения общая с живым путём — иначе «сверка из регистра» и «сверка из BI» могли бы
+    разойтись из-за разницы в самой сверке, а не в данных, и приёмочное равенство SC-001 перестало бы
+    что-либо доказывать.
+    """
+    src_pcs: dict[str, int] = {}
+    src_mass: dict[str, Decimal] = {}
+    ch_pcs: dict[str, int] = {}
+    for row in rows:
+        if not row.use_flag:
+            continue
+        pcs = int(row.qty_pcs.to_integral_value())
+        src_pcs[row.source_code] = src_pcs.get(row.source_code, 0) + pcs
+        src_mass[row.source_code] = src_mass.get(row.source_code, Decimal(0)) + row.mass_g
+        ch_pcs[row.channel] = ch_pcs.get(row.channel, 0) + pcs
+    return reconcile_totals(src_pcs, src_mass, ch_pcs, golden_baseline_path)
+
+
+def reconcile_totals(
+    src_pcs: dict[str, int],
+    src_mass: dict[str, Decimal],
+    ch_pcs: dict[str, int],
+    golden_baseline_path: str,
+) -> LaunchReconciliation:
+    """Ядро сверки: итоги по источникам и каналам против golden."""
+    golden_src, golden_ch = _load_golden(golden_baseline_path)
 
     sources: list[SourceRecon] = []
     for src in sorted(set(src_pcs) | set(golden_src)):

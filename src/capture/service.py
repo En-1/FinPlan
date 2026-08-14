@@ -1,0 +1,240 @@
+"""Оркестрация захвата: готовность → `as_of` → чтение → свёртка → валидация → версия (FR-001…FR-022).
+
+Порядок шагов не декоративен, каждый следующий опирается на предыдущий:
+
+1. **Готовность BI** — три проверки. Не прошла любая → версия не создаётся, предыдущая цела.
+2. **`as_of`** вычисляется **один раз** и дальше не пересчитывается: это свойство версии, а не
+   параметр запроса (FR-003).
+3. **Чтение** — тот же `build_tab`, что у отчёта, с отсечкой по оси создания.
+4. **Свёртка** в нужную гранулярность теми же функциями, что и отчёт.
+5. **Валидация** инвариантов и разрешимости кодов групп.
+6. **Сохранение** — атомарное; версия становится видимой одним переименованием.
+
+Неудача на любом шаге означает отсутствие новой версии, а не «частичную» (FR-020, FR-021):
+потребитель продолжает работать на захвате предыдущего дня, а отчёт обязан объявить его `as_of`.
+"""
+
+from __future__ import annotations
+
+import getpass
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+
+import pyodbc
+
+from src.capture.analytic_groups import assert_groups_resolvable, load_bi_groups
+from src.capture.fingerprint import checksums, fingerprint
+from src.capture.grains import fold
+from src.capture.model import CaptureMeta, CaptureRow, Grain, ReadinessVerdict, SourceStamp
+from src.capture.readiness import (
+    propagation_result,
+    stability_probe,
+    threshold_result,
+    verdict,
+)
+from src.capture.store import CaptureStore
+from src.capture.validate import assert_valid
+from src.config.settings import AsOfThresholds, CaptureProbeSettings
+from src.config.source_registry import REGISTRY, SourceTable
+from src.models.errors import CaptureNotReadyError
+from src.db.freshness import decide_as_of, propagation_check, server_now, snapshot
+from src.models.freshness import AsOfDecision, SourceFreshness
+from src.models.tab_row import TabRow
+from src.transform.context import load_context
+
+logger = logging.getLogger("finplan")
+
+#: Версия расчёта в метаданных: отличает «данные другие» от «код другой» при сравнении версий.
+TOOL_VERSION = "2.5.0"
+
+#: Блок `#таб` → источник захвата. Источники вне этого отображения (`ЗаяФакт`, `Коррект`) в захват не
+#: попадают: они исключены контрактом §4.3, а не «не успели попасть».
+_SOURCE_TABLES: dict[str, tuple[str, ...]] = {
+    "ФактПлан": ("Документы.План", "Документы.План.Товары"),
+    "ФактБрак": ("Документы.План", "Документы.План.Товары"),
+    "ЗаяУтв": (
+        "Документы.Заявка",
+        "Документы.Заявка.Товары",
+        "Документы.КорректировкаЗаявки.Товары",
+        "Документы.РезервированиеТоваровСоСклада.Товары",
+    ),
+    "ЗаяНеСогл": ("Документы.Заявка", "Документы.Заявка.Товары"),
+    "Остатки": (
+        "РегистрыНакопления.ОстаткиЗаявок.Итоги",
+        "РегистрыНакопления.РезервированиеТоваровСоСклада",
+        "РегистрыНакопления.РазмещениеВПланы.Обороты",
+    ),
+    "ОстаткиНепр": (
+        "РегистрыНакопления.ОстаткиЗаявок.Итоги",
+        "РегистрыНакопления.РезервированиеТоваровСоСклада",
+        "РегистрыНакопления.РазмещениеВПланы.Обороты",
+    ),
+    "ОстатокПланов": (
+        "РегистрыНакопления.РазмещениеВПланы.Обороты",
+        "РегистрыНакопления.ОстаткиПланов.Итоги",
+    ),
+}
+
+
+class CaptureRejected(CaptureNotReadyError):
+    """Захват не состоялся: готовность BI не подтверждена. Предыдущая версия остаётся действующей."""
+
+    def __init__(self, readiness: ReadinessVerdict) -> None:
+        self.readiness = readiness
+        super().__init__(
+            "готовность BI не подтверждена:\n"
+            + "\n".join(f"  - {c.name}: {c.detail}" for c in readiness.failures)
+        )
+
+
+@dataclass(frozen=True)
+class CaptureResult:
+    """Итог захвата: метаданные версии и её строки."""
+
+    meta: CaptureMeta
+    rows: list[CaptureRow]
+
+
+def _source_stamps(
+    decision: AsOfDecision, freshness: tuple[SourceFreshness, ...], thresholds: AsOfThresholds
+) -> tuple[SourceStamp, ...]:
+    """Паспорт каждого из семи источников: класс, свежесть, остаточный разрыв, отсекался ли."""
+    by_table: dict[str, SourceFreshness] = {f.table: f for f in freshness}
+    registry: dict[str, SourceTable] = {t.name: t for t in REGISTRY}
+    stamps: list[SourceStamp] = []
+    for source_code, tables in _SOURCE_TABLES.items():
+        # Свежесть источника определяет САМАЯ ОТСТАЮЩАЯ из его таблиц: источник не свежее своего
+        # самого старого входа, и брать максимум значило бы объявить свежесть, которой нет.
+        vintages = [
+            v for t in tables if t in by_table for v in (by_table[t].vintage,) if v is not None
+        ]
+        vintage = min(vintages) if vintages else None
+        gap = (
+            int((decision.as_of - vintage).total_seconds())
+            if decision.as_of and vintage and decision.as_of > vintage
+            else 0
+        )
+        modes = {registry[t].load_mode for t in tables if t in registry}
+        cutoff = any(registry[t].cutoff for t in tables if t in registry)
+        stamps.append(
+            SourceStamp(
+                source_code=source_code,
+                tables=tables,
+                load_class="+".join(sorted(modes)),
+                vintage=vintage,
+                residual_gap_seconds=gap,
+                cutoff_applied=cutoff,
+                threshold_seconds=int(thresholds.error_hours * 3600),
+            )
+        )
+    return tuple(stamps)
+
+
+def check_readiness(
+    conn: pyodbc.Connection,
+    probe_settings: CaptureProbeSettings,
+    thresholds: AsOfThresholds,
+    period_end: object = None,
+) -> tuple[ReadinessVerdict, AsOfDecision, tuple[SourceFreshness, ...]]:
+    """Три проверки завершённости и решение о моменте данных.
+
+    Свежесть снимается **после** пробы стабильности: считать `as_of` по данным, собранным до
+    окончания батча, значило бы объявить момент, которого источники ещё не достигли.
+    """
+    stability = stability_probe(conn, probe_settings)
+    freshness = snapshot(conn)
+    decision = decide_as_of(freshness, "strict", thresholds, period_end=period_end)  # type: ignore[arg-type]
+    propagation = propagation_result(propagation_check(conn, decision.as_of))
+    thresholds_check = threshold_result(decision, thresholds)
+    return (
+        verdict(stability, propagation, thresholds_check, server_now(conn)),
+        decision,
+        freshness,
+    )
+
+
+def build_capture(
+    conn: pyodbc.Connection,
+    register_groups: dict[str, tuple[str, bool]],
+    tab: list[TabRow],
+    grain: Grain,
+    decision: AsOfDecision,
+    freshness: tuple[SourceFreshness, ...],
+    thresholds: AsOfThresholds,
+    readiness: ReadinessVerdict,
+    applied_as_of: datetime | None,
+) -> CaptureResult:
+    """Собрать версию захвата из уже прочитанного `#таб` и проверить её инварианты.
+
+    `register_groups` передаётся значением, а не соединением: справочник читается один раз вызывающим
+    кодом (`load_register_groups`), а сборка остаётся чистой относительно второй БД. Это и разделяет
+    ответственность, и позволяет проверить сборку на живой BI, когда доступа к регистру ещё нет.
+    """
+    if decision.as_of is None:
+        raise CaptureRejected(readiness)
+
+    ctx = load_context(conn, tab)
+    group_refs = {r.analytic_group_ref for r in tab if r.analytic_group_ref}
+    groups = load_bi_groups(conn, group_refs)
+
+    rows = fold(tab, ctx, groups, grain)
+    used_codes = {r.analytic_group_code for r in rows if r.analytic_group_code}
+    assert_groups_resolvable(used_codes, register_groups)
+    # Штуки есть, а массы нет — признак неразрешённого атрибута номенклатуры: после перевода лукапов на
+    # `LEFT JOIN` (конституция 1.4.0) такая строка больше не исчезает, и её масса приходит `NULL`, а в
+    # `#таб` подставляется ноль. Молчать об этом нельзя: сумма штук сойдётся, а масса — нет, и в отчёте
+    # это выглядело бы как расчётная ошибка (принцип I). Замер на первом живом захвате: 0 строк.
+    massless = [r for r in rows if r.qty_pcs > 0 and r.mass_g == 0]
+    if massless:
+        by_source: dict[str, int] = {}
+        for row in massless:
+            by_source[row.source_code] = by_source.get(row.source_code, 0) + 1
+        logger.warning(
+            "Строк со штуками, но без массы: %d из %d (%s) — вероятно, не разрешился атрибут "
+            "номенклатуры; масса подставлена нулём",
+            len(massless), len(rows),
+            ", ".join(f"{k}={v}" for k, v in sorted(by_source.items())),
+        )
+
+    ungrouped = sum(1 for r in rows if not r.analytic_group_code)
+    if ungrouped:
+        logger.warning(
+            "Строк без аналитической группы: %d из %d — на этапе 3 их не с чем сопоставить в выходе",
+            ungrouped, len(rows),
+        )
+
+    sums = checksums(rows)
+    assert_valid(
+        rows,
+        grain,
+        known_group_codes=set(register_groups),
+        checksums=sums,
+        declared_as_of=decision.as_of,
+        applied_as_of=applied_as_of,
+    )
+
+    meta = CaptureMeta(
+        as_of=decision.as_of,
+        grain=grain,
+        as_of_source=decision.source,
+        status="accepted",
+        row_count=len(rows),
+        fingerprint=fingerprint(rows, grain),
+        sources=_source_stamps(decision, freshness, thresholds),
+        checksums=sums,
+        readiness=readiness,
+        created_at=server_now(conn),
+        created_by=getpass.getuser(),
+        tool_version=TOOL_VERSION,
+    )
+    logger.info(
+        "Захват собран: as_of=%s, grain=%s, строк=%d, отпечаток=%s",
+        meta.as_of, meta.grain, meta.row_count, meta.fingerprint[:12],
+    )
+    return CaptureResult(meta=meta, rows=rows)
+
+
+def publish_local(store: CaptureStore, result: CaptureResult) -> CaptureMeta:
+    """Сохранить версию в хранилище (локальное — до появления bulk-эндпоинта)."""
+    return store.save(result.meta, result.rows)

@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from src.models.tab_row import TabRow
-from src.transform.channel import Channel, _like
+from src.transform.channel import CH_ECOM, CH_RETAIL, Channel, _like
 from src.transform.context import TransformContext
 
 _TRUE = b"\x01"
@@ -28,11 +28,11 @@ def compute_birom(row: TabRow, channel: Channel, ctx: TransformContext) -> int:
     sender = ctx.warehouse_names.get(bytes(row.warehouse_sender_ref)) if row.warehouse_sender_ref else None
     auto_rez = row.auto_reservation == _TRUE
 
-    if channel == "Розн":
+    if channel == CH_RETAIL:  # Поле2 = 'Розн'
         if auto_rez and (_like(sender, "подс") or _like(sender, "розн")):
             return 0
         return 1
-    if channel == "Е-ком":
+    if channel == CH_ECOM:  # Поле2 = 'Е-ком'
         if auto_rez and (_like(sender, "Склад Подсортировки Розницы Силверлайт_2") or _like(sender, "интерн")):
             return 0
         return 1

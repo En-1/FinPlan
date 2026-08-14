@@ -207,11 +207,15 @@ def test_warn_threshold_above_error_threshold_is_rejected() -> None:
         AsOfThresholds(error_hours=12, warn_hours=24)
 
 
-# --- Колонки оси отсечки (FR-034) ------------------------------------------------------------------
+# --- Колонка оси отсечки (конституция 1.4.0) -------------------------------------------------------
 
-def test_missing_update_time_columns_stop_the_run() -> None:
-    """Молча отсекать по одному `AdmInserted` нельзя: это ослабление отсечки, невидимое по числам."""
-    with pytest.raises(FreshnessError, match="колонки оси отсечки"):
+def test_missing_cut_column_stops_the_run() -> None:
+    """Нет `AdmInserted` — прогон падает, а не читает таблицу целиком.
+
+    Молчаливое чтение без отсечки пропустило бы строки, которых на `as_of` не существовало; по числам
+    такое ослабление не видно.
+    """
+    with pytest.raises(FreshnessError, match="колонка оси отсечки"):
         assert_cut_columns_present(frozenset())
 
 

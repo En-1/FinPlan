@@ -14,7 +14,13 @@ from decimal import Decimal
 
 from src.config.resolved_params import CONTRACT_TYPE_WITH_TOLLER
 from src.models.tab_row import TabRow
-from src.transform.channel import classify_channel, is_ruchnik
+from src.transform.channel import (
+    CH_NETWORKS,
+    CH_SURIKOV,
+    CH_VED,
+    classify_channel,
+    is_ruchnik,
+)
 from src.transform.context import TransformContext
 from src.transform.launch import compute_birom
 
@@ -23,7 +29,8 @@ logger = logging.getLogger("finplan")
 # Поле3 (.sel #таб3, стр.1127-1142): Поле1 = 'Остатки' — ТОЧНОЕ равенство, БЕЗ 'ОстаткиНепр'
 # (навигация `таб2.Поле1 = "Остатки"`). Иначе Поле3 не выставляется.
 _POLE3_SOURCES = {"Остатки", "ЗаяНеСогл", "ЗаяУтв", "ОстатокПланов"}
-_POLE3_CHANNELS = {"Сетевики+ТМ", "ВЭД", "Суриков"}
+# Каналы в отчётных именах (FR-013); в скобках — исходные значения `Поле2` из `.sel`.
+_POLE3_CHANNELS = {CH_NETWORKS, CH_VED, CH_SURIKOV}  # Сетевики+ТМ, ВЭД, Суриков
 
 
 @dataclass(frozen=True)

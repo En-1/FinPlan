@@ -37,7 +37,13 @@ from src.config.source_registry import (
 )
 from src.config.settings import AsOfThresholds
 from src.db.connection import fetch_all
-from src.db.cutoff import CUT_COLUMNS, as_of_clause, cut_expression, cutoff_as_of
+from src.db.cutoff import (
+    CUT_COLUMNS,
+    TOUCH_COLUMNS,
+    as_of_clause,
+    cutoff_as_of,
+    touch_expression,
+)
 from src.models.errors import FreshnessChangedError, FreshnessError, StaleDataError
 from src.models.freshness import (
     AsOfDecision,
@@ -93,6 +99,15 @@ def soft_delete_tables(conn: pyodbc.Connection) -> frozenset[str]:
 _UPDATE_TIME_SQL = f"""
 SELECT TABLE_NAME AS name, COUNT(*) AS cnt
 FROM bigsoft5_bi_storage.INFORMATION_SCHEMA.COLUMNS
+WHERE COLUMN_NAME IN ({", ".join("N'" + c + "'" for c in TOUCH_COLUMNS)})
+  AND TABLE_SCHEMA = N'dbo'
+GROUP BY TABLE_NAME
+HAVING COUNT(*) = {len(TOUCH_COLUMNS)}
+"""
+
+_CUT_COLUMN_SQL = f"""
+SELECT TABLE_NAME AS name
+FROM bigsoft5_bi_storage.INFORMATION_SCHEMA.COLUMNS
 WHERE COLUMN_NAME IN ({", ".join("N'" + c + "'" for c in CUT_COLUMNS)})
   AND TABLE_SCHEMA = N'dbo'
 GROUP BY TABLE_NAME
@@ -101,27 +116,35 @@ HAVING COUNT(*) = {len(CUT_COLUMNS)}
 
 
 def update_time_tables(conn: pyodbc.Connection) -> frozenset[str]:
-    """Таблицы, у которых есть ВСЕ колонки оси отсечки (`COALESCE(AdmUpdated, AdmUpdatedEx, ...)`).
+    """Таблицы, у которых есть ВСЕ колонки оси **касания** (`AdmUpdated`, `AdmUpdatedEx`, `AdmInserted`).
 
     Берётся из схемы по той же причине, что и `soft_delete_tables`: состав служебных колонок BI —
-    факт схемы, а не наше предположение. Замер 2026-08-06: у всех 16 фактовых таблиц есть все три
-    колонки, но проверка остаётся в коде — при изменении схемы отсечка должна упасть, а не тихо
-    ослабнуть (FR-034).
+    факт схемы, а не наше предположение. Ось касания — измерительная (`last_touch`, классификация
+    источника), к отсечке отношения не имеет: отсекаем по `AdmInserted` (конституция 1.4.0).
     """
     return frozenset(r.name for r in fetch_all(conn, _UPDATE_TIME_SQL))
+
+
+def cut_column_tables(conn: pyodbc.Connection) -> frozenset[str]:
+    """Таблицы, у которых есть колонка оси отсечки (`AdmInserted`)."""
+    return frozenset(r.name for r in fetch_all(conn, _CUT_COLUMN_SQL))
 
 
 def assert_cut_columns_present(
     available: frozenset[str], registry: tuple[SourceTable, ...] = REGISTRY
 ) -> None:
-    """Проверить, что у каждой отсекаемой таблицы есть колонки оси отсечки (FR-034)."""
+    """Проверить, что у каждой отсекаемой таблицы есть колонка оси отсечки.
+
+    `available` — результат `cut_column_tables()`. Отсутствие колонки останавливает прогон: молча
+    читать таблицу целиком нельзя, иначе строки, которых на `as_of` не существовало, попадут в расчёт.
+    """
     missing = sorted(t.name for t in registry if t.cutoff and t.name not in available)
     if missing:
         raise FreshnessError(
-            "У отсекаемых таблиц отсутствуют колонки оси отсечки "
+            "У отсекаемых таблиц отсутствует колонка оси отсечки "
             f"({', '.join(CUT_COLUMNS)}): {', '.join(missing)}. "
-            "Молча отсекать по одному `AdmInserted` нельзя — строки, изменённые после as_of, попали бы "
-            "в расчёт (правило 14 docs/data-freshness.md)"
+            "Читать такую таблицу целиком нельзя — строки, созданные после as_of, попали бы в расчёт "
+            "(конституция 1.4.0, принцип IX)"
         )
 
 
@@ -135,12 +158,12 @@ def table_freshness(
 
     Где колонка `AdmDeleted` есть — считаем по живым строкам (FR-027): иначе свежесть могла бы
     определяться мягко удалённой строкой, то есть `as_of` объявлял бы момент, которого в читаемых
-    данных нет. Где есть колонки оси отсечки — дополнительно снимается `last_touch`: для
+    данных нет. Где есть колонки оси **касания** — дополнительно снимается `last_touch`: для
     upsert-таблиц именно он, а не `vintage`, отвечает «на какой момент таблица актуальна».
     """
     where = " WHERE AdmDeleted IS NULL" if soft_delete and table in soft_delete else ""
     touch = (
-        f", MAX({cut_expression('')}) AS last_touch"
+        f", MAX({touch_expression('')}) AS last_touch"
         if update_time is None or table in update_time
         else ", CAST(NULL AS datetime2) AS last_touch"
     )
@@ -166,7 +189,10 @@ def snapshot(
     """
     soft_delete = soft_delete_tables(conn)
     update_time = update_time_tables(conn)
-    assert_cut_columns_present(update_time, registry)
+    # Две РАЗНЫЕ проверки по схеме: `update_time` — где можно снять `last_touch` (ось касания),
+    # `cut_column_tables` — где есть колонка отсечки. Сведение их в одну означало бы, что таблица без
+    # `AdmUpdated` молча выпадает из отсечки, хотя `AdmInserted` у неё есть.
+    assert_cut_columns_present(cut_column_tables(conn), registry)
     measured = {
         src.name: table_freshness(conn, src.name, soft_delete, update_time) for src in registry
     }

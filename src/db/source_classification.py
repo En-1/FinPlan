@@ -40,7 +40,7 @@ import pyodbc
 
 from src.config.source_registry import REGISTRY, SourceTable
 from src.db.connection import fetch_all
-from src.db.cutoff import cut_expression
+from src.db.cutoff import touch_expression
 from src.models.errors import SourceClassError
 from src.models.freshness import LoadMode
 
@@ -151,7 +151,7 @@ def measure(
     )
     mutations = (
         "SUM(CASE WHEN AdmUpdated > AdmInserted THEN 1 ELSE 0 END) AS updated_in_place, "
-        f"MAX({cut_expression('')}) AS last_touch"
+        f"MAX({touch_expression('')}) AS last_touch"
         if has_update_time
         else "CAST(0 AS int) AS updated_in_place, MAX(AdmInserted) AS last_touch"
     )

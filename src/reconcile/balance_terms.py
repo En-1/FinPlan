@@ -139,7 +139,7 @@ net AS (
              - COALESCE(rez.kolost, 0) - (COALESCE(rzm.kol, 0) - COALESCE(rzm.sob, 0)) AS pole1,
            n2.НеПроизводится AS np, n2.Освоено AS osv, n2.ВДоработке AS vd
     FROM pop
-    JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n2 ON n2.Ссылка = pop.nom
+    LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n2 ON n2.Ссылка = pop.nom
     LEFT JOIN kamap km ON km.ka = pop.ka
     LEFT JOIN rez ON rez.req = pop.req AND rez.nom = pop.nom AND rez.idh = km.idh AND rez.pgn = km.pgn
     LEFT JOIN rzm ON rzm.req = pop.req AND rzm.nom = pop.nom AND rzm.ka = pop.ka

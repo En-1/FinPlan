@@ -10,7 +10,7 @@ from src.reconcile.launch_reconcile import reconcile_launch
 from src.transform.aggregate import AggRow
 
 
-def _agg(source: str, qty: int, channel: str = "ОСП", birom: int = 1) -> AggRow:
+def _agg(source: str, qty: int, channel: str = "Остатки ОСП", birom: int = 1) -> AggRow:
     return AggRow(
         channel=channel, analytic_group_ref=None, source=source, qty_pcs=Decimal(qty), qty=Decimal(qty),
         birom=birom, reserve=Decimal(0), vid_dogovor_d="0", pole3=None, actuality_month=None,
@@ -34,11 +34,11 @@ def _golden(tmp_path, by_source: dict[str, tuple[int, float]], by_channel: dict[
 
 
 def test_matched_only_when_exact(tmp_path) -> None:
-    g = _golden(tmp_path, {"ФактПлан": (1000, 1000.0)}, {"ОСП": 1000})
+    g = _golden(tmp_path, {"ФактПлан": (1000, 1000.0)}, {"Остатки ОСП": 1000})
     recon = reconcile_launch([_agg("ФактПлан", 1000)], g)
     assert recon.sources[0].status == "matched"
     assert recon.overall_status == "passed"
-    assert recon.channels[0].channel == "ОСП" and recon.channels[0].status == "matched"
+    assert recon.channels[0].channel == "Остатки ОСП" and recon.channels[0].status == "matched"
 
 
 def test_mass_mismatch_is_diff_documented(tmp_path) -> None:

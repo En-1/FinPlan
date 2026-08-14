@@ -12,7 +12,7 @@ import sys
 from collections.abc import Callable
 from datetime import date, datetime
 from decimal import Decimal
-from typing import cast
+from typing import Any, cast
 
 import click
 import pyodbc
@@ -28,11 +28,14 @@ from src.config.resolved_params import (
     STATUS_APPROVED,
 )
 from src.config.source_registry import TABLE_REQUEST_BALANCES_TOTALS
+from src.capture.model import Grain
+from src.capture.service import CaptureRejected
 from src.config.settings import (
     AsOfThresholds,
     load_as_of_policy,
     load_as_of_thresholds,
     load_mssql_settings,
+    load_register_settings,
     load_request_balances_source,
     load_retry_settings,
 )
@@ -606,6 +609,382 @@ def classify_sources_cmd(strict_classes: bool) -> None:
     click.echo(render(checks))
     if strict_classes:
         assert_classification(checks)
+
+
+def _capture_options(f: Callable[..., None]) -> Callable[..., None]:
+    """Опции захвата: гранулярность, параметры пробы стабильности, каталог версий."""
+    f = click.option("--grain", type=click.Choice(["summary", "detail"]), default="summary",
+                     help="Гранулярность захвата: summary (ежедневно) | detail (еженедельно)")(f)
+    f = click.option("--capture-dir", "capture_dir", default=None,
+                     help="Каталог версий захвата (иначе FINPLAN_CAPTURE_DIR)")(f)
+    f = click.option("--probe-interval", "probe_interval", type=float, default=None,
+                     help="Интервал между пробами стабильности, с (по умолчанию 60)")(f)
+    f = click.option("--probe-attempts", "probe_attempts", type=int, default=None,
+                     help="Число проб стабильности (по умолчанию 10)")(f)
+    f = click.option("--probe-deadline", "probe_deadline", type=float, default=None,
+                     help="Предел ожидания завершения батча, мин (по умолчанию 45)")(f)
+    return f
+
+
+@cli.command("capture")
+@click.option("--date0", type=click.DateTime(formats=["%Y-%m-%d"]), default="2018-10-01")
+@click.option("--date1", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--date2", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--date3", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--today", "today_", type=click.DateTime(formats=["%Y-%m-%d"]), default=None)
+@click.option("--shipping-end1", "shipping_end1", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--shipping-end2", "shipping_end2", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@_capture_options
+def capture_cmd(
+    date0: datetime, date1: datetime, date2: datetime, date3: datetime, today_: datetime | None,
+    shipping_end1: datetime, shipping_end2: datetime, grain: str, capture_dir: str | None,
+    probe_interval: float | None, probe_attempts: int | None, probe_deadline: float | None,
+) -> None:
+    """Этап 2.5: захват входных данных отчёта в версию регистра выборки.
+
+    Поток: три проверки завершённости синхронизации BI → единый `as_of` → чтение семи источников с
+    отсечкой по оси создания → свёртка в заданную гранулярность → проверка кодов групп и инвариантов
+    → атомарное сохранение версии.
+
+    Коды возврата: 0 — версия принята · 17 — готовность BI не подтверждена (версия не создана,
+    предыдущая цела) · 18 — состав захвата недопустим · 11/12 — свежесть/давность (фича 003).
+    """
+    from src.capture.analytic_groups import load_register_groups
+    from src.capture.service import build_capture, check_readiness, publish_local
+    from src.capture.store import LocalCaptureStore
+    from src.config.settings import load_capture_dir, load_capture_probe_settings
+    from src.reconcile.cutoff_gate import assert_cutoff_order, formulas_for
+    from src.transform.sources import build_tab
+
+    configure_logging()
+    period = PeriodParams(
+        date0=date0.date(), date1=date1.date(), date2=date2.date(), date3=date3.date(),
+        today=(today_.date() if today_ else date.today()),
+        shipping_end1=shipping_end1.date(), shipping_end2=shipping_end2.date(),
+    )
+    probe_settings = load_capture_probe_settings(probe_interval, probe_attempts, probe_deadline)
+    thresholds = load_as_of_thresholds(None, None)
+    store = LocalCaptureStore(load_capture_dir(capture_dir))
+    req_source = load_request_balances_source(None)
+
+    with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        readiness, decision, freshness = check_readiness(
+            conn, probe_settings, thresholds, period_end=period.date3
+        )
+        if readiness.overall == "failed":
+            previous = store.latest(cast(Grain, grain))
+            logger.error(
+                "Захват не выполнен. Действующая версия: %s",
+                f"as_of={previous.as_of}" if previous else "отсутствует",
+            )
+            raise CaptureRejected(readiness)
+
+        logger.info(
+            "capture начат: grain=%s, as_of=%s (%s), период %s",
+            grain, decision.as_of, decision.source, period,
+        )
+
+        # Гейт «вычитаемое не отсечено строже уменьшаемого» (FR-035, конституция IX) — ДО тяжёлых
+        # запросов и на ТОМ ЖЕ месте, что в `build-report`. После этапа 2.5 отчёт строится из захвата,
+        # поэтому без этого вызова гейт, введённый ради дефекта «+1 371 шт по B6», перестал бы стоять на
+        # действующем пути данных: версия вышла бы систематически завышенной — и объявленной неизменяемой
+        # (найдено на code-review).
+        watermarks = {f.table: f.watermark for f in freshness}
+        assert_cutoff_order(
+            formulas_for(placement_from_docs=False, request_source=req_source),
+            decision.as_of,
+            watermarks,
+        )
+
+        # Справочник групп читается ДО чтения BI: без `FINPLAN_REGISTER_*` прогон обязан упасть сразу,
+        # а не после нескольких минут чтения источников (найдено на code-review).
+        with get_connection(load_register_settings(), load_retry_settings()) as register_conn:
+            register_groups = load_register_groups(register_conn)
+
+        tab = build_tab(
+            conn, period, decision.as_of, placement_from_docs=False, request_source=req_source
+        )
+        result = build_capture(
+            conn, register_groups, tab, cast(Grain, grain), decision, freshness, thresholds,
+            readiness, applied_as_of=decision.as_of,
+        )
+
+    meta = publish_local(store, result)
+    click.echo(
+        json.dumps(
+            {
+                "capture_id": meta.capture_id,
+                "as_of": meta.as_of.isoformat(),
+                "as_of_source": meta.as_of_source,
+                "grain": meta.grain,
+                "status": meta.status,
+                "row_count": meta.row_count,
+                "fingerprint": meta.fingerprint,
+                "readiness": meta.readiness.overall,
+                "checksums": {
+                    source: {
+                        "row_count": c.row_count,
+                        "qty_pcs": str(c.sum_qty_pcs),
+                        "mass_g": str(c.sum_mass_g),
+                    }
+                    for source, c in sorted(meta.checksums.items())
+                },
+                "residual_gaps_seconds": {
+                    s.source_code: s.residual_gap_seconds for s in meta.sources
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@cli.command("capture-list")
+@click.option("--grain", type=click.Choice(["summary", "detail"]), default=None,
+              help="Показать версии только этой гранулярности")
+@click.option("--capture-dir", "capture_dir", default=None)
+def capture_list_cmd(grain: str | None, capture_dir: str | None) -> None:
+    """Список принятых версий захвата (новые первыми)."""
+    from src.capture.store import LocalCaptureStore
+    from src.config.settings import load_capture_dir
+
+    configure_logging()
+    store = LocalCaptureStore(load_capture_dir(capture_dir))
+    versions = store.versions(cast("Grain | None", grain))
+    click.echo(
+        json.dumps(
+            [
+                {
+                    "as_of": m.as_of.isoformat(),
+                    "grain": m.grain,
+                    "row_count": m.row_count,
+                    "fingerprint": m.fingerprint[:12],
+                    "capture_id": m.capture_id,
+                    "created_at": m.created_at.isoformat(),
+                }
+                for m in versions
+            ],
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+def _resolve_capture(store: object, selector: str) -> object:
+    """Выбрать версию по селектору: `latest` | `latest:summary` | `latest:detail` | `<capture_id>`.
+
+    Разделение «последняя» и «последняя заданной гранулярности» обязательно (контракт §8): в недельный
+    день потребитель, которому нужна лёгкая `summary`, иначе получил бы `detail` на сотни тысяч строк.
+    """
+    from src.models.errors import FreshnessError
+
+    versions = store.versions()  # type: ignore[attr-defined]
+    if selector.startswith("latest"):
+        _, _, grain = selector.partition(":")
+        chosen = store.latest(cast("Grain | None", grain or None))  # type: ignore[attr-defined]
+        if chosen is None:
+            raise FreshnessError(
+                f"нет принятых версий захвата ({selector}) — сначала выполните `capture`"
+            )
+        return chosen
+    for meta in versions:
+        # `capture_id is None` у локальных версий: без этой проверки селектор «None» совпал бы с первой
+        # же неопубликованной версией.
+        if meta.capture_id is not None and str(meta.capture_id) == selector:
+            return meta
+    raise FreshnessError(f"версия захвата {selector!r} не найдена")
+
+
+@cli.command("capture-prune")
+@click.option("--capture-dir", "capture_dir", default=None)
+@click.option("--pinned", "pinned", multiple=True,
+              help="Ключи закреплённых версий: capture_id ИЛИ отпечаток (префикс от 8 символов). "
+                   "У локальных версий capture_id нет, поэтому отпечаток — единственный рабочий ключ")
+@click.option("--apply/--dry-run", "apply_", default=False,
+              help="По умолчанию только показать план удаления")
+def capture_prune_cmd(capture_dir: str | None, pinned: tuple[str, ...], apply_: bool) -> None:
+    """Применить ретенцию к локальному хранилищу: 60 сводных / 6 детальных, раздельно (FR-029).
+
+    Удаляются **строки** версии; метаданные и контрольные суммы остаются со статусом `pruned`
+    (FR-030): записанный оперативный план ссылается на версию, и ответ «на каких входах он посчитан»
+    обязан пережить ретенцию.
+
+    По умолчанию — **сухой прогон**: удаление необратимо, и решение о нём принимает человек.
+    В БД ретенцию исполняет владелец записи (сервис) — у задания нет прав на удаление.
+    """
+    from src.capture.retention import DEFAULT_LIMITS, plan_retention
+    from src.capture.store import LocalCaptureStore
+    from src.config.settings import load_capture_dir
+
+    configure_logging()
+    store = LocalCaptureStore(load_capture_dir(capture_dir))
+    # Ретенция смотрит на ВСЕ версии, включая уже усечённые: иначе `pruned`-версия не занимала бы
+    # места в лимите и следующая ретенция усекала бы ещё одну живую сверх нормы.
+    plan = plan_retention(store.audit_versions(), pinned=set(pinned))
+
+    removed: list[str] = []
+    if apply_:
+        for meta in plan.expired:
+            if store.prune_rows(meta):
+                removed.append(f"{meta.as_of.isoformat()} ({meta.grain})")
+
+    click.echo(
+        json.dumps(
+            {
+                "limits": DEFAULT_LIMITS,
+                "mode": "apply" if apply_ else "dry-run",
+                "expired": [
+                    {"as_of": m.as_of.isoformat(), "grain": m.grain, "capture_id": m.capture_id}
+                    for m in plan.expired
+                ],
+                "kept_pinned": [
+                    {"as_of": m.as_of.isoformat(), "capture_id": m.capture_id}
+                    for m in plan.kept_pinned
+                ],
+                "rows_pruned": removed,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@cli.command("report-from-capture")
+@click.option("--from-capture", "selector", default="latest",
+              help="Версия: latest | latest:summary | latest:detail | <capture_id>")
+@click.option("--capture-dir", "capture_dir", default=None)
+@click.option("--golden", "golden_path",
+              default="specs/002-otchet-po-zapusku/golden-master/golden_baseline.json")
+def report_from_capture_cmd(selector: str, capture_dir: str | None, golden_path: str) -> None:
+    """Сводные данные отчёта и сверка — **из регистра**, без обращения к живой BI (FR-027, FR-031).
+
+    Отчёт объявляет `as_of` **той версии**, из которой построен, — в том числе вчерашний, если
+    сегодняшний захват не состоялся (FR-022). Это не оговорка в примечании: момент данных обязан быть
+    объявлен фактический, иначе читатель примет вчерашние остатки за сегодняшние.
+
+    **Ограничение, названное сознательно:** лист «Запуск» в прежнем виде отсюда не строится — в
+    регистре нет `Резерв`, `Ручник`, `Поле3` (контракт §4.2.1). Строятся сводные данные отчёта и
+    сверка; полный сырьевой лист остаётся у живого пути (`build-report`).
+    """
+    from src.capture.store import LocalCaptureStore
+    from src.config.settings import load_capture_dir
+    from src.reconcile.launch_reconcile import reconcile_capture
+    from src.transform.report_from_capture import build_pivot, to_summary_rows
+
+    configure_logging()
+    store = LocalCaptureStore(load_capture_dir(capture_dir))
+    meta = cast(Any, _resolve_capture(store, selector))
+    rows = store.rows(meta)
+    summary = to_summary_rows(rows, meta.grain)
+    pivot = build_pivot(rows, meta.grain)
+    recon = reconcile_capture(summary, golden_path)
+
+    age_days = (datetime.now().date() - meta.as_of.date()).days
+    if age_days >= 1:
+        logger.warning(
+            "Отчёт построен на захвате %d-дневной давности (as_of=%s) — сегодняшний захват не состоялся",
+            age_days, meta.as_of,
+        )
+
+    click.echo(
+        json.dumps(
+            {
+                "declared_as_of": meta.as_of.isoformat(),
+                "as_of_age_days": age_days,
+                "capture_id": meta.capture_id,
+                "capture_fingerprint": meta.fingerprint,
+                "grain": meta.grain,
+                "pivot_rows": len(pivot),
+                "reconciliation": recon.as_dict(),
+                "limitation": (
+                    "лист «Запуск» из регистра не воспроизводится: нет Резерв/Ручник/Поле3 "
+                    "(контракт §4.2.1)"
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@cli.command("capture-verify")
+@click.option("--capture", "selector", default="latest",
+              help="Версия: latest | latest:summary | latest:detail | <capture_id>")
+@click.option("--capture-dir", "capture_dir", default=None)
+@click.option("--date0", type=click.DateTime(formats=["%Y-%m-%d"]), default="2018-10-01")
+@click.option("--date1", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--date2", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--date3", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--today", "today_", type=click.DateTime(formats=["%Y-%m-%d"]), default=None)
+@click.option("--shipping-end1", "shipping_end1", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--shipping-end2", "shipping_end2", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+def capture_verify_cmd(
+    selector: str, capture_dir: str | None, date0: datetime, date1: datetime, date2: datetime,
+    date3: datetime, today_: datetime | None, shipping_end1: datetime, shipping_end2: datetime,
+) -> None:
+    """Приёмочная проверка SC-001: отчёт из захвата == отчёт из живой BI на том же `as_of`.
+
+    Живая сторона читается с `as_of` **версии**, а не «сейчас»: сравнение на разных моментах измеряло
+    бы прирост данных, а не корректность захвата (тот же урок, что и с golden от 24.07).
+
+    **Запускать сразу после захвата.** Отсечка выравнивает **состав** строк, но не значения: BI
+    переписывает ресурсы фактовых строк, не меняя ни один `Adm*` (конституция 1.3.0). Замер
+    2026-08-14 гейтом `formula-verifier`: через 4 часа после сборки та же выборка на том же `as_of`
+    дала +0,056 % штук по `ФактБрак` при полностью совпавшем составе ключей. Поэтому расхождение в
+    поздней проверке означает дрейф источника, а не дефект захвата — и именно ради этого предела
+    существует сам регистр.
+    """
+    from src.capture.analytic_groups import load_bi_groups
+    from src.capture.grains import fold
+    from src.capture.store import LocalCaptureStore
+    from src.config.settings import load_capture_dir
+    from src.models.errors import InvariantError
+    from src.transform.context import load_context
+    from src.transform.report_from_capture import build_pivot, compare_pivots
+    from src.transform.sources import build_tab
+
+    configure_logging()
+    period = PeriodParams(
+        date0=date0.date(), date1=date1.date(), date2=date2.date(), date3=date3.date(),
+        today=(today_.date() if today_ else date.today()),
+        shipping_end1=shipping_end1.date(), shipping_end2=shipping_end2.date(),
+    )
+    store = LocalCaptureStore(load_capture_dir(capture_dir))
+    meta = cast(Any, _resolve_capture(store, selector))
+    captured_rows = store.rows(meta)
+
+    with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        tab = build_tab(
+            conn, period, meta.as_of, placement_from_docs=False,
+            request_source=load_request_balances_source(None),
+        )
+        ctx = load_context(conn, tab)
+        groups = load_bi_groups(conn, {r.analytic_group_ref for r in tab if r.analytic_group_ref})
+        live_rows = fold(tab, ctx, groups, meta.grain)
+
+    from_capture = build_pivot(captured_rows, meta.grain)
+    from_live = build_pivot(live_rows, meta.grain)
+    diffs = compare_pivots(from_capture, from_live)
+
+    click.echo(
+        json.dumps(
+            {
+                "as_of": meta.as_of.isoformat(),
+                "grain": meta.grain,
+                "rows_from_capture": len(from_capture),
+                "rows_from_live": len(from_live),
+                "diff_count": len(diffs),
+                "diffs": [str(d) for d in diffs[:20]],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    if diffs:
+        raise InvariantError(
+            f"отчёт из захвата не совпал с отчётом из живой BI на том же as_of: расхождений "
+            f"{len(diffs)} (SC-001 — блокирующий дефект)"
+        )
 
 
 def main() -> None:

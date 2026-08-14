@@ -6,8 +6,10 @@ FR-034.
 у upsert-агрегатов (иначе теряются бакеты текущего батча) и у справочников. Такую ошибку нельзя увидеть
 по числам — она проявляется тихо.
 
-Поправка 2026-08-06: ось отсечки — `COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted)`, поэтому тесты
-проверяют именно её. Отсечка по одному `AdmInserted` пропускала бы строки, изменённые после `as_of`.
+Поправка 2026-08-14 (конституция 1.4.0): ось отсечки — **создание строки** (`AdmInserted`). Прежняя
+ось `COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted)` отменена: она резала по факту касания строки и на
+приёмке 2026-08-10 выбросила заявку целиком из-за правки нерасчётного реквизита (21/21 → 0/0, под тем
+же сценарием 95 заявок). Тесты ниже фиксируют новую ось и **запрещают возврат старой**.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from datetime import datetime
 
 import pytest
 
-from src.db.cutoff import as_of_clause, as_of_literal
+from src.db.cutoff import CUT_COLUMNS, as_of_clause, as_of_literal, cut_expression
 from src.extract.sources.balances_src import (
     _PUBLICATION_FILTER,
     build_balances_netto_sql,
@@ -29,7 +31,7 @@ AS_OF = datetime(2026, 8, 4, 8, 9, 43)
 # Граница — `< as_of + 1 мкс`, а не `<= as_of`: колонки имеют точность datetime2(7), а Python
 # datetime — только микросекунды (см. обоснование в src/db/cutoff.py).
 _CUT_RE = re.compile(
-    r"COALESCE\((?:(\w+)\.)?AdmUpdated, (?:\w+\.)?AdmUpdatedEx, (?:\w+\.)?AdmInserted\)"
+    r"(?:(\w+)\.)?AdmInserted"
     r" < DATEADD\(microsecond, 1, CONVERT\(datetime2, '[0-9T:.\-]+', 126\)\)"
 )
 
@@ -56,17 +58,68 @@ def test_clause_covers_every_alias() -> None:
 
 
 def test_clause_without_alias_has_no_prefix() -> None:
-    assert as_of_clause(AS_OF, "").strip().startswith("AND COALESCE(AdmUpdated,")
+    assert as_of_clause(AS_OF, "").strip().startswith("AND AdmInserted <")
 
 
-def test_clause_uses_update_time_axis_not_insert_only() -> None:
-    """FR-034/правило 14: в BI строки массово меняются на месте — `AdmInserted` не описывает состояние.
+def test_cutoff_axis_is_creation_only() -> None:
+    """Конституция 1.4.0: ось отсечки — создание строки, и ничего кроме.
 
-    Замер 2026-08-06: у `Документы.Заявка` 98 % строк имеют `AdmUpdated > AdmInserted`. Отсечка только
-    по `AdmInserted` пропускала бы в расчёт значения, изменённые ПОСЛЕ объявленного момента.
+    Возврат `AdmUpdated`/`AdmUpdatedEx` в ось означал бы возврат отменённого правила, поэтому он
+    запрещён здесь, а не только в докстроке.
     """
+    assert CUT_COLUMNS == ("AdmInserted",)
     clause = as_of_clause(AS_OF, "z")
-    assert "COALESCE(z.AdmUpdated, z.AdmUpdatedEx, z.AdmInserted)" in clause
+    assert "z.AdmInserted <" in clause
+    assert "AdmUpdated" not in clause
+    assert "COALESCE" not in clause
+
+
+def test_row_created_before_as_of_but_changed_after_survives_the_cutoff() -> None:
+    """РЕГРЕСС находки приёмки 2026-08-10 (SC-004).
+
+    Строка создана ДО `as_of` и изменена ПОСЛЕ. По прежней оси `COALESCE(AdmUpdated, …)` предикат для
+    неё был бы ложным, и заявка выпадала из выборки целиком (21/21 → 0/0; под сценарий подпадало
+    95 заявок). По оси создания она остаётся — с текущими значениями, а разница уходит в измеренную
+    полосу неопределённости.
+
+    Проверяется предикатом на реальных значениях меток, а не текстом запроса: текст можно сохранить,
+    поменяв смысл (например, взяв другую колонку в `cut_expression`).
+    """
+    created = datetime(2026, 8, 4, 7, 50, 0)      # до as_of
+    updated = datetime(2026, 8, 4, 8, 30, 0)      # после as_of — косметическая правка
+    assert created < AS_OF < updated, "предпосылка сценария приёмки"
+
+    axis_value = _evaluate_axis(cut_expression(""), adm_inserted=created, adm_updated=updated)
+    assert axis_value == created, "ось отсечки обязана смотреть на СОЗДАНИЕ строки"
+    assert axis_value < AS_OF, "строка должна пройти отсечку и остаться в выборке"
+
+
+def test_row_created_after_as_of_is_excluded() -> None:
+    """Обратная сторона той же оси: чего не существовало на `as_of`, в захват не попадает."""
+    created = datetime(2026, 8, 4, 8, 30, 0)
+    axis_value = _evaluate_axis(cut_expression(""), adm_inserted=created, adm_updated=None)
+    assert axis_value == created and axis_value > AS_OF
+
+
+def _evaluate_axis(
+    expression: str, *, adm_inserted: datetime, adm_updated: datetime | None
+) -> datetime:
+    """Вычислить выражение оси на заданных метках — модель предиката SQL без обращения к БД.
+
+    Поддерживает обе формы (`AdmInserted` и `COALESCE(...)`), чтобы тест был честной проверкой
+    смысла: на прежней оси он падает, а не «не компилируется».
+    """
+    columns: dict[str, datetime | None] = {
+        "AdmInserted": adm_inserted,
+        "AdmUpdated": adm_updated,
+        "AdmUpdatedEx": None,
+    }
+    names = re.findall(r"Adm\w+", expression)
+    for name in names:
+        value = columns[name]
+        if value is not None:
+            return value
+    raise AssertionError(f"ось {expression!r} не дала значения")
 
 
 def test_clause_widens_bound_by_one_microsecond() -> None:

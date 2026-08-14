@@ -1,0 +1,200 @@
+"""Модель захвата: строка, паспорт источника, вердикт готовности, метаданные версии.
+
+Состав полей — контракт `docs/contracts/capture-register-v1.md` §4–§5 и
+`specs/004-registr-vyborki/data-model.md`. Все структуры неизменяемы: захват существует ровно для
+того, чтобы зафиксировать результат логики, и объект, который можно поправить после сборки, эту цель
+подрывает.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal
+
+Grain = Literal["summary", "detail"]
+
+#: Состояние версии. `pruned` — строки удалены ретенцией, **метаданные и контрольные суммы остались**
+#: (контракт §9: «после истечения ретенции от версии остаются метаданные и контрольные суммы —
+#: килобайты, нужные для аудита и трендов»). Без отдельного состояния такую версию нельзя ни отдать
+#: потребителю (строк уже нет), ни сохранить для аудита — пришлось бы удалять целиком, теряя ответ на
+#: вопрос «на каких входах» по всем прошлым планам.
+CaptureStatus = Literal["accepted", "rejected", "pruned"]
+CheckStatus = Literal["passed", "failed"]
+
+#: Пустая ссылка 1С. В регистре хранится ИМЕННО она, а не `NULL` (контракт §4.4): `NULL` имеет особую
+#: семантику в `GROUP BY`, соединениях и уникальных индексах, из-за чего «нет значения» и «значение
+#: неизвестно» перестают различаться, а два одинаковых по смыслу ключа не склеиваются.
+EMPTY_REF: bytes = b"\x00" * 16
+
+#: Семь источников захвата. `ЗаяФакт` исключён (в расчётных показателях отчёта не участвует),
+#: `Коррект` исключён вместе с задокументированной дельтой +16,1 % (контракт §4.3).
+CAPTURE_SOURCES: tuple[str, ...] = (
+    "ФактПлан",
+    "ФактБрак",
+    "ЗаяУтв",
+    "ЗаяНеСогл",
+    "Остатки",
+    "ОстаткиНепр",
+    "ОстатокПланов",
+)
+
+
+def as_ref(value: bytes | None) -> bytes:
+    """Ссылка для записи в захват: `None` → пустая ссылка, иначе — ровно 16 байт."""
+    if value is None:
+        return EMPTY_REF
+    raw = bytes(value)
+    if len(raw) != 16:
+        raise ValueError(f"ссылка должна быть 16 байт, получено {len(raw)}: {raw.hex()}")
+    return raw
+
+
+@dataclass(frozen=True)
+class CaptureRow:
+    """Строка захвата.
+
+    Поля 1–9 есть в обеих гранулярностях; поля `request_*`…`plan_type_name` заполняются только в
+    `detail` и в `summary` равны `None` — это отсутствие **измерения**, а не отсутствие значения
+    (пустая ссылка означает другое: измерение есть, значение пустое).
+    """
+
+    period: date | None
+    channel: str
+    analytic_group_code: str
+    analytic_group_name: str
+    source_code: str
+    contract_type_d: bool
+    use_flag: bool
+    qty_pcs: Decimal
+    mass_g: Decimal
+
+    request_ref: bytes | None = None
+    request_name: str | None = None
+    plan_ref: bytes | None = None
+    plan_name: str | None = None
+    cw_ref: bytes | None = None
+    cw_name: str | None = None
+    nomenclature_ref: bytes | None = None
+    plan_type_name: str | None = None
+
+    @property
+    def summary_key(self) -> tuple[object, ...]:
+        return (
+            self.period,
+            self.channel,
+            self.analytic_group_code,
+            self.source_code,
+            self.contract_type_d,
+            self.use_flag,
+        )
+
+    @property
+    def detail_key(self) -> tuple[object, ...]:
+        return self.summary_key + (
+            self.request_ref,
+            self.plan_ref,
+            self.cw_ref,
+            self.nomenclature_ref,
+            self.plan_type_name,
+        )
+
+    def key(self, grain: Grain) -> tuple[object, ...]:
+        return self.summary_key if grain == "summary" else self.detail_key
+
+
+@dataclass(frozen=True)
+class SourceStamp:
+    """Паспорт источника внутри версии: класс, свежесть, разрыв, применялась ли отсечка.
+
+    Сохраняется и для источников без разрыва: «проверка не проводилась» и «разрыв нулевой» обязаны
+    различаться в аудите (принцип V — неполноту не скрывать).
+    """
+
+    source_code: str
+    tables: tuple[str, ...]
+    load_class: str
+    vintage: datetime | None
+    residual_gap_seconds: int | None
+    cutoff_applied: bool
+    threshold_seconds: int | None = None
+
+
+@dataclass(frozen=True)
+class Checksum:
+    """Контрольные суммы по одному источнику — быстрое сравнение версий между собой."""
+
+    row_count: int
+    sum_qty_pcs: Decimal
+    sum_mass_g: Decimal
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Результат одной из трёх проверок завершённости синхронизации."""
+
+    name: str
+    status: CheckStatus
+    detail: str
+    facts: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ReadinessVerdict:
+    """Совокупный вердикт готовности BI к чтению (контракт `capture-readiness.md`).
+
+    `overall == 'failed'` означает: версия не публикуется, предыдущая остаётся действующей. Промежуточных
+    состояний нет — «частично готов» не бывает: захват либо описывает согласованный момент, либо нет.
+    """
+
+    stability: CheckResult
+    propagation: CheckResult
+    thresholds: CheckResult
+    decided_at: datetime
+
+    @property
+    def checks(self) -> tuple[CheckResult, ...]:
+        return (self.stability, self.propagation, self.thresholds)
+
+    @property
+    def overall(self) -> CheckStatus:
+        return "passed" if all(c.status == "passed" for c in self.checks) else "failed"
+
+    @property
+    def failures(self) -> tuple[CheckResult, ...]:
+        return tuple(c for c in self.checks if c.status == "failed")
+
+
+@dataclass(frozen=True)
+class CaptureMeta:
+    """Метаданные версии захвата (контракт §5).
+
+    `capture_id` присваивает сторона, которая владеет записью: при публикации через сервис — сервис,
+    локально — идентификатор прогона. До присвоения он `None`, и это состояние честнее, чем суррогат,
+    который потом разойдётся с настоящим.
+    """
+
+    as_of: datetime
+    grain: Grain
+    as_of_source: str
+    status: CaptureStatus
+    row_count: int
+    fingerprint: str
+    sources: tuple[SourceStamp, ...]
+    checksums: dict[str, Checksum]
+    readiness: ReadinessVerdict
+    created_at: datetime
+    created_by: str
+    tool_version: str
+    capture_id: int | None = None
+
+    @property
+    def idempotency_key(self) -> tuple[str, str, str]:
+        """Ключ идемпотентности публикации: (`as_of`, `grain`, отпечаток) — контракт §7.
+
+        Момент и гранулярность входят в ключ вместе с отпечатком, чтобы совпадение содержимого на
+        РАЗНЫХ моментах не выдавалось за повтор: два дня могут дать одинаковые строки (например,
+        выходные), и это две разные версии, а не одна.
+        """
+        return (self.as_of.isoformat(timespec="microseconds"), self.grain, self.fingerprint)

@@ -1,0 +1,138 @@
+"""Гейт `AdmDeleted` — логика проверки и прогон по продуктивным запросам (FR-018).
+
+Здесь схема задана снимком замера, поэтому тест работает без БД. Живая сверка снимка со схемой —
+`tests/integration/test_admdeleted_gate.py`: если BI добавит колонку новой таблице, расхождение
+обнаружится там, а не «когда-нибудь».
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+
+from src.reconcile.admdeleted_gate import check_queries, check_query, referenced_tables
+
+AS_OF = datetime(2026, 8, 14, 9, 0, 0)
+
+# Снимок схемы BI 2026-08-14 (INFORMATION_SCHEMA): у КАКИХ таблиц есть колонка `AdmDeleted`.
+# Шапок документов и справочников здесь нет — и это факт схемы, а не упущение.
+TABLES_WITH_ADMDELETED: frozenset[str] = frozenset(
+    {
+        "Документы.Заявка.Товары",
+        "Документы.План.Товары",
+        "Документы.КорректировкаЗаявки.Товары",
+        "Документы.РезервированиеТоваровСоСклада.Товары",
+        "Документы.УстановкаМестаХраненияСерийНоменклатуры.Товары",
+        "РегистрыНакопления.ОстаткиЗаявок",
+        "РегистрыНакопления.ОстаткиЗаявок.Итоги",
+        "РегистрыНакопления.ОстаткиПланов.Итоги",
+        "РегистрыНакопления.РазмещениеВПланы.Обороты",
+        "РегистрыНакопления.РезервированиеТоваровСоСклада",
+        "Справочники.Номенклатура_РазмерыИзделия",
+        "Справочники.ДополнительныеРеквизитыДокументов_ДополнительныеРеквизиты",
+    }
+)
+
+
+def production_queries() -> dict[str, str]:
+    """Тексты продуктивных запросов блоков `#таб` — то, что реально уходит в БД."""
+    from src.db.cutoff import as_of_clause
+    from src.extract.sources.balances_src import build_balances_sql
+    from src.extract.sources.plan_balances_src import _B9B, build_b9a_sql
+
+    return {
+        "B6/itogi": build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi"),
+        "B6/moves": build_balances_sql(AS_OF, placement_from_docs=False, request_source="moves"),
+        "B6/docs": build_balances_sql(AS_OF, placement_from_docs=True, request_source="itogi"),
+        "B9a/reg": build_b9a_sql(AS_OF, from_docs=False),
+        "B9a/docs": build_b9a_sql(AS_OF, from_docs=True),
+        "B9b": _B9B.format(cut_b9b=as_of_clause(AS_OF, "pl")),
+    }
+
+
+# --- Логика проверки -------------------------------------------------------------------------------
+
+def test_alias_is_not_taken_from_a_keyword() -> None:
+    """`[T] JOIN ...` не должен дать алиас «JOIN» — иначе гейт искал бы `JOIN.AdmDeleted`."""
+    sql = "FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] JOIN x ON 1=1"
+    assert ("Документы.План.Товары", "") in referenced_tables(sql)
+
+
+def test_missing_filter_is_reported() -> None:
+    sql = "SELECT * FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] pt WHERE pt.Номер > 1"
+    violations = check_query("q", sql, TABLES_WITH_ADMDELETED)
+    assert [v.table for v in violations] == ["Документы.План.Товары"]
+    assert "pt.AdmDeleted IS NULL" in str(violations[0])
+
+
+def test_present_filter_passes() -> None:
+    sql = (
+        "SELECT * FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] pt "
+        "WHERE pt.AdmDeleted IS NULL"
+    )
+    assert check_query("q", sql, TABLES_WITH_ADMDELETED) == []
+
+
+def test_table_without_the_column_is_not_required_to_filter() -> None:
+    """У `Справочники.АналитическиеГруппы` колонки нет — требовать фильтр значило бы ронять прогон."""
+    sql = "SELECT Код FROM bigsoft5_bi_storage.dbo.[Справочники.АналитическиеГруппы]"
+    assert check_query("q", sql, TABLES_WITH_ADMDELETED) == []
+
+
+def test_unaliased_table_is_not_covered_by_a_neighbours_filter() -> None:
+    """Фильтр соседней таблицы не защищает обращение без алиаса.
+
+    **Найдено на code-review:** `"AdmDeleted IS NULL"` входит подстрокой в `зт.AdmDeleted IS NULL`,
+    поэтому прежняя проверка засчитывала чужой фильтр и молчала.
+    """
+    sql = (
+        "FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок.Итоги] "
+        "JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] зт ON 1=1 "
+        "WHERE зт.AdmDeleted IS NULL"
+    )
+    violations = check_query("q", sql, TABLES_WITH_ADMDELETED)
+    assert [v.table for v in violations] == ["РегистрыНакопления.ОстаткиЗаявок.Итоги"]
+
+
+def test_unaliased_filter_is_accepted_when_present() -> None:
+    sql = (
+        "FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок.Итоги] "
+        "WHERE AdmDeleted IS NULL"
+    )
+    assert check_query("q", sql, TABLES_WITH_ADMDELETED) == []
+
+
+def test_similar_alias_does_not_count_as_filter() -> None:
+    """`zt.AdmDeleted IS NULL` не должен засчитываться за `t.AdmDeleted IS NULL`."""
+    sql = (
+        "FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] t "
+        "JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] zt ON 1=1 "
+        "WHERE zt.AdmDeleted IS NULL"
+    )
+    assert [v.alias for v in check_query("q", sql, TABLES_WITH_ADMDELETED)] == ["t"]
+
+
+def test_filter_of_another_alias_does_not_count() -> None:
+    """Фильтр по соседнему алиасу не защищает эту таблицу — именно так дефект и прячется."""
+    sql = (
+        "FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] pt "
+        "JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] zt ON zt.Ссылка = pt.Заявка "
+        "WHERE pt.AdmDeleted IS NULL"
+    )
+    assert [v.alias for v in check_query("q", sql, TABLES_WITH_ADMDELETED)] == ["zt"]
+
+
+# --- Прогон по продуктивным запросам ---------------------------------------------------------------
+
+def test_production_queries_filter_soft_deleted_rows() -> None:
+    violations = check_queries(production_queries(), TABLES_WITH_ADMDELETED)
+    assert not violations, "\n".join(str(v) for v in violations)
+
+
+@pytest.mark.parametrize("name", sorted(production_queries()))
+def test_every_production_query_touches_a_guarded_table(name: str) -> None:
+    """Страховка от «зелёного гейта на пустом месте»: запрос обязан читать хотя бы одну такую таблицу."""
+    sql = production_queries()[name]
+    guarded = {t for t, _ in referenced_tables(sql) if t in TABLES_WITH_ADMDELETED}
+    assert guarded, f"{name} не читает ни одной таблицы с AdmDeleted — проверка была бы пустой"

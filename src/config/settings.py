@@ -128,6 +128,83 @@ def load_as_of_policy(cli_override: str | None = None) -> str:
     return value
 
 
+# --- Фича 004: регистр выборки (захват входных данных) ---
+# Регистр живёт в `app_fin_plan_db` (соседний контур). Подключение — ТОЛЬКО read-only: писать в БД
+# заданию нельзя и не будет можно, запись идёт через сервис (конституция, принцип III; контракт §7).
+DEFAULT_CAPTURE_DIR = "out/captures"
+
+
+@dataclass(frozen=True)
+class CaptureProbeSettings:
+    """Параметры пробы стабильности батча BI (FR-001).
+
+    Значения по умолчанию выбраны по наблюдённому разбросу завершения батча (08:17 / 08:29 / 08:34 /
+    09:02): предел ожидания обязан покрывать разброс от раннего старта, иначе задание падало бы в дни
+    позднего батча. По расписанию ориентироваться MUST NOT — решает только проба.
+    """
+
+    interval_seconds: float = 60.0
+    attempts: int = 10
+    deadline_minutes: float = 45.0
+
+    def __post_init__(self) -> None:
+        if self.interval_seconds <= 0 or self.attempts < 1 or self.deadline_minutes <= 0:
+            raise MissingSettingError(
+                "Параметры пробы стабильности должны быть положительными "
+                f"(interval={self.interval_seconds}, attempts={self.attempts}, "
+                f"deadline={self.deadline_minutes})"
+            )
+
+
+def load_capture_probe_settings(
+    interval_seconds: float | None = None,
+    attempts: int | None = None,
+    deadline_minutes: float | None = None,
+) -> CaptureProbeSettings:
+    """Параметры пробы: CLI-аргумент > env (`CAPTURE_PROBE_*`) > дефолт."""
+    load_dotenv()
+    return CaptureProbeSettings(
+        interval_seconds=(
+            interval_seconds
+            if interval_seconds is not None
+            else float(os.environ.get("CAPTURE_PROBE_INTERVAL_SECONDS", "60"))
+        ),
+        attempts=(
+            attempts if attempts is not None else int(os.environ.get("CAPTURE_PROBE_ATTEMPTS", "10"))
+        ),
+        deadline_minutes=(
+            deadline_minutes
+            if deadline_minutes is not None
+            else float(os.environ.get("CAPTURE_PROBE_DEADLINE_MINUTES", "45"))
+        ),
+    )
+
+
+def load_capture_dir(cli_override: str | None = None) -> str:
+    """Каталог локальных захватов: CLI-аргумент > `FINPLAN_CAPTURE_DIR` > дефолт."""
+    load_dotenv()
+    if cli_override:
+        return cli_override
+    return os.environ.get("FINPLAN_CAPTURE_DIR") or DEFAULT_CAPTURE_DIR
+
+
+def load_register_settings() -> MssqlConnectionSettings:
+    """Подключение к БД регистра (`app_fin_plan_db`) — read-only.
+
+    Отдельные переменные `FINPLAN_REGISTER_*`, а не переиспользование `MSSQL_*`: это другой сервер
+    (BI — POWERBIDB, регистр — SRV-DEV) и другая учётная запись. Общая пара переменных означала бы,
+    что одна опечатка в окружении направляет запрос не в ту БД, а такой отказ тихий.
+    """
+    load_dotenv()
+    return MssqlConnectionSettings(
+        host=_require_env("FINPLAN_REGISTER_HOST"),
+        user=_require_env("FINPLAN_REGISTER_USER"),
+        password=_require_env("FINPLAN_REGISTER_PASSWORD"),
+        database=os.environ.get("FINPLAN_REGISTER_DATABASE", "app_fin_plan_db"),
+        odbc_driver=os.environ.get("FINPLAN_ODBC_DRIVER", "ODBC Driver 18 for SQL Server"),
+    )
+
+
 def load_request_balances_source(cli_override: str | None = None) -> str:
     """Источник остатков заявок: CLI-аргумент > REQUEST_BALANCES_SOURCE > дефолт из resolved_params.
 

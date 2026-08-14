@@ -1,0 +1,146 @@
+"""Захват на живой BI: состав, объём, разрешимость групп, совпадение момента — SC-003…SC-006.
+
+Проверяет то, что не проверяется на фикстурах: что семь источников действительно приходят из BI, что
+сводный слой имеет ожидаемый порядок величины, что все коды групп разрешаются, а объявленный `as_of`
+совпадает с применённым.
+
+**Справочник `dict_analytic_group`.** Если заданы `FINPLAN_REGISTER_*`, читается из БД. Если нет —
+берётся снимок замера 2026-08-14 (10 кодов, все активны), и тест продолжает проверять всё остальное:
+недоступность второй БД не должна оставлять захват вообще без живой проверки.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import date, datetime
+
+import pytest
+
+from src.capture.analytic_groups import load_register_groups
+from src.capture.model import CAPTURE_SOURCES
+from src.capture.service import build_capture, check_readiness
+from src.config.settings import (
+    CaptureProbeSettings,
+    load_as_of_thresholds,
+    load_mssql_settings,
+    load_register_settings,
+    load_retry_settings,
+)
+from src.db.connection import get_connection
+from src.models.run_metadata import PeriodParams
+from src.transform.sources import build_tab
+
+# Снимок `dict_analytic_group` 2026-08-14 (замер, research §5): коды и активность.
+REGISTER_GROUPS_SNAPSHOT: dict[str, tuple[str, bool]] = {
+    "00001": ("Бриллианты", True),
+    "00002": ("Массовка", True),
+    "00003": ("Обручалка - бескаменка", True),
+    "00004": ("Обручальные кольца с брил", True),
+    "00005": ("Цепи", True),
+    "00006": ("Серебро", True),
+    "00007": ("Серебро цепи", True),
+    "00008": ("_Комплектующие", True),
+    "00009": ("Услуги", True),
+    "00010": ("Серебро Акция", True),
+}
+
+PERIOD = PeriodParams(
+    date0=date(2018, 10, 1),
+    date1=date(2026, 6, 1),
+    date2=date(2026, 7, 1),
+    date3=date(2026, 8, 1),
+    today=date(2026, 8, 14),
+    shipping_end1=date(2026, 5, 20),
+    shipping_end2=date(2026, 10, 1),
+)
+
+# Проба с коротким интервалом: цель теста — не измерить ожидание батча (это делает прод-прогон), а
+# убедиться, что путь целиком проходит на живых данных.
+FAST_PROBE = CaptureProbeSettings(interval_seconds=1.0, attempts=3, deadline_minutes=5.0)
+
+
+@pytest.fixture(scope="module")
+def register_groups() -> dict[str, tuple[str, bool]]:
+    if not os.environ.get("FINPLAN_REGISTER_HOST"):
+        return REGISTER_GROUPS_SNAPSHOT
+    with get_connection(load_register_settings(), load_retry_settings()) as conn:
+        return load_register_groups(conn)
+
+
+@pytest.fixture(scope="module")
+def capture(register_groups: dict[str, tuple[str, bool]]):  # type: ignore[no-untyped-def]
+    thresholds = load_as_of_thresholds(None, None)
+    with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        readiness, decision, freshness = check_readiness(
+            conn, FAST_PROBE, thresholds, period_end=PERIOD.date3
+        )
+        if readiness.overall == "failed":
+            pytest.skip(
+                "готовность BI не подтверждена: "
+                + "; ".join(f"{c.name}: {c.detail}" for c in readiness.failures)
+            )
+        tab = build_tab(conn, PERIOD, decision.as_of, placement_from_docs=False, request_source="itogi")
+        result = build_capture(
+            conn, register_groups, tab, "summary", decision, freshness, thresholds, readiness,
+            applied_as_of=decision.as_of,
+        )
+    return result
+
+
+def test_capture_contains_only_the_seven_sources(capture) -> None:  # type: ignore[no-untyped-def]
+    """FR-008: `ЗаяФакт` и `Коррект` исключены; посторонних источников не появляется."""
+    sources = {r.source_code for r in capture.rows}
+    assert sources <= set(CAPTURE_SOURCES), f"лишние источники: {sources - set(CAPTURE_SOURCES)}"
+    assert "ЗаяФакт" not in sources and "Коррект" not in sources
+
+
+def test_summary_row_count_is_in_the_expected_order(capture) -> None:  # type: ignore[no-untyped-def]
+    """SC-005: сводный захват — сотни строк, а не десятки тысяч.
+
+    Порядок величины проверяется широким коридором: точное число зависит от данных дня, но выход за
+    коридор означает, что свернулось не то (например, в ключ попало лишнее измерение).
+    """
+    assert 200 <= capture.meta.row_count <= 5000, capture.meta.row_count
+
+
+def test_summary_holds_only_reporting_rows(capture) -> None:  # type: ignore[no-untyped-def]
+    assert all(r.use_flag for r in capture.rows)
+
+
+def test_every_analytic_group_code_resolves(capture) -> None:  # type: ignore[no-untyped-def]
+    """SC-006. Строки без группы допустимы (свойство данных) и считаются отдельно."""
+    codes = {r.analytic_group_code for r in capture.rows if r.analytic_group_code}
+    assert codes <= set(REGISTER_GROUPS_SNAPSHOT), f"неизвестные коды: {codes}"
+
+
+def test_channels_are_report_names(capture) -> None:  # type: ignore[no-untyped-def]
+    from src.capture.channels import REPORT_CHANNELS
+
+    assert {r.channel for r in capture.rows} <= REPORT_CHANNELS
+
+
+def test_declared_as_of_matches_the_applied_one(capture) -> None:  # type: ignore[no-untyped-def]
+    """INV-7: версия объявляет тот момент, на котором собрана."""
+    assert isinstance(capture.meta.as_of, datetime)
+    assert capture.meta.as_of_source == "max_non_rollbackable"
+
+
+def test_metadata_carries_class_and_gap_for_every_source(capture) -> None:  # type: ignore[no-untyped-def]
+    """FR-019: класс и остаточный разрыв — по каждому из семи источников, включая нулевые."""
+    stamps = {s.source_code: s for s in capture.meta.sources}
+    assert set(stamps) == set(CAPTURE_SOURCES)
+    for stamp in stamps.values():
+        assert stamp.load_class
+        assert stamp.residual_gap_seconds is not None
+
+
+def test_checksums_cover_every_present_source(capture) -> None:  # type: ignore[no-untyped-def]
+    present = {r.source_code for r in capture.rows}
+    assert set(capture.meta.checksums) == present
+
+
+def test_fingerprint_is_stable_for_the_same_rows(capture) -> None:  # type: ignore[no-untyped-def]
+    """SC-002 в части захвата: тот же набор строк даёт тот же отпечаток."""
+    from src.capture.fingerprint import fingerprint
+
+    assert fingerprint(capture.rows, "summary") == capture.meta.fingerprint

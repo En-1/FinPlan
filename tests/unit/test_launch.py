@@ -36,21 +36,21 @@ def _ctx(sender_name: str | None = None, ks_name: str | None = None) -> Transfor
 
 def test_branch1_non_ostatki_non_zaya_is_one() -> None:
     for src in ("ФактПлан", "ФактБрак", "Коррект", "ОстатокПланов", "ОстаткиНепр"):
-        assert compute_birom(_row(source=src), "ОСП", _ctx()) == 1
+        assert compute_birom(_row(source=src), "Остатки ОСП", _ctx()) == 1
 
 
 def test_branch2_auto_placement_zero() -> None:
-    assert compute_birom(_row(source="Остатки", auto_placement=TRUE), "Розн", _ctx()) == 0
+    assert compute_birom(_row(source="Остатки", auto_placement=TRUE), "Розница", _ctx()) == 0
 
 
 def test_rozn_autorez_podsort_is_zero() -> None:
     r = _row(source="ЗаяУтв", auto_reservation=TRUE)
-    assert compute_birom(r, "Розн", _ctx(sender_name="Склад подсортировки")) == 0
+    assert compute_birom(r, "Розница", _ctx(sender_name="Склад подсортировки")) == 0
 
 
 def test_rozn_otherwise_one() -> None:
     r = _row(source="ЗаяУтв", auto_reservation=TRUE)
-    assert compute_birom(r, "Розн", _ctx(sender_name="Обычный склад")) == 1
+    assert compute_birom(r, "Розница", _ctx(sender_name="Обычный склад")) == 1
 
 
 def test_ecom_internet_is_zero() -> None:
@@ -65,14 +65,14 @@ def test_ecom_otherwise_one() -> None:
 
 def test_aleksandrov_autorez_is_zero() -> None:
     r = _row(source="Остатки", auto_reservation=TRUE)
-    assert compute_birom(r, "ВЭД", _ctx(ks_name="Александров Г.В.")) == 0
+    assert compute_birom(r, "Клиенты ВЭД", _ctx(ks_name="Александров Г.В.")) == 0
 
 
 def test_upak_is_one() -> None:
     r = _row(source="Остатки", auto_reservation=FALSE)
-    assert compute_birom(r, "ВЭД", _ctx(sender_name="Склад упаковки")) == 1
+    assert compute_birom(r, "Клиенты ВЭД", _ctx(sender_name="Склад упаковки")) == 1
 
 
 def test_default_zero() -> None:
     r = _row(source="Остатки", auto_reservation=FALSE)
-    assert compute_birom(r, "ВЭД", _ctx(sender_name="прочий")) == 0
+    assert compute_birom(r, "Клиенты ВЭД", _ctx(sender_name="прочий")) == 0

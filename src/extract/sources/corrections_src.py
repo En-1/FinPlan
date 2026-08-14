@@ -48,7 +48,7 @@ JOIN (
       AND n2.ОсновнойПоставщик IN (?, ?) AND з.ДатаУтверждения >= ?
       AND зт.AdmDeleted IS NULL{cut_qual}
 ) qual ON qual.request_ref = kt.Заявка
-JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = kt.Номенклатура
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = kt.Номенклатура
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
 -- Фильтр @Свойство убран по решению владельца (params.md; как в #Коррект B3) —
 -- корректировки без учёта флага «ИспользоватьДляАвторазмещения».

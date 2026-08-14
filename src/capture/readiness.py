@@ -1,0 +1,377 @@
+"""Контроль завершённости синхронизации BI: три проверки перед чтением (FR-001, FR-002).
+
+Отвечают на вопрос «**закончился ли ночной батч**», а не «свежие ли данные». Батч плавает —
+наблюдения 08:17 / 08:29 / 08:34 / 09:02, — поэтому расписание признаком завершённости не является:
+решение принимают только проверки. Контракт — `specs/004-registr-vyborki/contracts/capture-readiness.md`.
+
+| Проверка | Что спрашивает | Откуда берётся |
+|---|---|---|
+| проба стабильности | пишет ли загрузчик прямо сейчас | новая, здесь |
+| доезд движений | не встала ли загрузка на участке | `freshness.propagation_check` (фича 003) |
+| пороги свежести | не слишком ли стар источник | `decide_as_of` (фича 003) |
+
+Вердикт блокирующий и целостный: «частично готов» не бывает — захват либо описывает согласованный
+момент, либо не публикуется вовсе.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+import pyodbc
+
+from src.capture.model import CheckResult, ReadinessVerdict
+from src.config.settings import AsOfThresholds, CaptureProbeSettings
+from src.config.source_registry import REGISTRY, SourceTable
+from src.db.connection import fetch_all
+from src.db.freshness import server_now, snapshot, soft_delete_tables
+from src.models.freshness import AsOfDecision, PropagationResult
+
+logger = logging.getLogger("finplan")
+
+
+@dataclass(frozen=True)
+class Probe:
+    """Снимок состояния источников: свежесть и счётчики строк."""
+
+    taken_at: datetime
+    vintages: dict[str, datetime | None]
+    row_counts: dict[str, int]
+
+    def differences(self, other: Probe) -> list[str]:
+        """Таблицы, у которых свежесть или число строк изменились между пробами."""
+        changed: list[str] = []
+        for table in sorted(set(self.vintages) | set(other.vintages)):
+            if self.vintages.get(table) != other.vintages.get(table):
+                changed.append(f"{table} (свежесть)")
+            elif self.row_counts.get(table) != other.row_counts.get(table):
+                changed.append(f"{table} (число строк)")
+        return changed
+
+
+def _fact_tables() -> tuple[SourceTable, ...]:
+    """Пробуем только фактовые таблицы: справочники меняются месяцами и стабильны по определению."""
+    return tuple(t for t in REGISTRY if t.in_as_of)
+
+
+#: Окно, за которое проба считает строки. Полный `COUNT(*)` по таблицам на 11–43 млн строк не подходит:
+#: замер 2026-08-14 получил `deadlock` от параллельно пишущего загрузчика BI (та же причина, по которой
+#: свежесть снимается по одной таблице за запрос, а не `UNION ALL`). Оконный счёт и дешевле, и точнее
+#: отвечает на вопрос пробы: «дописывает ли загрузчик строки **прямо сейчас**», а не «сколько всего
+#: строк в таблице» — последнее меняется и от штатных удалений, к батчу отношения не имеющих.
+PROBE_WINDOW_HOURS = 24
+
+
+def take_probe(
+    conn: pyodbc.Connection,
+    tables: tuple[SourceTable, ...] | None = None,
+    window_start: datetime | None = None,
+) -> Probe:
+    """Снять пробу: `MAX(AdmInserted)` и число строк, загруженных **после `window_start`**.
+
+    **Счётчики нужны наравне со свежестью.** `MAX(AdmInserted)` перестаёт расти раньше, чем загрузчик
+    закончил дописывать строки той же меткой: замерено, что 8 377 строк `.Обороты` лежат ровно на одном
+    значении. Проба по одной свежести объявила бы батч законченным в середине.
+
+    **Граница окна обязана быть НЕПОДВИЖНОЙ между пробами** (найдено на code-review). Прежняя редакция
+    считала её как `DATEADD(hour, -24, SYSDATETIME())` внутри каждого запроса, то есть заново в каждой
+    пробе. За минуту между пробами граница уезжала на минуту, и строки **вчерашнего** батча выпадали из
+    окна — счётчик уменьшался сам собой, без единой записи загрузчика. Совпадение было бы фатальным:
+    вчерашний батч грузился примерно в те же часы (08:17…09:02), в которые сегодня идёт проба, поэтому
+    выпадение приходилось бы ровно на окно наблюдения. Результат — «батч не стабилизировался» каждый
+    день и отказ захвата по причине, которой нет.
+    """
+    targets = tables if tables is not None else _fact_tables()
+    soft_delete = soft_delete_tables(conn)
+    start = window_start if window_start is not None else _window_start(conn)
+    vintages: dict[str, datetime | None] = {}
+    row_counts: dict[str, int] = {}
+    for src in targets:
+        where = (
+            " WHERE AdmDeleted IS NULL AND AdmInserted >= ?"
+            if src.name in soft_delete
+            else " WHERE AdmInserted >= ?"
+        )
+        row = _fetch_with_deadlock_retry(
+            conn,
+            f"SELECT MAX(AdmInserted) AS vintage, COUNT(*) AS rows_recent "
+            f"FROM bigsoft5_bi_storage.dbo.[{src.name}]{where}",
+            params=(start,),
+        )
+        vintages[src.name] = row.vintage
+        row_counts[src.name] = int(row.rows_recent or 0)
+    return Probe(taken_at=server_now(conn), vintages=vintages, row_counts=row_counts)
+
+
+def _window_start(conn: pyodbc.Connection) -> datetime:
+    """Начало окна наблюдения — по серверному времени, один раз на всю пробу."""
+    return server_now(conn) - timedelta(hours=PROBE_WINDOW_HOURS)
+
+
+#: SQLSTATE взаимоблокировки. Опознаём по нему, а не по подстроке «1205» в тексте: текст зависит от
+#: драйвера и локали и контрактом не является — при смене драйвера проверка тихо перестала бы ловить
+#: дедлок, и захват начал бы падать вместо повтора (найдено на code-review).
+_DEADLOCK_SQLSTATE = "40001"
+
+
+def _fetch_with_deadlock_retry(
+    conn: pyodbc.Connection,
+    query: str,
+    params: tuple[object, ...] = (),
+    attempts: int = 3,
+    pause_seconds: float = 2.0,
+) -> Any:
+    """Выполнить запрос пробы, переигрывая взаимоблокировку.
+
+    Проба читает те же таблицы, в которые прямо сейчас пишет загрузчик BI, поэтому взаимоблокировка
+    здесь — штатное явление, а не отказ: SQL Server сам предписывает «rerun the transaction». Ронять
+    из-за неё захват значило бы объявлять батч незавершённым по причине, к состоянию данных отношения
+    не имеющей.
+
+    Перед повтором делается `rollback()`: жертву дедлока сервер откатывает сам, и продолжать в уже
+    несуществующей транзакции нельзя — следующий запрос упал бы уже по другой причине.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return fetch_all(conn, query, params)[0]
+        except pyodbc.Error as exc:
+            sqlstate = exc.args[0] if exc.args else None
+            if sqlstate != _DEADLOCK_SQLSTATE or attempt == attempts:
+                raise
+            logger.info("Проба: взаимоблокировка (попытка %d из %d), повтор", attempt, attempts)
+            conn.rollback()
+            time.sleep(pause_seconds)
+    raise AssertionError("недостижимо: цикл повторов всегда возвращает или поднимает исключение")
+
+
+def stability_probe(
+    conn: pyodbc.Connection,
+    settings: CaptureProbeSettings,
+    sleep: object = time.sleep,
+    tables: tuple[SourceTable, ...] | None = None,
+) -> CheckResult:
+    """Дождаться двух подряд одинаковых проб — или объявить неуспех.
+
+    `sleep` внедряется параметром, чтобы тест мог проверить логику ожидания без реального простоя:
+    иначе единственный способ покрыть исчерпание дедлайна — ждать 45 минут.
+    """
+    deadline_seconds = settings.deadline_minutes * 60.0
+    started = time.monotonic()
+    # Граница окна считается ОДИН раз на всю пробу: подвижная граница сама уменьшала бы счётчики
+    # между замерами и выдавала «батч ещё пишется» там, где загрузчик уже закончил.
+    window_start = _window_start(conn)
+    previous = take_probe(conn, tables, window_start)
+    attempts = 1
+    changed: list[str] = []
+
+    while attempts < settings.attempts:
+        elapsed = time.monotonic() - started
+        if elapsed + settings.interval_seconds > deadline_seconds:
+            return CheckResult(
+                name="stability",
+                status="failed",
+                detail=(
+                    f"батч не стабилизировался за {settings.deadline_minutes:g} мин "
+                    f"(проб: {attempts}); последними менялись: {', '.join(changed) or 'нет данных'}"
+                ),
+                facts={"probes_taken": attempts, "changed_tables": changed, "reason": "deadline"},
+            )
+        sleep(settings.interval_seconds)  # type: ignore[operator]
+        current = take_probe(conn, tables, window_start)
+        attempts += 1
+        changed = previous.differences(current)
+        if not changed:
+            logger.info("Проба стабильности: батч завершён (проб=%d)", attempts)
+            return CheckResult(
+                name="stability",
+                status="passed",
+                detail=f"две одинаковые пробы подряд (всего проб: {attempts})",
+                facts={
+                    "probes_taken": attempts,
+                    "first_probe_at": previous.taken_at.isoformat(),
+                    "last_probe_at": current.taken_at.isoformat(),
+                    "changed_tables": [],
+                },
+            )
+        logger.info("Проба стабильности: батч ещё пишется, изменилось %d таблиц", len(changed))
+        previous = current
+
+    return CheckResult(
+        name="stability",
+        status="failed",
+        detail=(
+            f"батч не стабилизировался за {settings.attempts} проб; "
+            f"менялись: {', '.join(changed) or 'нет данных'}"
+        ),
+        facts={"probes_taken": attempts, "changed_tables": changed, "reason": "attempts"},
+    )
+
+
+def propagation_result(results: tuple[PropagationResult, ...]) -> CheckResult:
+    """Свести доезд движений в блокирующую проверку (FR-001).
+
+    В фиче 003 доезд был **диагностикой**: печатался, но прогон не останавливал. Для захвата он
+    становится блокирующим — версия неизменяема, и «недоехавшие» движения остались бы в ней навсегда.
+
+    ## Что именно блокирует, и почему не «100 % доезда»
+
+    Проверка вводилась ради одного вопроса: `MAX(AdmInserted)` не отличает «новых строк не было» от
+    «загрузка встала» (правило 9 `docs/data-freshness.md`). Остановка загрузки выглядит как **ноль
+    доехавших** — это и есть блокирующее условие.
+
+    Требовать 100 % нельзя: у пары `УстановкаМестаХраненияСерийНоменклатуры → Резервирование` лаг
+    измерен многократно (9/20 на 2026-08-04 и на 2026-08-14) и открыт у владельца BI как отдельный
+    вопрос (протокол приёмки, пункт 5). Правило «все 20 из 20» означало бы, что захват не состоится
+    **никогда**, — то есть фича, введённая ради воспроизводимости, не работала бы вовсе, а причина
+    отказа не имела бы отношения к качеству сегодняшних данных.
+
+    Поэтому: ноль доехавших (в том числе `no_data`, когда свежих проведённых документов не нашлось и
+    подтвердить нечего) — отказ; частичный лаг — **раскрывается** в метаданных по каждой паре и
+    попадает в лог, но версию не отменяет. Ужесточение порога — вопрос конфигурации, когда владелец
+    BI закроет пункт 5, а не повод остановить конвейер сейчас.
+    """
+    bad = [r for r in results if r.documents_with_movements == 0]
+    lagging = [r for r in results if r.status == "lag" and r.documents_with_movements > 0]
+    if not results:
+        return CheckResult(
+            name="propagation",
+            status="failed",
+            detail="проверка доезда не выполнялась — подтвердить завершённость нечем",
+            facts={"pairs": []},
+        )
+    facts: dict[str, object] = {
+        "pairs": [
+            {
+                "document": r.document,
+                "register": r.register,
+                "arrived": r.documents_with_movements,
+                "checked": r.documents_checked,
+                "status": r.status,
+                "oldest_missing_at": r.oldest_missing.isoformat() if r.oldest_missing else None,
+            }
+            for r in results
+        ]
+    }
+    if bad:
+        detail = "; ".join(
+            f"{r.document} → {r.register}: {r.documents_with_movements}/{r.documents_checked} "
+            f"({r.status}) — движения не доехали вовсе"
+            for r in bad
+        )
+        return CheckResult(name="propagation", status="failed", detail=detail, facts=facts)
+    if lagging:
+        lag_detail = "; ".join(
+            f"{r.document} → {r.register}: {r.documents_with_movements}/{r.documents_checked}"
+            for r in lagging
+        )
+        logger.warning("Доезд движений: частичный лаг (не блокирует захват) — %s", lag_detail)
+        return CheckResult(
+            name="propagation",
+            status="passed",
+            detail=f"остановки нет; частичный лаг раскрыт: {lag_detail}",
+            facts=facts,
+        )
+    return CheckResult(
+        name="propagation",
+        status="passed",
+        detail=f"движения доехали по всем парам ({len(results)})",
+        facts=facts,
+    )
+
+
+def threshold_result(decision: AsOfDecision, thresholds: AsOfThresholds) -> CheckResult:
+    """Пороги свежести: блокирует **устаревание данных**, и только его.
+
+    Решение принимается **числом** — `as_of` старше порога предупреждения, — а не разбором текста
+    предупреждений. Это принципиально: `decide_as_of` выдаёт три разных сообщения, и лишь одно из них
+    означает отказ.
+
+    | Предупреждение | Что означает | Блокирует |
+    |---|---|---|
+    | `as_of отстаёт на …` | данные устарели сверх порога | **да** |
+    | `ОСТАТОЧНАЯ НЕСОГЛАСОВАННОСТЬ …` | источники грузятся разными батчами | нет |
+    | `as_of = утренний батч …` | суточная модель, принятая владельцем | нет |
+
+    Два последних — **раскрываемые факты**, а не нарушения. Конституция IX прямо говорит, что ноль
+    разрыва недостижим, пока источники грузятся разными батчами, и требует его печатать; суточная
+    модель принята осознанно и постоянно (`docs/roadmap.md`, «Цена согласованности»). Если считать их
+    отказом, захват не состоится **никогда**: замеры 2026-08-14 дают оба каждый день.
+
+    Порог **отказа** (не предупреждения) уже поднимает `StaleDataError` внутри `decide_as_of` — сюда
+    такой прогон не доходит вовсе.
+    """
+    if decision.as_of is None:
+        return CheckResult(
+            name="thresholds",
+            status="failed",
+            detail="as_of не определён (политика latest) — захват не описывает единый момент",
+            facts={"policy": decision.policy},
+        )
+    facts: dict[str, object] = {
+        "as_of": decision.as_of.isoformat(),
+        "as_of_source": decision.source,
+        "limiting_tables": list(decision.limiting_tables),
+        "max_gap_seconds": decision.max_gap_seconds,
+        "residual_gaps": [
+            {"source": g.table, "gap_seconds": g.gap_seconds, "load_mode": g.load_mode}
+            for g in decision.residual_gaps
+        ],
+        "warnings": list(decision.warnings),
+    }
+    lag_seconds = decision.lag_seconds or 0
+    warn_seconds = thresholds.warn_hours * 3600
+    facts["lag_seconds"] = lag_seconds
+    facts["warn_seconds"] = warn_seconds
+    if lag_seconds > warn_seconds:
+        return CheckResult(
+            name="thresholds",
+            status="failed",
+            detail=(
+                f"as_of отстаёт на {lag_seconds} с — больше порога предупреждения "
+                f"({thresholds.warn_hours} ч); версия объявляла бы момент, которому её содержимое "
+                "уже не соответствует"
+            ),
+            facts=facts,
+        )
+    return CheckResult(
+        name="thresholds",
+        status="passed",
+        detail=(
+            f"as_of={decision.as_of.isoformat()} ({decision.source}); "
+            f"максимальный остаточный разрыв: {decision.max_gap_seconds or 0} с"
+        ),
+        facts=facts,
+    )
+
+
+def verdict(
+    stability: CheckResult,
+    propagation: CheckResult,
+    thresholds: CheckResult,
+    decided_at: datetime,
+) -> ReadinessVerdict:
+    """Собрать вердикт. Успешные проверки сохраняются наравне с неуспешными.
+
+    «Проверка не проводилась» и «проверка прошла» обязаны различаться в аудите: иначе через месяц по
+    метаданным версии нельзя будет сказать, была ли завершённость доказана (принцип V).
+    """
+    result = ReadinessVerdict(
+        stability=stability, propagation=propagation, thresholds=thresholds, decided_at=decided_at
+    )
+    if result.overall == "failed":
+        logger.warning(
+            "Готовность BI: НЕ подтверждена — %s",
+            "; ".join(f"{c.name}: {c.detail}" for c in result.failures),
+        )
+    else:
+        logger.info("Готовность BI: подтверждена всеми тремя проверками")
+    return result
+
+
+def refresh_freshness(conn: pyodbc.Connection) -> tuple[object, ...]:
+    """Пересчитать свежесть после стабилизации — `as_of` считается по данным, а не по старой пробе."""
+    return snapshot(conn)
