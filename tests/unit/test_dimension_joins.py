@@ -28,17 +28,44 @@ from src.db.cutoff import as_of_clause
 
 _SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
+#: Все написания соединения — ОДНОЙ альтернацией на весь файл. Иначе неизбежна асимметрия: написание,
+#: известное `_JOIN_LINE`, но неизвестное `_BOUNDARY`, не опознаётся как граница и приклеивается к
+#: условию `ON` предыдущего соединения — его `AND` переводит `_is_pure_lookup` в `False`, и предыдущий
+#: лукап ТИХО выпадает из проверки. Симметричная дыра — написание, известное только `_BOUNDARY`.
+#:
+#: `INNER JOIN` добавлен на перезапуске гейта 2026-08-15 (конституция 1.5.0, принцип X): это
+#: общепринятое написание, оно встречается в комментариях самих модулей, а соединение с ним было
+#: невидимо ВСЕМ проверкам файла — мутация `LEFT JOIN` → `INNER JOIN` проходила зелёной, то есть
+#: проверка не падала на том же классе ошибки, ради которого написана. Остальные формы внесены сразу:
+#: закрывать слепые зоны сканера наполовину — значит оставить следующую на следующий гейт.
+_JOIN_FORM = (
+    r"(?:LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?JOIN|INNER\s+JOIN|CROSS\s+JOIN|JOIN"
+)
+
 # Начало следующей синтаксической конструкции — граница условия ON.
 _BOUNDARY = re.compile(
-    r"^\s*(LEFT\s+JOIN|JOIN|WHERE|GROUP|ORDER|SELECT|FROM|\)|--|UNION|HAVING)", re.IGNORECASE
+    rf"^\s*(?:{_JOIN_FORM}|CROSS\s+APPLY|OUTER\s+APPLY"
+    r"|WHERE|GROUP|ORDER|SELECT|FROM|\)|--|UNION|HAVING)",
+    re.IGNORECASE,
 )
 _JOIN_LINE = re.compile(
-    r"^(?P<indent>\s*)(?P<kind>LEFT\s+(?:OUTER\s+)?JOIN|JOIN)\s+"
+    rf"^(?P<indent>\s*)(?P<kind>{_JOIN_FORM})\s+"
     r"bigsoft5_bi_storage\.dbo\.\[(?P<table>[^\]]+)\]",
     re.IGNORECASE,
 )
 
+#: Виды соединения, о которых правила этого файла что-то знают. Всё остальное (`RIGHT`, `FULL`,
+#: `CROSS`) обязано остановить прогон, а не молча просочиться: `kind == "JOIN"` было бы для него ложно,
+#: сравнения с `"LEFT JOIN"` тоже нет — соединение стало бы невидимым ровно так же, как `INNER JOIN`.
+_KNOWN_KINDS = frozenset({"JOIN", "LEFT JOIN"})
+
 _DIMENSION_NAMES = frozenset(t.name for t in dimension_tables())
+
+
+def _normalize_kind(raw: str) -> str:
+    """Свести написание к виду соединения: `INNER`/`OUTER` — шум, не меняющий семантики."""
+    words = [w for w in raw.upper().split() if w not in {"INNER", "OUTER"}]
+    return " ".join(words)
 
 
 def _join_sites() -> list[tuple[pathlib.Path, int, str, str, str]]:
@@ -55,8 +82,7 @@ def _join_sites() -> list[tuple[pathlib.Path, int, str, str, str]]:
             while j < len(lines) and lines[j].strip() and not _BOUNDARY.match(lines[j]):
                 clause += " " + lines[j].strip()
                 j += 1
-            kind = " ".join(m.group("kind").upper().split())
-            sites.append((path, i + 1, m.group("table"), kind, clause))
+            sites.append((path, i + 1, m.group("table"), _normalize_kind(m.group("kind")), clause))
     return sites
 
 
@@ -66,31 +92,126 @@ def _is_pure_lookup(clause: str) -> bool:
 
 
 #: Соединения со справочником, оставленные `INNER` **сознательно**: предикат по этой же таблице стоит в
-#: `WHERE` и отбрасывает строку с `NULL`, поэтому `LEFT` там был бы обманом — он выглядел бы как
-#: гарантия «факт не исчезает из-за лукапа», не давая её (найдено на code-review 2026-08-14).
+#: `WHERE` (или прямо в `ON`) и отбрасывает строку с `NULL`, поэтому `LEFT` там был бы обманом — он
+#: выглядел бы как гарантия «факт не исчезает из-за лукапа», не давая её (найдено на code-review
+#: 2026-08-14).
 #:
 #: Список закрытый: любое НОВОЕ `INNER`-соединение со справочником обязано быть либо переведено в `LEFT`
 #: (если это лукап), либо добавлено сюда с обоснованием — молча появиться оно не может.
+#:
+#: **Ключ включает номер строки** — не «файл:таблица» (перезапуск гейта 2026-08-15, конституция 1.5.0,
+#: принцип X). Прежний ключ объявлял исключение сразу для ВСЕХ соединений с этой таблицей в этом файле:
+#: в `requests_src.py` их четыре, из них три — фильтры отбора, а четвёртое (строка 104) — настоящий
+#: лукап. Мутация `LEFT`→`INNER` на нём проходила зелёной, потому что попадала под чужое объявление, —
+#: то есть проверка не падала на ошибке, ради которой написана. Те же слепые зоны были в
+#: `corrections_src.py` и `balance_terms.py`, а `requests_src` участвует в числах B6/B9a.
+#: Плата за точность — правка номера при сдвиге строк; она осознанная: сдвиг обязан приводить человека
+#: к соединению и заставлять подтвердить, что исключение всё ещё относится именно к нему.
 DECLARED_POPULATION_FILTERS: dict[str, str] = {
-    "src/cli.py:Справочники.Номенклатура": "WHERE ном.ОсновнойМеталл = ? — отбор эталона",
-    "src/extract/balances.py:Справочники.Номенклатура": "WHERE ном.ОсновнойПоставщик = ?",
-    "src/extract/corrections.py:Справочники.Номенклатура": "WHERE ном.ОсновнойПоставщик = ?",
-    "src/extract/plans.py:Справочники.Номенклатура": "WHERE ном.ОсновнойМеталл = ?",
-    "src/extract/shish.py:Справочники.Организации": "WHERE org.ИНН IS NOT NULL AND org.ИНН <> '0…0'",
-    "src/extract/sources/corrections_src.py:Справочники.Номенклатура": (
+    "src/cli.py:87:Справочники.Номенклатура": "WHERE ном.ОсновнойМеталл = ? — отбор эталона",
+    "src/extract/balances.py:89:Справочники.Номенклатура": "WHERE ном.ОсновнойПоставщик = ?",
+    "src/extract/corrections.py:36:Справочники.Номенклатура": "WHERE ном.ОсновнойПоставщик = ?",
+    "src/extract/plans.py:41:Справочники.Номенклатура": "WHERE ном.ОсновнойМеталл = ?",
+    "src/extract/shish.py:69:Справочники.Организации": "WHERE org.ИНН IS NOT NULL AND org.ИНН <> '0…0'",
+    "src/extract/sources/corrections_src.py:46:Справочники.Номенклатура": (
         "WHERE n2.ОсновнойПоставщик IN (?, ?) — тот же фильтр, что в B3"
     ),
-    "src/extract/sources/balances_src.py:Справочники.Номенклатура": "ON n.ОсновнойПоставщик IN (?, ?)",
-    "src/extract/sources/requests_src.py:Справочники.Номенклатура": "ON n.ОсновнойПоставщик IN (?, ?)",
-    "src/reconcile/balance_terms.py:Справочники.Номенклатура": (
+    "src/extract/sources/balances_src.py:199:Справочники.Номенклатура": (
+        "ON n.ОсновнойПоставщик IN (?, ?)"
+    ),
+    "src/extract/sources/requests_src.py:51:Справочники.Номенклатура": (
+        "ON n.ОсновнойПоставщик IN (?, ?) — B3, CTE kor (корректировки заявок)"
+    ),
+    "src/extract/sources/requests_src.py:66:Справочники.Номенклатура": (
+        "ON n.ОсновнойПоставщик IN (?, ?) — B3, CTE zaya (строки заявок)"
+    ),
+    "src/extract/sources/requests_src.py:131:Справочники.Номенклатура": (
+        "ON nom.ОсновнойПоставщик IN (?, ?) — B4 ЗаяФакт / B5 ЗаяНеСогл, line-level"
+    ),
+    "src/reconcile/balance_terms.py:73:Справочники.Номенклатура": (
         "ON n.ОсновнойПоставщик IN (?, ?) — независимый член инварианта повторяет фильтр блока B6"
     ),
 }
 
 
-def _declaration_key(path: pathlib.Path, table: str) -> str:
+def _declaration_key(path: pathlib.Path, line: int, table: str) -> str:
+    """Ключ объявления — конкретное соединение, а не «где-то в этом файле с этой таблицей»."""
     relative = path.relative_to(_SRC.parent).as_posix()
-    return f"{relative}:{table}"
+    return f"{relative}:{line}:{table}"
+
+
+def test_scanner_recognises_only_the_join_forms_the_rules_cover() -> None:
+    """Незнакомый вид соединения обязан ронять прогон, а не проходить мимо правил.
+
+    Все проверки ниже сравнивают `kind` с `"JOIN"`; вид, которого нет в `_KNOWN_KINDS`, не совпал бы ни
+    с чем и стал бы невидимым — ровно так `INNER JOIN` и создал слепую зону. Появление `RIGHT`/`FULL`/
+    `CROSS JOIN` к таблице BI — повод принять решение о правиле, а не тихо его обойти.
+    """
+    kinds = {k for _, _, _, k, _ in _join_sites()}
+    assert kinds, "не найдено ни одного соединения — сканер сломан, все проверки были бы пустыми"
+    assert kinds <= _KNOWN_KINDS, f"виды соединений вне правил этого файла: {sorted(kinds - _KNOWN_KINDS)}"
+
+
+#: Предикат обоснования: обязан стоять сразу после `ON`/`WHERE`, а не «где-то в строке». Поиск первой
+#: попавшейся `\w+\.\w+` по всему тексту ловил бы прозу вроде «см. `requests_src.py`» и давал ложное
+#: срабатывание — обоснование обязано НАЧИНАТЬСЯ с предиката.
+_QUALIFIED_COLUMN = re.compile(r"^\s*(?:ON|WHERE)\s+(\w+)\.(\w+)", re.IGNORECASE)
+_JOIN_ALIAS = re.compile(r"\]\s+(?:AS\s+)?(\w+)\s+ON", re.IGNORECASE)
+
+
+def test_declaration_names_the_join_it_excuses() -> None:
+    """Обоснование обязано ссылаться на алиас ИМЕННО того соединения, которое оно оправдывает.
+
+    Ключ содержит номер строки, и при сдвиге строк человек правит его вручную. Без этой проверки запись
+    можно молча перенацелить на соседнее соединение, сохранив чужое обоснование, — и вернуться к тому
+    самому сценарию «настоящий лукап под чужим исключением», ради которого ключ и уточнялся. Здесь
+    правка номера становится самопроверяемой: указать не то соединение не получится.
+
+    Предел проверки измерен мутациями: перенацеливание объявления на **чистый лукап** краснеет (он не
+    попадает в `actual`, и обоснование не совпадает по алиасу), чужой алиас краснеет, отсутствующий в
+    коде предикат краснеет. Остаётся незамеченной перестановка двух объявлений с ОДИНАКОВЫМ алиасом и
+    одинаковым предикатом (`requests_src.py:51` и `:66`) — но она безвредна: оба соединения остаются
+    правильно объявленными, расходится только поясняющая часть текста, а не покрытие.
+    """
+    checked = 0
+    for path, line, table, kind, clause in _join_sites():
+        if table not in _DIMENSION_NAMES or kind != "JOIN":
+            continue
+        # Незадекларированное соединение — забота `test_population_filters_are_declared_not_accidental`;
+        # здесь оно дало бы третий шумный красный поверх двух осмысленных.
+        why = DECLARED_POPULATION_FILTERS.get(_declaration_key(path, line, table))
+        if why is None:
+            continue
+        alias_m = _JOIN_ALIAS.search(clause)
+        assert alias_m, f"{path}:{line}: у соединения нет алиаса — обоснование не к чему привязать"
+        alias = alias_m.group(1)
+
+        column_m = _QUALIFIED_COLUMN.search(why)
+        assert column_m, (
+            f"{path}:{line}: обоснование обязано начинаться с предиката «ON|WHERE алиас.Колонка»: {why}"
+        )
+        predicate = f"{column_m.group(1)}.{column_m.group(2)}"
+        assert column_m.group(1) == alias, (
+            f"{path}:{line}: обоснование говорит про «{predicate}», а соединение имеет алиас "
+            f"«{alias}» — запись объявлена не для этого соединения"
+        )
+
+        # Предикат обязан существовать: в `ON` — в самом условии, в `WHERE` — где-то в модуле.
+        haystack = (
+            clause if why.lstrip().upper().startswith("ON ") else path.read_text(encoding="utf-8")
+        )
+        assert predicate in haystack, (
+            f"{path}:{line}: предикат «{predicate}» из обоснования в коде не найден — "
+            "исключение пережило фильтр, ради которого было выдано"
+        )
+        checked += 1
+    assert checked == len(DECLARED_POPULATION_FILTERS), (
+        f"сверено {checked} объявлений из {len(DECLARED_POPULATION_FILTERS)} — проверка неполна"
+    )
+    assert all(why.strip() for why in DECLARED_POPULATION_FILTERS.values()), (
+        "исключение без письменного обоснования — это не решение, а умолчание: "
+        f"{sorted(k for k, v in DECLARED_POPULATION_FILTERS.items() if not v.strip())}"
+    )
 
 
 def test_registry_covers_every_joined_table() -> None:
@@ -112,7 +233,7 @@ def test_attribute_lookups_are_left_joins() -> None:
         if table in _DIMENSION_NAMES
         and kind == "JOIN"
         and _is_pure_lookup(clause)
-        and _declaration_key(path, table) not in DECLARED_POPULATION_FILTERS
+        and _declaration_key(path, line, table) not in DECLARED_POPULATION_FILTERS
     ]
     assert not violations, (
         "атрибутивные соединения выполнены как INNER JOIN (конституция 1.4.0): "
@@ -126,10 +247,13 @@ def test_population_filters_are_declared_not_accidental() -> None:
     Список закрытый в обе стороны: новое `INNER` без записи — падение (иначе лукап тихо вернулся бы к
     поведению «факт исчезает»), а запись без соответствующего соединения — тоже падение, иначе список
     зарастёт мёртвыми исключениями, и однажды под одно из них незаметно попадёт настоящий лукап.
+
+    Сверка идёт **по конкретному соединению** (файл:строка:таблица): ровно этот сценарий — «настоящий
+    лукап незаметно попал под чужое исключение» — и происходил, пока ключ был «файл:таблица».
     """
     actual = {
-        _declaration_key(path, table)
-        for path, _, table, kind, _ in _join_sites()
+        _declaration_key(path, line, table)
+        for path, line, table, kind, _ in _join_sites()
         if table in _DIMENSION_NAMES and kind == "JOIN"
     }
     declared = set(DECLARED_POPULATION_FILTERS)

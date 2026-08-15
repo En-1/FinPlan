@@ -14,6 +14,7 @@ import pytest
 
 from src.capture.model import CheckResult
 from src.capture.readiness import (
+    PROBE_WINDOW_HOURS,
     Probe,
     propagation_result,
     stability_probe,
@@ -261,3 +262,74 @@ def test_probe_window_is_fixed_for_the_whole_probe(monkeypatch: pytest.MonkeyPat
 
     assert len(seen) == 2, "должно быть ровно две пробы"
     assert seen[0] == seen[1] is not None, "обе пробы обязаны смотреть в одно и то же окно"
+
+
+class _ProbeRow:
+    """Строка ответа пробы: `MAX(AdmInserted)` и число строк в окне."""
+
+    def __init__(self, vintage: datetime, rows_recent: int) -> None:
+        self.vintage = vintage
+        self.rows_recent = rows_recent
+
+
+def test_take_probe_uses_the_window_boundary_it_was_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Граница окна доезжает до SQL **параметром**, одна и та же в обеих пробах.
+
+    Тест выше подменяет и `_window_start`, и сам `take_probe`, поэтому проверяет договорённость между
+    двумя моками, а не код: обе мутации проходили зелёными — (A1) `take_probe` игнорирует переданный
+    `window_start` и считает границу сам, (A3) граница считается в SQL как
+    `DATEADD(hour, -24, SYSDATETIME())`. Обе возвращают ровно тот дефект, ради которого параметр
+    вводился: подвижная граница уменьшает счётчики сама собой, и захват отклоняется каждый день.
+
+    Поэтому здесь работает **настоящий** `take_probe`, а подставлены только выходы за границу модуля —
+    `fetch_all`, `server_now`, `soft_delete_tables`. Часы **идут**: если бы граница считалась заново,
+    пробы получили бы разные значения, и это видно (конституция 1.5.0, принцип X).
+    """
+    queries: list[tuple[str, tuple[object, ...]]] = []
+    ticks = iter(NOW + timedelta(minutes=i) for i in range(10))
+
+    def fake_fetch_all(_conn: Any, query: str, params: tuple[object, ...] = ()) -> list[Any]:
+        queries.append((query, params))
+        return [_ProbeRow(NOW, 100)]
+
+    monkeypatch.setattr("src.capture.readiness.fetch_all", fake_fetch_all)
+    monkeypatch.setattr("src.capture.readiness.server_now", lambda _conn: next(ticks))
+    monkeypatch.setattr("src.capture.readiness.soft_delete_tables", lambda _conn: frozenset())
+
+    result = stability_probe(
+        object(), _settings(), sleep=lambda _s: None, tables=(TABLE,)  # type: ignore[arg-type]
+    )
+    assert result.status == "passed"
+
+    assert len(queries) == 2, f"ожидались две пробы по одной таблице, а было {len(queries)}"
+    starts = [params[0] for _, params in queries]
+    assert starts[0] == starts[1], (
+        f"пробы посмотрели в разные окна ({starts[0]} и {starts[1]}) — граница пересчитывается "
+        "внутри пробы, а не передаётся; счётчики уменьшались бы сами собой"
+    )
+    assert starts[0] == NOW - timedelta(hours=PROBE_WINDOW_HOURS), (
+        "граница обязана быть посчитана от серверного «сейчас» ПЕРВОГО обращения, а не от более "
+        "позднего момента"
+    )
+
+    for query, params in queries:
+        assert "SYSDATETIME" not in query.upper(), (
+            "граница окна вычисляется внутри запроса — значит, она подвижна между пробами: "
+            f"{query}"
+        )
+        assert "AdmInserted >= ?" in query, "окно обязано задаваться параметром запроса"
+        assert isinstance(params[0], datetime), "в запрос уходит момент, а не выражение сервера"
+
+
+def test_probe_window_covers_yesterdays_batch() -> None:
+    """Размер окна — содержательное решение, а не константа удобства (принцип X: «сдвинутый момент»).
+
+    Окно обязано перекрывать вчерашний батч: он шёл в 08:17…09:02, то есть примерно в те же часы, в
+    которые проба идёт сегодня. Окно короче суток отсекало бы его строки, счётчик падал бы сам собой, и
+    захват объявлял бы «батч не стабилизировался» по причине, к данным отношения не имеющей. Проверка
+    выше сравнивает границу с этой же константой и потому её изменение не заметила бы.
+    """
+    assert PROBE_WINDOW_HOURS == 24, (
+        "размер окна наблюдения меняется только вместе с обоснованием: оно обязано перекрывать "
+        "вчерашний батч (наблюдения 08:17 / 08:29 / 08:34 / 09:02)"
+    )

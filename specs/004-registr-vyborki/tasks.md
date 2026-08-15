@@ -177,6 +177,46 @@ US2 делает его полезным (отчёт перестаёт чита
 - [X] SC-001 равенство «регистр == живая BI» на одном `as_of` — 0 расхождений (прогон 2026-08-14, `as_of = 09:00:42`)
 - [X] SC-004 тест-регресс оси отсечки — зелёный
 - [X] SC-007 сверка по каналам сходится 8→8 (8 каналов, 0 строк без пары)
-- [X] `ruff` + `mypy --strict` + тесты — зелёные (292 юнит/контрактных, интеграционные на живой BI)
-- [ ] `/speckit-analyze` → `/speckit-verify` → `/speckit-review` → `formula-verifier` — PASS
-- [ ] строка этапа 2.5 в `docs/roadmap.md` → `done`
+- [X] `ruff` + `mypy --strict src` + тесты — зелёные (313 юнит/контрактных, интеграционные на живой BI)
+- [X] `/speckit-analyze` → `/speckit-verify` → `/speckit-review` → `formula-verifier` — PASS
+      (перезапуск 2026-08-15 после Phase 10: `verify` — PASS, `review` — готово к MR;
+      `formula-verifier` не перезапускался — правки только на стороне тестов, числа не двигались)
+- [X] строка этапа 2.5 в `docs/roadmap.md` → `done`
+
+---
+
+## Phase 10: Convergence
+
+Добор must-fix перезапуска `/speckit-verify` по принципу X конституции 1.5.0 («Проверка обязана
+уметь падать»). Все — на стороне тестов: продуктивный код не меняется, числа не двигаются.
+По каждой задаче обязательна **названная мутация**, на которой тест краснеет.
+
+Порядок задач — по важности (CRITICAL → HIGH), а не по номеру: T055 и T056 добавлены гейтами уже
+после T054 и относятся к тем же двум файлам. Номера строк в ссылках — на момент правки.
+
+- [X] T052 CRITICAL: закрыть вызов `assert_cutoff_order` в `capture_cmd` AST-проверкой присутствия
+      (`src/cli.py:693`, образец — `tests/unit/test_channels.py:120`); красная на мутациях «вызов →
+      `pass`», «гейт перенесён после `build_tab`», «вызов обёрнут в `if <ложь>`», «имя импортировано
+      из чужого модуля» per Constitution X + Constitution IX (partial)
+- [X] T053 CRITICAL: различать конкретное соединение в ключе `DECLARED_POPULATION_FILTERS`
+      (`tests/unit/test_dimension_joins.py:110`) — ключ `файл:строка:таблица`; красная на мутации
+      `LEFT`→`INNER` в `requests_src.py:104`, `corrections_src.py:51`, `balance_terms.py:142`
+      per FR-006 + Constitution X (partial)
+- [X] T055 CRITICAL: свести все написания соединения в одну альтернацию `_JOIN_FORM`
+      (`tests/unit/test_dimension_joins.py:41`), общую для `_JOIN_LINE` и `_BOUNDARY`, и требовать
+      `kind ∈ {JOIN, LEFT JOIN}` — иначе соединение невидимо всем проверкам файла и тот же дефект
+      FR-006 проходит зелёным; красная на мутациях `LEFT JOIN`→`INNER JOIN` в тех же трёх местах и
+      `LEFT`→`RIGHT JOIN` per FR-006 + Constitution X (contradicts, найдено на перезапуске гейта)
+- [X] T056 CRITICAL: закрыть список путей данных со стороны кода — вызывающие `build_tab` в
+      `src/cli.py` обязаны быть либо в `_GATED_COMMANDS`, либо в `_GATE_NOT_REQUIRED` с письменным
+      обоснованием (`tests/unit/test_cutoff_gate.py:168`); `capture_verify_cmd` внесён во второй
+      список (живая сторона читается на `as_of` уже принятой версии). Плюс привязка обоснований в
+      `DECLARED_POPULATION_FILTERS` к алиасу своего соединения. Красная на мутациях «новая команда с
+      `build_tab` без решения», «объявление перенацелено на чистый лукап», «чужой алиас в
+      обосновании» per Constitution X (missing, найдено на `/speckit-review`)
+- [X] T054 HIGH: доказать, что `take_probe` использует **переданную** границу окна
+      (`src/capture/readiness.py:90`) — юнит-тест на подставном `fetch_all` без подмены
+      `_window_start` и самого `take_probe`: в обе пробы уходит один и тот же `start`, в SQL нет
+      `SYSDATETIME()`; плюс отдельная проверка размера окна (`PROBE_WINDOW_HOURS == 24` —
+      «сдвинутый момент»), красная на мутациях A1, A3 и «окно 24 ч → 1 ч»
+      per FR-001/FR-002/FR-003 + Constitution X (missing)
