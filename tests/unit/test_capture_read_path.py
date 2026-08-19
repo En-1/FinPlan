@@ -256,7 +256,9 @@ def test_sentinel_warning_counts_by_the_sentinel_not_by_emptiness() -> None:
     assert EMPTY_GROUP_CODE == "00000"
 
     source = _REPO_PATH("src/capture/service.py").read_text(encoding="utf-8")
-    assert "r.analytic_group_code == EMPTY_GROUP_CODE" in source
+    assert "ungrouped = folded.empty_group_rows" in source, (
+        "предупреждение считает число заново вместо готового из fold — одно правило в двух местах"
+    )
     assert "sum(1 for r in rows if not r.analytic_group_code)" not in source, (
         "вернулось мёртвое условие: с сентинелом '00000' оно всегда даёт 0"
     )

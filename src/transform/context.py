@@ -94,6 +94,32 @@ class TransformContext:
         return self.channel_flags.get(bytes(node), ChannelFlags())
 
 
+
+def plan_attrs_sql(placeholders: str) -> str:
+    """Атрибутивный лукап плана: наименование вида плана. **Без отсечки** (конституция 1.4.0)."""
+    return (
+        "SELECT pl.Ссылка AS ref, vp.Наименование AS name "
+        "FROM bigsoft5_bi_storage.dbo.[Документы.План] pl "
+        "LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.КлассификаторВидовПланов] vp "
+        "ON vp.Ссылка = pl.ВидПлана "
+        f"WHERE pl.Ссылка IN ({placeholders})"
+    )
+
+
+def plan_shipping_end_sql(placeholders: str, as_of: datetime | None) -> str:
+    """Дата окончания отгрузки плана — источник `period`, поэтому **с отсечкой** по `as_of`.
+
+    Чистый сборщик, а не строка внутри цикла: различие «отсечён / не отсечён» видно только в тексте SQL,
+    и проверять его надо по выходу функции, а не поиском подстроки в исходнике (образец в проекте —
+    `extract/sources/plan_balances_src.build_b9a_sql`).
+    """
+    return (
+        "SELECT pl.Ссылка AS ref, pl.ДатаОкончанияОтгрузки AS shipping_end "
+        "FROM bigsoft5_bi_storage.dbo.[Документы.План] pl "
+        f"WHERE pl.Ссылка IN ({placeholders})" + as_of_clause(as_of, "pl")
+    )
+
+
 def load_context(
     conn: pyodbc.Connection, rows: list[TabRow], as_of: datetime | None = None
 ) -> TransformContext:
@@ -123,24 +149,28 @@ def load_context(
     warehouse_names = _names(conn, "Справочники.Склады", sender_refs)
     analytic_group_names = _names(conn, "Справочники.АналитическиеГруппы", ag_refs)
 
-    # ВидПлана-наименование и дата окончания отгрузки по плану — одним запросом: обе величины лежат в
-    # `Документы.План`, и разносить их на два обращения значило бы платить лишним round-trip за ничто.
+    # ВидПлана-наименование и дата окончания отгрузки читаются РАЗНЫМИ запросами, хотя обе величины лежат
+    # в `Документы.План`. Причина — разное отношение к отсечке, а не небрежность:
+    #
+    # * `vp.Наименование` — атрибутивный лукап, и он **не отсекается** (конституция 1.4.0: атрибутивные
+    #   join'ы выполняются без отсечки и только как `LEFT`; значения включаются текущими и учитываются в
+    #   полосе неопределённости);
+    # * `ДатаОкончанияОтгрузки` — источник `period`, то есть **измерения строки захвата**, и отсекается,
+    #   иначе правка даты после `as_of` меняла бы период уже зафиксированной версии.
+    #
+    # Одним запросом это не сделать: `WHERE … AND pl.AdmInserted < …` отсекает строку целиком, поэтому у
+    # плана, созданного после `as_of`, пропало бы и наименование вида плана — а с ним признак «Ручник» в
+    # `detail`. Лишний round-trip дешевле молчаливой потери измерения (найдено на code-review).
     plan_vidplana_names: dict[bytes, str] = {}
     plan_shipping_end: dict[bytes, date] = {}
     clean_plans = [r for r in plan_refs if r]
     for i in range(0, len(clean_plans), _BATCH):
         chunk = clean_plans[i : i + _BATCH]
         ph = ", ".join("?" for _ in chunk)
-        q = (
-            "SELECT pl.Ссылка AS ref, vp.Наименование AS name, "
-            "pl.ДатаОкончанияОтгрузки AS shipping_end "
-            "FROM bigsoft5_bi_storage.dbo.[Документы.План] pl "
-            "LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.КлассификаторВидовПланов] vp ON vp.Ссылка = pl.ВидПлана "
-            f"WHERE pl.Ссылка IN ({ph})" + as_of_clause(as_of, "pl")
-        )
-        for row in fetch_all(conn, q, tuple(chunk)):
+        for row in fetch_all(conn, plan_attrs_sql(ph), tuple(chunk)):
             if row.name is not None:
                 plan_vidplana_names[bytes(row.ref)] = row.name
+        for row in fetch_all(conn, plan_shipping_end_sql(ph, as_of), tuple(chunk)):
             shipping_end = row.shipping_end
             if shipping_end is not None:
                 # Отдаём как есть, включая «нулевую» дату 1С: отсеивает её правило периода

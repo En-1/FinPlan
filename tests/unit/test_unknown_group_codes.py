@@ -89,5 +89,9 @@ def test_empty_code_is_not_an_unresolved_code() -> None:
         "фильтр пустого кода не должен глушить настоящие незнакомые коды"
     )
     assert unresolved_group_codes(set(), REGISTER) == {}
+
+    # А вот в СТРОКАХ захвата пустого кода быть уже не может: отсутствие группы обозначается сентинелом
+    # `'00000'` в обеих колонках, и пустоту ловит INV-10 (введён 2026-08-19). Прежняя редакция теста
+    # утверждала обратное и тем закрепляла поведение, отменённое решением владельца.
     rows = [summary_row(analytic_group_code="", analytic_group_name="", qty_pcs=Decimal("1.000"))]
-    assert check_rows(rows, "summary") == []
+    assert "INV-10" in [v.code for v in check_rows(rows, "summary")]

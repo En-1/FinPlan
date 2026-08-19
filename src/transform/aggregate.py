@@ -69,11 +69,6 @@ def as_date(v: date | datetime | None) -> date | None:
     return v
 
 
-#: Прежние приватные имена: публичными они стали, когда правило `period` захвата начало переиспользовать
-#: ту же ось (контракт §4.1). Псевдонимы сохранены, чтобы не переписывать вызовы внутри модуля.
-_month_start = month_start
-_as_date = as_date
-
 
 def aggregate(rows: list[TabRow], ctx: TransformContext) -> list[AggRow]:
     acc: dict[tuple[object, ...], AggRow] = {}
@@ -85,7 +80,7 @@ def aggregate(rows: list[TabRow], ctx: TransformContext) -> list[AggRow]:
         birom = compute_birom(r, channel, ctx)
         vdd = "Д" if (r.contract_type_ref is not None and bytes(r.contract_type_ref) == CONTRACT_TYPE_WITH_TOLLER) else "0"
         pole3 = r.cw_field3_ref if (r.source in _POLE3_SOURCES and channel in _POLE3_CHANNELS) else None
-        act_month = _month_start(_as_date(r.actuality_date))
+        act_month = month_start(as_date(r.actuality_date))
         reserve = r.reserve or Decimal(0)
 
         key = (

@@ -18,12 +18,14 @@ BI раньше, чем в справочнике фин-плана; без пр
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import pyodbc
 
-from src.capture.model import EMPTY_GROUP_CODE
+from src.capture.model import EMPTY_GROUP_CODE, EMPTY_REF
 from src.db.connection import fetch_all
+from src.models.tab_row import TabRow
 from src.models.errors import CaptureInvalidError
 
 logger = logging.getLogger("finplan")
@@ -56,6 +58,19 @@ class UnknownAnalyticGroupError(CaptureInvalidError):
     """
 
 
+def is_resolved_group(code: str, name: str) -> bool:
+    """Группа считается разрешённой только если у неё есть И код, И наименование.
+
+    Обе колонки регистра `NOT NULL`, и сервис отклоняет пустое значение у **всех** строк. Группа,
+    у которой в BI пусто одно из двух, поэтому не разрешает строку: она получит сентинел `'00000'` в
+    обеих колонках — «значения нет» сказано тем же способом, что и в остальных случаях.
+
+    Чистый предикат, а не условие внутри `load_bi_groups`: та функция требует живого соединения, и
+    правило отбраковки иначе не проверить числами (мутация «принимать неполную группу» выживала).
+    """
+    return bool(code) and bool(name)
+
+
 def load_bi_groups(conn: pyodbc.Connection, refs: set[bytes]) -> dict[bytes, AnalyticGroup]:
     """Ссылка группы → её код и наименование (батчами, как остальные лукапы контекста)."""
     clean = [r for r in refs if r]
@@ -64,11 +79,23 @@ def load_bi_groups(conn: pyodbc.Connection, refs: set[bytes]) -> dict[bytes, Ana
         chunk = clean[i : i + _BATCH]
         ph = ", ".join("?" for _ in chunk)
         for row in fetch_all(conn, _BI_GROUPS_SQL.format(ph=ph), tuple(chunk)):
-            if row.code is None:
+            code = "" if row.code is None else str(row.code).strip()
+            name = (row.name or "").strip()
+            if not is_resolved_group(code, name):
+                # Группа с пустым кодом ИЛИ пустым наименованием считается неразрешённой: строка получит
+                # сентинел в обеих колонках (`'00000'`), а не уедет с пустой ячейкой.
+                #
+                # Иначе `422 row_invalid` пришёл бы от сервиса — за минуты до конца прогона и без
+                # разбивки по источникам, то есть ровно тот поздний отказ, против которого написан
+                # INV-9 для `period`. Сентинел здесь честнее пустоты: значение отсутствует, и мы это
+                # говорим тем же способом, что и в остальных случаях (найдено на code-review).
+                logger.warning(
+                    "Группа %s разрешена в BI неполно (код=%r, наименование=%r) — строка получит "
+                    "сентинел '%s' в обеих колонках",
+                    bytes(row.ref).hex(), code, name, EMPTY_GROUP_CODE,
+                )
                 continue
-            result[bytes(row.ref)] = AnalyticGroup(
-                code=str(row.code).strip(), name=(row.name or "").strip()
-            )
+            result[bytes(row.ref)] = AnalyticGroup(code=code, name=name)
     logger.info("Аналитические группы из BI: %d из %d ссылок", len(result), len(clean))
     return result
 
@@ -82,7 +109,7 @@ def load_register_groups(conn: pyodbc.Connection) -> dict[str, tuple[str, bool]]
 
 
 def unresolved_group_refs(
-    rows: list[object], groups: dict[bytes, AnalyticGroup]
+    rows: Sequence[TabRow], groups: dict[bytes, AnalyticGroup]
 ) -> int:
     """Сколько строк несут ссылку группы, которую **не удалось разрешить** в BI.
 
@@ -97,13 +124,12 @@ def unresolved_group_refs(
 
     Чистая функция, а не выражение внутри `build_capture`: поведение так проверяется числами, а не
     текстом исходника (найдено гейтом `verifier` — мутации «пустая ссылка = разрыв» и «счётчик занулён»
-    проходили зелёными).
+    проходили зелёными). Тип — `TabRow`, а не `object` с `getattr`: при переименовании атрибута
+    `getattr` молча дал бы ноль неразрешённых ссылок, и `mypy --strict` этого не увидел бы.
     """
-    from src.capture.model import EMPTY_REF
-
     total = 0
     for row in rows:
-        ref = getattr(row, "analytic_group_ref", None)
+        ref = row.analytic_group_ref
         if not ref:
             continue
         as_bytes = bytes(ref)

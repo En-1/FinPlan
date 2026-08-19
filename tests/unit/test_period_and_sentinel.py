@@ -292,12 +292,34 @@ def test_a_genuinely_new_group_is_still_reported_next_to_the_sentinel() -> None:
 
 
 def test_sentinel_rows_do_not_violate_any_invariant() -> None:
+    """Сентинел в ОБЕИХ колонках инварианты проходит — это штатная конвенция, а не дефект."""
     from tests.contract.test_publish_payload import summary_row
 
     row = summary_row(
-        period=date(2026, 5, 1), analytic_group_code=EMPTY_GROUP_CODE, analytic_group_name=""
+        period=date(2026, 5, 1),
+        analytic_group_code=EMPTY_GROUP_CODE,
+        analytic_group_name=EMPTY_GROUP_NAME,
     )
     assert check_rows([row], "summary") == []
+
+
+def test_empty_group_columns_are_rejected_by_inv_10() -> None:
+    """Пустота в колонках группы — дефект проводки: отсутствие обозначается сентинелом, а не пустотой.
+
+    Сервис отклоняет пустое значение у ВСЕХ строк, поэтому без своего инварианта отказ пришёл бы `422`
+    за минуты до конца прогона и без разбивки по источникам — то же, от чего INV-9 защищает `period`.
+    """
+    from tests.contract.test_publish_payload import summary_row
+
+    no_code = summary_row(period=date(2026, 5, 1), analytic_group_code="")
+    assert "INV-10" in [v.code for v in check_rows([no_code], "summary")]
+
+    no_name = summary_row(period=date(2026, 5, 1), analytic_group_name="")
+    assert "INV-10" in [v.code for v in check_rows([no_name], "summary")]
+
+    # В диагностике назван источник — иначе на 144 тыс. строк непонятно, где искать.
+    violations = check_rows([no_name], "summary")
+    assert "ФактПлан" in str(violations[0])
 
 
 # --- счётчики в метаданных ----------------------------------------------------------------------
@@ -359,3 +381,94 @@ def test_period_from_plan_counter_is_also_in_capture_rows() -> None:
     assert len(folded.rows) == 1
     assert folded.period_from_plan_rows == 1
     assert folded.period_from_plan_rows <= len(folded.rows)
+
+
+# --- лукапы плана: атрибутивный без отсечки, датный с отсечкой -----------------------------------
+
+
+def test_attribute_lookup_of_the_plan_is_not_cut_off() -> None:
+    """Наименование вида плана — атрибутивный лукап, и он не отсекается (конституция 1.4.0).
+
+    Отсекать его вместе с датой нельзя: `WHERE … AND pl.AdmInserted < …` убирает строку целиком, и у
+    плана, созданного после `as_of`, пропало бы наименование вида плана — а с ним признак «Ручник» в
+    `detail`. Проверяется по выходу чистого сборщика, а не поиском подстроки в исходнике.
+    """
+    from src.transform.context import plan_attrs_sql
+
+    sql = plan_attrs_sql("?, ?")
+    assert "vp.Наименование" in sql
+    assert "AdmInserted" not in sql, "атрибутивный лукап отсекается — потеряется вид плана"
+
+
+def test_shipping_end_lookup_is_cut_off_by_as_of() -> None:
+    """`ДатаОкончанияОтгрузки` — источник `period`, то есть измерение строки: отсечка обязательна.
+
+    Без неё правка даты после `as_of` меняла бы период уже зафиксированной версии, а с ним отпечаток и
+    ключ идемпотентности: повторная публикация того же момента получила бы `409` навсегда.
+    """
+    from datetime import datetime as _dt
+
+    from src.transform.context import plan_shipping_end_sql
+
+    cut = plan_shipping_end_sql("?, ?", _dt(2026, 8, 19, 8, 57, 38))
+    assert "ДатаОкончанияОтгрузки" in cut
+    assert "AdmInserted" in cut, "лукап даты отгрузки не отсечён — период перестал быть воспроизводимым"
+
+    # Без момента отсечки нет — так работают прочие вызывающие `load_context`.
+    assert "AdmInserted" not in plan_shipping_end_sql("?, ?", None)
+
+
+def test_the_two_plan_lookups_are_separate_queries() -> None:
+    """Разделение — суть правки: одна выборка не может быть одновременно отсечённой и неотсечённой."""
+    from datetime import datetime as _dt
+
+    from src.transform.context import plan_attrs_sql, plan_shipping_end_sql
+
+    attrs = plan_attrs_sql("?")
+    dates = plan_shipping_end_sql("?", _dt(2026, 8, 19, 8, 57, 38))
+    assert "ДатаОкончанияОтгрузки" not in attrs
+    assert "vp.Наименование" not in dates
+
+
+def test_a_group_resolved_only_partially_in_bi_is_not_resolved() -> None:
+    """Группа с пустым кодом ИЛИ пустым наименованием не разрешает строку — она получит сентинел.
+
+    Обе колонки регистра `NOT NULL`, и сервис отклоняет пустое значение у всех строк: принять такую
+    группу значило бы получить `422` за минуты до конца прогона. Мутация «принимать неполную группу»
+    выживала, пока правило было условием внутри функции, требующей БД (найдено на code-review).
+    """
+    from src.capture.analytic_groups import is_resolved_group
+
+    assert is_resolved_group("00002", "Массовка") is True
+    assert is_resolved_group("", "Массовка") is False
+    assert is_resolved_group("00002", "") is False
+    assert is_resolved_group("", "") is False
+
+
+def test_load_bi_groups_actually_applies_the_predicate() -> None:
+    """Проводка: корректный предикат, который не вызывают, — мёртвый код.
+
+    Мутация «не вызывать `is_resolved_group`» выживала: числа предиката проверены отдельно, а его
+    подключение — нет. `load_bi_groups` требует соединения, поэтому проверяется по исходнику.
+    """
+    import ast
+    import pathlib as _pathlib
+
+    tree = ast.parse(
+        (_pathlib.Path(__file__).resolve().parents[2] / "src/capture/analytic_groups.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    func = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "load_bi_groups"
+    )
+    called = [
+        node
+        for node in ast.walk(func)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "is_resolved_group"
+    ]
+    assert called, "is_resolved_group не вызывается из load_bi_groups — отбраковка мертва"

@@ -225,7 +225,7 @@ def build_capture(
     # «Ссылка группы есть, но не разрешилась в BI» — ОТДЕЛЬНЫЙ сигнал, а не часть `empty_group_rows`:
     # лечится он синхронизацией BI, а не мастер-данными в 1С. Счёт — по строкам `#таб` ДО фильтров
     # свёртки, это сказано в сообщении, чтобы число не сравнивали с `row_count`.
-    unresolved_refs = unresolved_group_refs(list(tab), groups)
+    unresolved_refs = unresolved_group_refs(tab, groups)
     if unresolved_refs:
         logger.warning(
             "Ссылок аналитических групп, не разрешённых в BI: %d строк #таб (до фильтров свёртки) — "
@@ -234,7 +234,9 @@ def build_capture(
             unresolved_refs, EMPTY_GROUP_CODE,
         )
 
-    ungrouped = sum(1 for r in rows if r.analytic_group_code == EMPTY_GROUP_CODE)
+    # Берём уже посчитанное `fold`, а не считаем второй раз: одно правило в двух местах — это два
+    # места, где его можно забыть (тот же довод, что и у исключения сентинела внутри проверки).
+    ungrouped = folded.empty_group_rows
     if ungrouped:
         logger.warning(
             "Строк с сентинелом группы '%s': %d из %d — на этапе 3 их не с чем сопоставить в выходе; "

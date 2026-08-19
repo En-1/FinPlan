@@ -38,7 +38,7 @@ def _sample(values: set[str] | list[str], limit: int = 10) -> str:
 
 
 def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
-    """INV-1, INV-3, INV-4, INV-6, INV-9 — инварианты состава строк (INV-2 снят, см. ниже)."""
+    """INV-1, INV-3, INV-4, INV-6, INV-9, INV-10 — инварианты состава строк (INV-2 снят, см. ниже)."""
     violations: list[Violation] = []
 
     bad_channels = {r.channel for r in rows if r.channel not in REPORT_CHANNELS}
@@ -59,12 +59,10 @@ def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
     # корректный захват за отставание чужого справочника. Обязательным сопоставление остаётся на
     # записи выхода (этап 3), и отказ живёт там.
 
-    # Пустой код группы («группа не определена в источнике») версию не отклоняет и в
-    # `unknown_group_codes` НЕ попадает — заводить в справочнике нечего
-    # (`analytic_groups.unresolved_group_codes`). Его масштаб виден в замерах
-    # (`docs/data-freshness.md`: 41 строка из 898), а не отдельной позицией метаданных: прежняя
-    # редакция этого комментария утверждала обратное и вдобавок стояла над проверкой источников,
-    # к которой не относится (найдено на финальном `verifier`).
+    # Отсутствие группы версию не отклоняет: строка получает сентинел `'00000'` в обеих колонках
+    # (контракт §4.4). В `unknown_group_codes` сентинел не попадает — заводить в справочнике нечего, —
+    # а его масштаб виден отдельной позицией метаданных: `CaptureMeta.empty_group_rows`
+    # (на версии 35 — 29 строк из 729).
 
     bad_sources = {r.source_code for r in rows if r.source_code not in CAPTURE_SOURCES}
     if bad_sources:
@@ -104,6 +102,28 @@ def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
                 f"у {len(missing_period)} строк не разрешился плановый период ни одним уровнем правила "
                 f"§4.1 (по источникам: {', '.join(f'{k}={v}' for k, v in sorted(by_source.items()))}). "
                 "Ни своя дата блока, ни ДатаАктуальности заявки, ни ДатаОкончанияОтгрузки плана",
+            )
+        )
+
+    # INV-10 (введён 2026-08-19). Обе колонки группы объявлены `NOT NULL`, и сервис отклоняет пустое
+    # значение у ВСЕХ строк, не только у сентинельных. Проверяем сами — по той же причине, что и INV-9:
+    # иначе `422 row_invalid` придёт от сервиса за минуты до конца прогона и без разбивки по источникам.
+    # Пустым здесь остаться нечему: отсутствие группы даёт сентинел `'00000'` в обеих колонках, а группа,
+    # разрешённая в BI неполно, считается неразрешённой (`load_bi_groups`). Пустое значение поэтому
+    # означает дефект проводки, а не свойство данных (найдено на code-review).
+    empty_group_fields: list[str] = []
+    for row in rows:
+        if not row.analytic_group_code:
+            empty_group_fields.append(f"{row.source_code}: пустой analytic_group_code")
+        if not row.analytic_group_name:
+            empty_group_fields.append(f"{row.source_code}: пустое analytic_group_name")
+    if empty_group_fields:
+        violations.append(
+            Violation(
+                "INV-10",
+                f"у {len(empty_group_fields)} строк пусты колонки группы: "
+                f"{_sample(empty_group_fields)}. Отсутствие группы обозначается сентинелом "
+                f"'00000' в обеих колонках (контракт §4.4), а не пустотой",
             )
         )
 
