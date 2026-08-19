@@ -8,8 +8,9 @@
 
 * убрать третий уровень правила `period` — строки без заявки потеряют период;
 * включить сентинел в проверку «незнакомый код группы» — список перестанет быть сигналом;
-* заполнить `analytic_group_name` текстом вместо пустой строки — сверка с эталоном даст ложное
-  расхождение в каждой такой строке;
+* заполнить `analytic_group_name` читаемой подписью («Без группы») или оставить пустым — первое
+  расходится с решением владельца, второе отклоняется сервисом (`422` у всех строк, не только
+  сентинельных);
 * взять для периода дату прогона вместо `ДатаАктуальности` — сломается свойство «повтор захвата даёт тот
   же `period`», ради которого вариант «текущий месяц» и был отклонён.
 """
@@ -24,12 +25,12 @@ from src.capture.grains import fold, resolve_period
 from src.capture.model import EMPTY_GROUP_CODE, EMPTY_GROUP_NAME
 from src.capture.validate import check_rows
 from src.models.tab_row import TabRow
-from src.transform.context import ChannelFlags, TransformContext
+from src.transform.context import TransformContext
 
 PLAN_REF = b"\x0a" * 16
 OTHER_PLAN = b"\x0b" * 16
 GROUP_REF = b"\x02" * 16
-GROUP_REF2 = b"" * 16
+GROUP_REF2 = b"\x05" * 16
 GROUPS = {
     GROUP_REF: AnalyticGroup(code="00002", name="Массовка"),
     GROUP_REF2: AnalyticGroup(code="00005", name="Цепи"),
@@ -84,6 +85,16 @@ def tab_row(
 def test_first_level_own_expression_wins() -> None:
     """Свою дату блока правило не трогает: оно закрывает пропуски, а не переводит блоки на одну ось."""
     row = tab_row(period=date(2026, 5, 1), actuality=datetime(2026, 7, 15))
+    assert resolve_period(row, ctx()) == (date(2026, 5, 1), False)
+
+
+def test_first_level_is_normalised_to_the_month_start() -> None:
+    """Колонка описана как плановый период-**месяц**: дата середины месяца в ней означала бы другое поле.
+
+    Блоки, считающие дату сами, и так дают начало месяца — нормализация страхует от источника, который
+    однажды отдаст день. Красная на мутации «уровень 1 без `real_month_start`».
+    """
+    row = tab_row(source="ФактПлан", period=date(2026, 5, 17))
     assert resolve_period(row, ctx()) == (date(2026, 5, 1), False)
 
 
@@ -186,21 +197,67 @@ def test_invariant_rejects_a_row_whose_period_never_resolved() -> None:
     assert "ФактПлан" in str(violations[0]), "в диагностике нет разбивки по источникам"
 
 
+def test_the_plan_lookup_is_cut_off_by_as_of() -> None:
+    """Третий уровень выводит ИЗМЕРЕНИЕ строки, поэтому шапка плана обязана читаться на `as_of`.
+
+    Без отсечки правка `ДатаОкончанияОтгрузки` после `as_of` меняла бы `period` уже зафиксированной
+    версии, а с ним отпечаток и ключ идемпотентности: повторная публикация того же момента получила бы
+    `409` навсегда. Остальные лукапы контекста — атрибутивные и не отсекаются сознательно
+    (конституция 1.4.0), поэтому проверяется именно этот запрос.
+
+    Проверка по исходнику: запрос требует живого соединения, а различие «отсечён / не отсечён» видно
+    только в тексте SQL. Красная на мутации «убрать `as_of_clause` из лукапа плана».
+    """
+    import pathlib as _pathlib
+
+    source = (_pathlib.Path(__file__).resolve().parents[2] / "src/transform/context.py").read_text(
+        encoding="utf-8"
+    )
+    plan_query_at = source.index("pl.ДатаОкончанияОтгрузки AS shipping_end")
+    tail = source[plan_query_at : plan_query_at + 700]
+    assert 'as_of_clause(as_of, "pl")' in tail, (
+        "лукап даты окончания отгрузки читается без отсечки по as_of — период перестал быть "
+        "воспроизводимым"
+    )
+
+
+def test_load_context_accepts_as_of() -> None:
+    """Момент обязан доезжать до контекста: без параметра отсечку применить нечем."""
+    import inspect
+
+    from src.transform.context import load_context
+
+    assert "as_of" in inspect.signature(load_context).parameters
+
+
 # --- сентинел группы ----------------------------------------------------------------------------
 
 
-def test_row_without_a_group_gets_the_sentinel_and_an_empty_name() -> None:
-    """Код `'00000'`, наименование — ПУСТАЯ строка (в эталоне ячейка пуста).
+def test_row_without_a_group_gets_the_sentinel_in_both_columns() -> None:
+    """Код `'00000'` И наименование `'00000'` (контракт §4.4, уточнено 2026-08-18 по замеру сервиса).
 
-    Красная на мутации «заполнить наименование текстом»: читаемая подпись вроде «Без группы» разошлась
-    бы с документом и дала бы ложное расхождение в каждой такой строке.
+    Прежняя редакция требовала **пустого** наименования ради сверки колонка-в-колонку с эталоном. Замер
+    это обоснование снял: сервис отклоняет пустое наименование у **всех** строк, а не только у
+    сентинельных, — значит равенство с пустой ячейкой эталона недостижимо при любом значении. Из непустых
+    выбран `'00000'`: повторяет сентинел кода, читается как заглушка и не столкнётся с реальным
+    наименованием.
+
+    Красная на мутации «читаемая подпись вместо сентинела» («Без группы») и на «вернуть пустую строку»:
+    первое разошлось бы с решением, второе снова упёрлось бы в `422`.
     """
     folded = fold(
         [tab_row(source="ФактПлан", period=date(2026, 5, 1), group_ref=None)], ctx(), GROUPS, "summary"
     )
     assert len(folded.rows) == 1
     assert folded.rows[0].analytic_group_code == EMPTY_GROUP_CODE == "00000"
-    assert folded.rows[0].analytic_group_name == EMPTY_GROUP_NAME == ""
+    assert folded.rows[0].analytic_group_name == EMPTY_GROUP_NAME == "00000"
+
+
+def test_sentinel_name_is_not_empty_and_not_a_readable_caption() -> None:
+    """Обе отвергнутые альтернативы названы прямо: пусто — `422`, «Без группы» — не решение владельца."""
+    assert EMPTY_GROUP_NAME, "пустое наименование сервис отклоняет у всех строк (замер 2026-08-18)"
+    assert EMPTY_GROUP_NAME == EMPTY_GROUP_CODE, "единое «все нули» для пустоты (§4.4)"
+    assert not EMPTY_GROUP_NAME.strip("0 "), "заглушка не должна быть читаемой подписью"
 
 
 def test_sentinel_keeps_the_five_digit_format() -> None:
@@ -302,8 +359,3 @@ def test_period_from_plan_counter_is_also_in_capture_rows() -> None:
     assert len(folded.rows) == 1
     assert folded.period_from_plan_rows == 1
     assert folded.period_from_plan_rows <= len(folded.rows)
-
-
-def test_channel_flags_import_is_used() -> None:
-    """Служебная проверка фикстуры: `ChannelFlags` импортирован для типизации контекста."""
-    assert ChannelFlags().__class__ is ChannelFlags

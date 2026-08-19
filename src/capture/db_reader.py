@@ -118,8 +118,18 @@ def _check_result(name: str, data: dict[str, Any] | None) -> CheckResult:
     return CheckResult(name=name, status=data.get("status", "failed"), detail=str(data.get("detail", "")))
 
 
-def _unknown_codes_of(row: pyodbc.Row) -> dict[str, str]:
-    """`unknown_group_codes` версии: наш словарь «код → причина» либо плоский список сервиса."""
+def _unknown_codes_of(row: pyodbc.Row, diagnostics: dict[str, Any]) -> dict[str, str]:
+    """`unknown_group_codes` версии: наш словарь «код → причина», иначе плоский список сервиса.
+
+    Порядок важен. Наш вердикт с причинами (`missing` / `inactive`) публикация кладёт в
+    `source_diagnostics.unresolved_group_codes`, а колонка таблицы несёт плоский список **сервиса**, без
+    причины. Читать сначала колонку значило бы терять различие ровно там, где по нему и решают: завести
+    код в справочнике или активировать существующий (найдено на code-review).
+    """
+    ours = diagnostics.get("unresolved_group_codes")
+    if isinstance(ours, dict) and ours:
+        return {str(k): str(v) for k, v in ours.items()}
+
     raw = getattr(row, "unknown_group_codes", None)
     if not raw:
         return {}
@@ -200,7 +210,7 @@ def _meta_from_row(row: pyodbc.Row) -> CaptureMeta:
         created_at=row.loaded_at,
         created_by=row.loaded_by,
         tool_version=str(diagnostics.get("tool_version") or "unknown"),
-        unknown_group_codes=_unknown_codes_of(row),
+        unknown_group_codes=_unknown_codes_of(row, diagnostics),
         empty_group_rows=int(diagnostics.get("empty_group_rows") or 0),
         period_from_plan_rows=int(diagnostics.get("period_from_plan_rows") or 0),
     )

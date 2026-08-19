@@ -56,16 +56,19 @@ logger = logging.getLogger("finplan")
 _MIN_REAL_YEAR = 1900
 
 
+def is_real_date(value: date | datetime | None) -> bool:
+    """Значение — настоящая дата, а не «нулевая» заглушка 1С."""
+    as_day = as_date(value)
+    return as_day is not None and as_day.year >= _MIN_REAL_YEAR
+
+
 def real_month_start(value: date | datetime | None) -> date | None:
     """Начало месяца, если значение — настоящая дата; иначе `None`.
 
     Единая точка для всех уровней правила `period`: фильтр, стоящий только на одном из них, — ровно тот
-    случай, когда одно правило получает два поведения.
+    случай, когда одно правило получает два поведения. Ровно это и было дефектом первой редакции.
     """
-    as_day = as_date(value)
-    if as_day is None or as_day.year < _MIN_REAL_YEAR:
-        return None
-    return month_start(as_day)
+    return month_start(as_date(value)) if is_real_date(value) else None
 
 
 def resolve_period(
@@ -105,8 +108,12 @@ def resolve_period(
     строки, чей период выведен из плана, а не из заявки, иначе исчезли бы из вида (замер: 10 из 220 у
     `ФактБрак`, 5 из 91 у `ОстатокПланов`).
     """
-    if row.period is not None and row.period.year >= _MIN_REAL_YEAR:
-        return (row.period, False)
+    if is_real_date(row.period):
+        # Уровень 1 нормализуется к началу месяца тем же `real_month_start`, что и остальные: колонка
+        # описана как плановый период-**месяц**, и дата середины месяца в ней означала бы другое поле.
+        # Блоки, считающие дату сами, и так дают начало месяца — нормализация здесь страхует от
+        # источника, который однажды отдаст день (найдено на code-review).
+        return (real_month_start(row.period), False)
 
     from_request = real_month_start(row.actuality_date)
     if from_request is not None:

@@ -137,12 +137,18 @@ def test_every_row_has_a_resolved_period(capture) -> None:  # type: ignore[no-un
     assert not [r for r in capture.rows if r.period is not None and r.period.year < 1900]
 
 
-def test_sentinel_rows_carry_an_empty_name(capture) -> None:  # type: ignore[no-untyped-def]
-    """§4.4: при сентинеле наименование — пустая строка, чтобы сверка с эталоном сошлась."""
+def test_sentinel_rows_carry_the_sentinel_name(capture) -> None:  # type: ignore[no-untyped-def]
+    """§4.4 (уточнено 2026-08-18): при сентинеле кода наименование — тоже `'00000'`.
+
+    Пустое наименование сервис отклоняет у всех строк, поэтому равенство с пустой ячейкой эталона
+    недостижимо при любом значении, и выбор им не определяется.
+    """
+    from src.capture.model import EMPTY_GROUP_NAME
+
     for row in capture.rows:
         if row.analytic_group_code == EMPTY_GROUP_CODE:
-            assert row.analytic_group_name == "", (
-                f"сентинел с непустым наименованием {row.analytic_group_name!r}"
+            assert row.analytic_group_name == EMPTY_GROUP_NAME, (
+                f"сентинел кода с наименованием {row.analytic_group_name!r}"
             )
 
 

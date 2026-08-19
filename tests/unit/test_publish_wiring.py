@@ -33,13 +33,22 @@ from src.capture.publisher import (
 )
 from src.config.settings import PublisherSettings
 
+
+#: Пути от корня репозитория, а не от текущего каталога: иначе тест зелёный только при
+#: запуске pytest из корня (найдено на code-review).
+_REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _REPO_PATH(relative: str) -> pathlib.Path:
+    return _REPO / relative
+
 _STUB_JWT = ".".join(("stub", "jwt", "wiring"))
 SETTINGS = PublisherSettings(base_url="https://service.invalid", user="кто-то", token=_STUB_JWT)
 ROWS_PATH = "/api/v1/fin-plan/capture/batches/rows"
 
 
 def capture_cmd_source() -> ast.FunctionDef:
-    tree = ast.parse(pathlib.Path("src/cli.py").read_text(encoding="utf-8"))
+    tree = ast.parse(_REPO_PATH("src/cli.py").read_text(encoding="utf-8"))
     return next(
         node
         for node in ast.walk(tree)
@@ -65,7 +74,7 @@ def test_capture_command_logs_the_received_capture_id() -> None:
 
 def test_capture_command_reports_the_publication_in_its_output() -> None:
     """`capture_id` виден не только в журнале, но и в машинночитаемом выводе команды."""
-    source = pathlib.Path("src/cli.py").read_text(encoding="utf-8")
+    source = _REPO_PATH("src/cli.py").read_text(encoding="utf-8")
     assert '"published": published' in source
 
 
@@ -75,7 +84,7 @@ def test_publisher_settings_are_read_before_the_heavy_queries() -> None:
     То же правило уже применено к справочнику групп. Иначе оператор узнаёт, что публиковать нечем,
     после того как захват собран, — и вынужден повторять весь прогон (найдено на code-review).
     """
-    source = pathlib.Path("src/cli.py").read_text(encoding="utf-8")
+    source = _REPO_PATH("src/cli.py").read_text(encoding="utf-8")
     body = source[source.index("def capture_cmd") :]
     settings_at = body.index("load_publisher_settings() if publish else None")
     build_at = body.index("build_tab(")
@@ -88,7 +97,7 @@ def test_publication_happens_after_the_local_save() -> None:
     Проверяется по позиции в исходнике: публикация — единственный шаг, который может не удаться по
     внешней причине, и её провал обязан оставлять локальную версию целой.
     """
-    source = pathlib.Path("src/cli.py").read_text(encoding="utf-8")
+    source = _REPO_PATH("src/cli.py").read_text(encoding="utf-8")
     body = source[source.index("def capture_cmd") :]
     saved_at = body.index("publish_local(store, result)")
     published_at = body.index("publisher.publish(meta, result.rows)")
@@ -97,7 +106,7 @@ def test_publication_happens_after_the_local_save() -> None:
 
 def test_publish_is_opt_in() -> None:
     """Публикация — только по явному `--publish`: суточный прогон не должен писать в чужой контур сам."""
-    source = pathlib.Path("src/cli.py").read_text(encoding="utf-8")
+    source = _REPO_PATH("src/cli.py").read_text(encoding="utf-8")
     assert '"--publish", is_flag=True, default=False' in source
     body = source[source.index("def capture_cmd") :]
     # Настройки читаются под условием флага — и это же условие решает, публиковать ли.

@@ -32,6 +32,15 @@ from src.capture.publisher import meta_payload
 from src.capture.store import LocalCaptureStore
 from tests.contract.test_publish_payload import meta_for, summary_row
 
+
+#: Пути от корня репозитория, а не от текущего каталога: иначе тест зелёный только при
+#: запуске pytest из корня (найдено на code-review).
+_REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _REPO_PATH(relative: str) -> pathlib.Path:
+    return _REPO / relative
+
 UNKNOWN = {"00098": "missing", "00099": "inactive"}
 
 
@@ -99,7 +108,7 @@ def test_unknown_codes_travel_in_the_publish_payload() -> None:
 
 
 def service_source() -> ast.FunctionDef:
-    tree = ast.parse(pathlib.Path("src/capture/service.py").read_text(encoding="utf-8"))
+    tree = ast.parse(_REPO_PATH("src/capture/service.py").read_text(encoding="utf-8"))
     return next(
         node
         for node in ast.walk(tree)

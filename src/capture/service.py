@@ -26,7 +26,15 @@ import pyodbc
 from src.capture.analytic_groups import load_bi_groups, unresolved_group_codes
 from src.capture.fingerprint import checksums, fingerprint
 from src.capture.grains import fold
-from src.capture.model import EMPTY_GROUP_CODE, CaptureMeta, CaptureRow, Grain, ReadinessVerdict, SourceStamp
+from src.capture.model import (
+    EMPTY_GROUP_CODE,
+    EMPTY_REF,
+    CaptureMeta,
+    CaptureRow,
+    Grain,
+    ReadinessVerdict,
+    SourceStamp,
+)
 from src.capture.readiness import (
     propagation_result,
     stability_probe,
@@ -174,7 +182,7 @@ def build_capture(
     if decision.as_of is None:
         raise CaptureRejected(readiness)
 
-    ctx = load_context(conn, tab)
+    ctx = load_context(conn, tab, applied_as_of)
     group_refs = {r.analytic_group_ref for r in tab if r.analytic_group_ref}
     groups = load_bi_groups(conn, group_refs)
 
@@ -215,15 +223,22 @@ def build_capture(
     # Сентинел делает два случая неотличимыми в данных, а из проверки незнакомых кодов он исключён,
     # поэтому разрыв синхронизации справочника иначе растворился бы без следа. Лечатся они по-разному:
     # «ссылки нет» — мастер-данными в 1С, «не резолвится» — синхронизацией BI (найдено гейтом verifier).
+    #
+    # Пустая ссылка 1С (`0x00…00`) исключается наравне с `None`: это «ссылки нет», и объявлять её
+    # разрывом синхронизации значило бы ровно то смешение, которое предупреждение обязано различать.
+    # Счёт идёт по строкам `#таб` **до** фильтров свёртки — это сказано в сообщении, чтобы число не
+    # сравнивали с `row_count` (та же ловушка единиц, что была у счётчиков; найдено на code-review).
     unresolved_refs = sum(
         1 for r in tab
-        if r.analytic_group_ref is not None and bytes(r.analytic_group_ref) not in groups
+        if r.analytic_group_ref
+        and bytes(r.analytic_group_ref) != EMPTY_REF
+        and bytes(r.analytic_group_ref) not in groups
     )
     if unresolved_refs:
         logger.warning(
-            "Ссылок аналитических групп, не разрешённых в BI: %d строк #таб — это разрыв синхронизации "
-            "справочника, а не отсутствие группы в номенклатуре; такие строки получили сентинел '%s' "
-            "и в unknown_group_codes не попадут",
+            "Ссылок аналитических групп, не разрешённых в BI: %d строк #таб (до фильтров свёртки) — "
+            "это разрыв синхронизации справочника, а не отсутствие группы в номенклатуре; такие строки "
+            "получили сентинел '%s' и в unknown_group_codes не попадут",
             unresolved_refs, EMPTY_GROUP_CODE,
         )
 

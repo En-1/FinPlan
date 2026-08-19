@@ -31,6 +31,15 @@ from src.capture.publisher import meta_payload
 from src.capture.store import LocalCaptureStore
 from tests.contract.test_publish_payload import meta_for, summary_row
 
+
+#: Пути от корня репозитория, а не от текущего каталога: иначе тест зелёный только при
+#: запуске pytest из корня (найдено на code-review).
+_REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _REPO_PATH(relative: str) -> pathlib.Path:
+    return _REPO / relative
+
 AS_OF = datetime(2026, 8, 19, 8, 57, 38)
 LOADED = datetime(2026, 8, 19, 9, 10, 0)
 
@@ -223,7 +232,7 @@ def test_counters_reach_the_publish_payload() -> None:
 
 
 def test_counters_reach_the_cli_output() -> None:
-    source = pathlib.Path("src/cli.py").read_text(encoding="utf-8")
+    source = _REPO_PATH("src/cli.py").read_text(encoding="utf-8")
     assert '"empty_group_rows": meta.empty_group_rows,' in source
     assert '"period_from_plan_rows": meta.period_from_plan_rows,' in source
 
@@ -236,7 +245,7 @@ def test_sentinel_warning_counts_by_the_sentinel_not_by_emptiness() -> None:
 
     Мутация, откатывающая его обратно, выживала — предупреждение умерло бы молча.
     """
-    tree = ast.parse(pathlib.Path("src/capture/service.py").read_text(encoding="utf-8"))
+    tree = ast.parse(_REPO_PATH("src/capture/service.py").read_text(encoding="utf-8"))
     func = next(
         node
         for node in ast.walk(tree)
@@ -246,7 +255,7 @@ def test_sentinel_warning_counts_by_the_sentinel_not_by_emptiness() -> None:
     assert "EMPTY_GROUP_CODE" in dumped, "предупреждение больше не опирается на сентинел"
     assert EMPTY_GROUP_CODE == "00000"
 
-    source = pathlib.Path("src/capture/service.py").read_text(encoding="utf-8")
+    source = _REPO_PATH("src/capture/service.py").read_text(encoding="utf-8")
     assert "r.analytic_group_code == EMPTY_GROUP_CODE" in source
     assert "sum(1 for r in rows if not r.analytic_group_code)" not in source, (
         "вернулось мёртвое условие: с сентинелом '00000' оно всегда даёт 0"
@@ -259,7 +268,7 @@ def test_unresolved_group_reference_gets_its_own_warning() -> None:
     Сентинел делает два случая неотличимыми в данных, а из проверки незнакомых кодов он исключён —
     без отдельного предупреждения разрыв синхронизации справочника растворился бы без следа.
     """
-    source = pathlib.Path("src/capture/service.py").read_text(encoding="utf-8")
+    source = _REPO_PATH("src/capture/service.py").read_text(encoding="utf-8")
     assert "unresolved_refs" in source
     assert "bytes(r.analytic_group_ref) not in groups" in source, (
         "предупреждение больше не различает неразрешённую ссылку"

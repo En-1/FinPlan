@@ -16,6 +16,7 @@ from typing import Any
 import pyodbc
 
 from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.extract.contractor_warehouse_attrs import KsAttr, extract_contractor_warehouse_attrs
 from src.extract.hierarchies import extract_contractor_channel_membership
 from src.extract.nomenclature import NomenclatureAttrs, extract_nomenclature_attrs
@@ -93,7 +94,22 @@ class TransformContext:
         return self.channel_flags.get(bytes(node), ChannelFlags())
 
 
-def load_context(conn: pyodbc.Connection, rows: list[TabRow]) -> TransformContext:
+def load_context(
+    conn: pyodbc.Connection, rows: list[TabRow], as_of: datetime | None = None
+) -> TransformContext:
+    """Контекст трансформации: атрибутивные лукапы плюс дата окончания отгрузки плана.
+
+    `as_of` применяется **только** к шапке `Документы.План` для `plan_shipping_end`, и это не
+    непоследовательность. Остальные лукапы — атрибутивные обращения к справочникам, и они сознательно
+    НЕ отсекаются (конституция 1.4.0: «атрибутивные join'ы не отсекаются и выполняются только как
+    `LEFT`»): их значения включаются текущими и учитываются в полосе неопределённости.
+
+    `ДатаОкончанияОтгрузки` — другой случай: из неё выводится `period`, то есть **измерение самой строки
+    захвата**, а не подпись к ней. Без отсечки правка даты после `as_of` меняла бы `period` уже
+    зафиксированной версии, а с ним отпечаток и ключ идемпотентности: повторный захват того же момента
+    получил бы `409` навсегда. Ту же шапку отсекает и `extract/sources/fact_plan.py` (найдено на
+    code-review).
+    """
     cw_refs = {r.cw_channel_ref for r in rows if r.cw_channel_ref} | {r.cw_field3_ref for r in rows if r.cw_field3_ref}
     nom_refs = {r.nomenclature_ref for r in rows if r.nomenclature_ref}
     sender_refs = {r.warehouse_sender_ref for r in rows if r.warehouse_sender_ref}
@@ -120,7 +136,7 @@ def load_context(conn: pyodbc.Connection, rows: list[TabRow]) -> TransformContex
             "pl.ДатаОкончанияОтгрузки AS shipping_end "
             "FROM bigsoft5_bi_storage.dbo.[Документы.План] pl "
             "LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.КлассификаторВидовПланов] vp ON vp.Ссылка = pl.ВидПлана "
-            f"WHERE pl.Ссылка IN ({ph})"
+            f"WHERE pl.Ссылка IN ({ph})" + as_of_clause(as_of, "pl")
         )
         for row in fetch_all(conn, q, tuple(chunk)):
             if row.name is not None:

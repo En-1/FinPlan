@@ -272,13 +272,18 @@ def test_content_defect_is_reported_with_the_service_diagnostics() -> None:
 def test_unknown_group_codes_are_logged_and_do_not_fail_the_run(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Наш справочник — зеркало; его несвежесть не делает данные BI неверными (решение сервиса)."""
+    """Наш справочник — зеркало; его несвежесть не делает данные BI неверными (решение сервиса).
+
+    Поле называется `unknown_analytic_group_codes` — так его отдаёт сервис (замер по реальному ответу
+    2026-08-19). Прежний тест использовал имя колонки таблицы (`unknown_group_codes`) и потому проходил
+    зелёным при клиенте, который список молча терял.
+    """
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == LOGIN:
             return logged_in()
         return httpx.Response(
-            201, json={"capture_id": 42, "unknown_group_codes": ["00099", "00100"]}
+            201, json={"capture_id": 42, "unknown_analytic_group_codes": ["00099", "00100"]}
         )
 
     with caplog.at_level("WARNING", logger="finplan"):
@@ -353,6 +358,38 @@ def test_grain_and_fingerprint_travel_unchanged() -> None:
 
 
 # --- ретраи ------------------------------------------------------------------------------------
+
+
+def test_the_sentinel_is_subtracted_from_the_service_list() -> None:
+    """Сервис возвращает наш сентинел как незнакомый — он и не обязан его знать.
+
+    Замер реального ответа: `"unknown_analytic_group_codes": ["00000"]`. Оставить его в списке — значит
+    получать предупреждение в КАЖДОМ захвате и утопить сигнал «в BI появилась новая группа» (§4.4).
+    """
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == LOGIN:
+            return logged_in()
+        return httpx.Response(
+            201, json={"capture_id": 7, "unknown_analytic_group_codes": ["00000"]}
+        )
+
+    with publisher_over(handler) as publisher:
+        result = publisher.publish(meta_for("summary"), [summary_row()])
+    assert result.unknown_group_codes == (), "сентинел не вычтен из списка сервиса"
+
+
+def test_a_real_new_group_survives_the_sentinel_subtraction() -> None:
+    """Вычитание сентинела не должно глушить настоящий сигнал."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == LOGIN:
+            return logged_in()
+        return httpx.Response(
+            201, json={"capture_id": 7, "unknown_analytic_group_codes": ["00000", "00099"]}
+        )
+
+    with publisher_over(handler) as publisher:
+        result = publisher.publish(meta_for("summary"), [summary_row()])
+    assert result.unknown_group_codes == ("00099",)
 
 
 def test_server_error_is_retried_and_then_succeeds() -> None:

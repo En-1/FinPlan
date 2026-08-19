@@ -61,7 +61,7 @@ from tenacity import (
 
 from src.capture.fingerprint import _FIELDS, normalize
 from src.capture.grains import sort_canonically
-from src.capture.model import CaptureMeta, CaptureRow, Grain
+from src.capture.model import EMPTY_GROUP_CODE, CaptureMeta, CaptureRow, Grain
 from src.config.settings import PublisherSettings
 from src.models.errors import FinplanRunError
 
@@ -212,10 +212,15 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
             "sources": [
                 {
                     "source_code": s.source_code,
+                    # `tables` и `threshold_seconds` отправляются тоже: без них версия, прочитанная из
+                    # регистра, оказывалась беднее локального `meta.json`, а ответ «на каких входах»
+                    # должен жить рядом с данными (принцип III; найдено на code-review).
+                    "tables": list(s.tables),
                     "load_class": s.load_class,
                     "vintage": s.vintage.isoformat() if s.vintage else None,
                     "residual_gap_seconds": s.residual_gap_seconds,
                     "cutoff_applied": s.cutoff_applied,
+                    "threshold_seconds": s.threshold_seconds,
                 }
                 for s in meta.sources
             ],
@@ -401,7 +406,22 @@ class CapturePublisher:
                 raise PublishError(
                     f"сервис вернул HTTP {response.status_code} без capture_id: {body}"
                 )
-            unknown = tuple(str(c) for c in (body.get("unknown_group_codes") or ()))
+            # Сервис называет поле `unknown_analytic_group_codes` (замер по реальному ответу
+            # 2026-08-19), а не `unknown_group_codes`, как называется колонка в таблице. Прежний клиент
+            # читал имя колонки и молча получал пустой список: обработка «сервис принимает незнакомые
+            # коды и возвращает их списком» ни разу не срабатывала. Оба имени принимаются — второе как
+            # резерв, если форма ответа однажды догонит имя колонки.
+            reported = (
+                body.get("unknown_analytic_group_codes")
+                or body.get("unknown_group_codes")
+                or ()
+            )
+            # Наш сентинел из списка вычитается: сервис его знать не обязан и честно возвращает как
+            # незнакомый, но у НАС он свой по построению. Оставить его — значит получать предупреждение
+            # в каждом захвате и утопить сигнал «в BI появилась новая группа» (контракт §4.4).
+            unknown = tuple(
+                str(c) for c in reported if str(c) != EMPTY_GROUP_CODE
+            )
             if unknown:
                 # Не отказ: наш справочник — зеркало, и его несвежесть не делает данные BI неверными.
                 # Молчать тоже нельзя — код придётся завести в `dict_analytic_group` до записи выхода.

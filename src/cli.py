@@ -1007,7 +1007,7 @@ def capture_verify_cmd(
             conn, period, meta.as_of, placement_from_docs=False,
             request_source=load_request_balances_source(None),
         )
-        ctx = load_context(conn, tab)
+        ctx = load_context(conn, tab, meta.as_of)
         groups = load_bi_groups(conn, {r.analytic_group_ref for r in tab if r.analytic_group_ref})
         live_rows = fold(tab, ctx, groups, meta.grain).rows
 
