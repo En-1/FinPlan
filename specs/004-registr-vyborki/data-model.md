@@ -40,7 +40,7 @@
 |---|---|---|---|---|
 | 1 | `period` | `date \| None` | `TabRow.period` | `None` допустим (B5/B7 не входят в 7 источников, но поле остаётся nullable) |
 | 2 | `channel` | `str(30)` | `classify_channel()` — **отчётное** имя | ∈ 8 отчётных значений (FR-014) |
-| 3 | `analytic_group_code` | `str(5)` | лукап BI по `TabRow.analytic_group_ref` | существует и активен в `dict_analytic_group` (FR-017) |
+| 3 | `analytic_group_code` | `str(5)` | лукап BI по `TabRow.analytic_group_ref` | наличие и активность в `dict_analytic_group` проверяются, но нарушение — **предупреждение** (INV-2, §8), а не отказ (FR-017, уточнено 2026-08-18) |
 | 4 | `analytic_group_name` | `str(150)` | лукап BI | — |
 | 5 | `source_code` | `str(20)` | `TabRow.source` | ∈ 7 значений; `ЗаяФакт`/`Коррект` — отказ (FR-008) |
 | 6 | `contract_type_d` | `bool` | `contract_type_ref == CONTRACT_TYPE_WITH_TOLLER` | — |
@@ -118,7 +118,7 @@ detail_key  = summary_key + (request_ref, plan_ref, cw_ref, nomenclature_ref, pl
 | # | Инвариант | Нарушение = |
 |---|---|---|
 | INV-1 | все `channel` ∈ 8 отчётных значений | отказ захвата |
-| INV-2 | все `analytic_group_code` активны в `dict_analytic_group` | отказ захвата |
+| INV-2 | все `analytic_group_code` активны в `dict_analytic_group` | **предупреждение** (изменено 2026-08-18): код с причиной `missing`/`inactive` пишется в `CaptureMeta.unknown_group_codes`, в журнал и в тело публикации; захват принят. Отказ — при записи выхода (этап 3), где сопоставление обязательно |
 | INV-3 | все `source_code` ∈ 7 значений | отказ захвата |
 | INV-4 | в `summary` нет строк `use_flag = False` | отказ захвата |
 | INV-5 | суммы мер по источникам == контрольные суммы метаданных | отказ публикации |

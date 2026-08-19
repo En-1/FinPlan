@@ -8,21 +8,37 @@ CLI-аргументы (src/cli.py). Секреты никогда не чита
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from dotenv import load_dotenv
 
+from src.models.errors import FinplanRunError
 
-class MissingSettingError(RuntimeError):
-    """Обязательная переменная окружения не задана."""
+
+class MissingSettingError(FinplanRunError):
+    """Обязательная переменная окружения не задана.
+
+    Наследник `FinplanRunError`, а не `RuntimeError`: иначе отсутствие переменной давало оператору
+    трейсбек и код возврата 1, неотличимый от опечатки в аргументе. Для прогона по расписанию это
+    разница между «почини окружение» и «почини вызов» (найдено на code-review).
+    """
+
+    exit_code = 20
 
 
 @dataclass(frozen=True)
 class MssqlConnectionSettings:
+    """Подключение к MS SQL.
+
+    `password` исключён из `repr`: объект уезжает в `get_connection` и попадает в traceback при любом
+    сбое соединения — то есть ровно тем путём, ради которого секреты и держат вне текстового
+    представления (принцип VII; найдено на code-review вместе с тем же дефектом у публикации).
+    """
+
     host: str
     user: str
-    password: str
     database: str
+    password: str = field(repr=False, default="")
     odbc_driver: str = "ODBC Driver 18 for SQL Server"
 
 
@@ -202,6 +218,54 @@ def load_register_settings() -> MssqlConnectionSettings:
         password=_require_env("FINPLAN_REGISTER_PASSWORD"),
         database=os.environ.get("FINPLAN_REGISTER_DATABASE", "app_fin_plan_db"),
         odbc_driver=os.environ.get("FINPLAN_ODBC_DRIVER", "ODBC Driver 18 for SQL Server"),
+    )
+
+
+@dataclass(frozen=True)
+class PublisherSettings:
+    """Параметры публикации захвата через сервис `fin-plan`.
+
+    `repr=False` у пароля и токена — не украшение: dataclass печатает **все** поля, и любой
+    `logger.exception`, `repr(settings)` в отладке или попадание объекта в traceback вынесли бы секрет
+    в журнал (принцип VII).
+
+    Таймаут по умолчанию 600 с: `detail` — сотни тысяч строк одной транзакцией, и таймаут, рассчитанный
+    на короткий запрос, обрывал бы успешную загрузку на сервере, оставляя клиенту неизвестный исход.
+    """
+
+    base_url: str
+    user: str
+    password: str = field(repr=False, default="")
+    token: str | None = field(repr=False, default=None)
+    timeout_seconds: float = 600.0
+    attempts: int = 3
+    backoff_seconds: float = 2.0
+
+
+def load_publisher_settings() -> PublisherSettings:
+    """Параметры публикации захвата через сервис `fin-plan` (FR-025).
+
+    Отдельные переменные `FINPLAN_SERVICE_*`, как и у регистра: это третий контур со своей учётной
+    записью, и переиспользование чужой пары означало бы, что одна опечатка отправляет данные не туда.
+
+    Авторизация — логин/пароль → JWT (решение владельца; у сервиса нет выдачи долгоживущих токенов).
+    `FINPLAN_SERVICE_TOKEN` поддержан как обход логина для прогонов, где токен уже выдан извне; если
+    он не задан, обязательны логин и пароль. Ни одно из значений в журнал не пишется.
+
+    Таймаут по умолчанию 600 с, а не общий retry-таймаут: `detail` — сотни тысяч строк одной
+    транзакцией, и таймаут, рассчитанный на короткий запрос, обрывал бы успешную загрузку на сервере,
+    оставляя клиенту неизвестный исход.
+    """
+    load_dotenv()
+    token = os.environ.get("FINPLAN_SERVICE_TOKEN") or None
+    return PublisherSettings(
+        base_url=_require_env("FINPLAN_SERVICE_URL"),
+        user="" if token else _require_env("FINPLAN_SERVICE_USER"),
+        password="" if token else _require_env("FINPLAN_SERVICE_PASSWORD"),
+        token=token,
+        timeout_seconds=float(os.environ.get("FINPLAN_SERVICE_TIMEOUT_SECONDS", "600")),
+        attempts=int(os.environ.get("FINPLAN_SERVICE_ATTEMPTS", "3")),
+        backoff_seconds=float(os.environ.get("FINPLAN_SERVICE_BACKOFF_SECONDS", "2")),
     )
 
 

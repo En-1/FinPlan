@@ -97,6 +97,12 @@ _Значения секретов в репозитории не хранятс
 | `MSSQL_PASSWORD` | test/prod | да | пароль mcp-БД | GitLab CI/CD Variables (Masked) |
 | `MSSQL_DATABASE` | test/prod | да | имя БД mcp-БД | GitLab CI/CD Variables |
 | `REPORT_OUTPUT_DIR` | test/prod | нет | каталог для Excel-отчёта (default TODO) | GitLab CI/CD Variables |
+| `FINPLAN_REGISTER_HOST/USER/PASSWORD/DATABASE` | test/prod | да (для `capture`) | `app_fin_plan_db`, **read-only** — справочник аналитических групп и чтение регистра | GitLab CI/CD Variables (Protected/Masked) |
+| `FINPLAN_CAPTURE_DIR` | test/prod | нет | каталог локальных версий захвата (default `out/captures`) | GitLab CI/CD Variables |
+| `FINPLAN_SERVICE_URL` | test/prod | да (для `--publish`) | база сервиса `fin-plan` — **только схема и хост**, без пути | GitLab CI/CD Variables (Protected) |
+| `FINPLAN_SERVICE_USER` / `FINPLAN_SERVICE_PASSWORD` | test/prod | да (для `--publish`) | вход в сервис → JWT; долгоживущих токенов сервис не выдаёт | GitLab CI/CD Variables (Protected/Masked) |
+| `FINPLAN_SERVICE_TOKEN` | test/prod | нет | готовый токен вместо логина; истёкший обновить будет нечем | GitLab CI/CD Variables (Masked) |
+| `FINPLAN_SERVICE_TIMEOUT_SECONDS` / `_ATTEMPTS` / `_BACKOFF_SECONDS` | test/prod | нет | таймаут одной попытки (default 600 с), число попыток (3), база паузы (2 с) | GitLab CI/CD Variables |
 
 > Имена переменных — черновые; финализируются на `/speckit-plan` первого этапа (выбор стека и драйверов).
 

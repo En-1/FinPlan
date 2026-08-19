@@ -119,3 +119,57 @@ def test_checksums_sum_rows_of_the_same_source() -> None:
     sums = checksums(rows)
     assert sums["ФактПлан"].row_count == 2
     assert sums["ФактПлан"].sum_qty_pcs == Decimal(15)
+
+
+# --- Место `None` в каноническом порядке: закреплено, а не «как получилось» ---------------------
+#
+# Заведено по находке финального `verifier` (мутация W2): позиция `None` в `_comparable` не была
+# закреплена ничем. Цена этой свободы выросла после уточнения FR-024: сервер держит уникальность на
+# (`as_of`, `grain`) **без** отпечатка, поэтому случайная смена порядка строк меняет отпечаток того же
+# захвата, а повторная публикация того же момента получает `409` — и уже НАВСЕГДА, потому что вторая
+# версия на этом моменте невозможна в принципе. То есть порядок из детали реализации стал частью
+# внешнего контракта.
+
+
+def test_none_sorts_before_any_value() -> None:
+    """`None` — всегда первым. Конкретная позиция не важна сама по себе, важно что она ЗАФИКСИРОВАНА."""
+    from src.capture.grains import _comparable
+
+    assert _comparable(None) < _comparable("")
+    assert _comparable(None) < _comparable("00001")
+    assert _comparable(None) < _comparable(date(2026, 5, 1))
+    assert _comparable(None) < _comparable(b"\x00" * 16)
+    assert _comparable(None) < _comparable(False)
+
+
+def test_rows_without_period_come_first_and_stay_there() -> None:
+    """Строки остатков (у них нет периода) стоят в начале — и порядок воспроизводим между прогонами."""
+    from src.capture.grains import sort_canonically
+
+    with_period = replace(_row(), period=date(2026, 5, 1))
+    without_period = replace(_row(), period=None)
+    ordered = sort_canonically([with_period, without_period], "summary")
+    assert ordered[0].period is None
+    assert sort_canonically(list(reversed(ordered)), "summary") == ordered
+
+
+def test_fingerprint_is_stable_when_rows_without_period_are_reordered() -> None:
+    """Тот же захват — тот же отпечаток. Иначе пересборка момента даёт вечный `409` (FR-024)."""
+    rows = [
+        replace(_row(), period=None),
+        replace(_row(), period=date(2026, 5, 1)),
+        replace(_row(channel="Розница"), period=None),
+    ]
+    assert fingerprint(rows, "summary") == fingerprint(list(reversed(rows)), "summary")
+
+
+def test_types_are_never_compared_directly() -> None:
+    """Тотальный порядок обязателен: в ключе соседствуют `date|None`, `bytes|None`, `str`, `bool`.
+
+    Без него сортировка падала бы на первой паре разных типов — то есть захват не собрался бы вовсе.
+    """
+    from src.capture.grains import _comparable
+
+    values: list[object] = [None, "текст", date(2026, 5, 1), b"\x01" * 16, True, 0]
+    keys = sorted(_comparable(v) for v in values)
+    assert len(keys) == len(values)

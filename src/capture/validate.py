@@ -37,7 +37,7 @@ def _sample(values: set[str] | list[str], limit: int = 10) -> str:
     return shown if len(ordered) <= limit else f"{shown} … (всего {len(ordered)})"
 
 
-def check_rows(rows: list[CaptureRow], grain: Grain, known_group_codes: set[str]) -> list[Violation]:
+def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
     """INV-1…INV-4, INV-6 — инварианты состава строк."""
     violations: list[Violation] = []
 
@@ -51,21 +51,20 @@ def check_rows(rows: list[CaptureRow], grain: Grain, known_group_codes: set[str]
             )
         )
 
-    # Пустой код — «группа не определена в источнике». Это свойство исходных данных, а не дефект
-    # захвата, поэтому версия не отклоняется; строки видны в метаданных отдельной позицией, и на
-    # этапе 3 их нельзя будет сопоставить с выходом — но узнать об этом нужно из чисел, а не из отказа.
-    bad_groups = {
-        r.analytic_group_code
-        for r in rows
-        if r.analytic_group_code and r.analytic_group_code not in known_group_codes
-    }
-    if bad_groups:
-        violations.append(
-            Violation(
-                "INV-2",
-                f"коды аналитических групп не разрешаются справочником: {_sample(bad_groups)}",
-            )
-        )
+    # INV-2 снят с уровня инварианта 2026-08-18: незнакомый код аналитической группы больше не
+    # отклоняет захват, а фиксируется предупреждением в метаданных версии
+    # (`analytic_groups.unresolved_group_codes`, `CaptureMeta.unknown_group_codes`). Причина —
+    # реализация сервиса: `capture/load` такие коды принимает, а `dict_analytic_group` соседнего
+    # контура — зеркало, чья несвежесть не делает данные BI неверными. Отказ здесь наказывал бы
+    # корректный захват за отставание чужого справочника. Обязательным сопоставление остаётся на
+    # записи выхода (этап 3), и отказ живёт там.
+
+    # Пустой код группы («группа не определена в источнике») версию не отклоняет и в
+    # `unknown_group_codes` НЕ попадает — заводить в справочнике нечего
+    # (`analytic_groups.unresolved_group_codes`). Его масштаб виден в замерах
+    # (`docs/data-freshness.md`: 41 строка из 898), а не отдельной позицией метаданных: прежняя
+    # редакция этого комментария утверждала обратное и вдобавок стояла над проверкой источников,
+    # к которой не относится (найдено на финальном `verifier`).
 
     bad_sources = {r.source_code for r in rows if r.source_code not in CAPTURE_SOURCES}
     if bad_sources:
@@ -178,14 +177,13 @@ def check_as_of(declared: datetime, applied: datetime | None) -> list[Violation]
 def assert_valid(
     rows: list[CaptureRow],
     grain: Grain,
-    known_group_codes: set[str],
     checksums: dict[str, Checksum],
     declared_as_of: datetime,
     applied_as_of: datetime | None,
 ) -> None:
     """Проверить все инварианты разом и отклонить захват при любом нарушении."""
     violations = (
-        check_rows(rows, grain, known_group_codes)
+        check_rows(rows, grain)
         + check_checksums(rows, checksums)
         + check_as_of(declared_as_of, applied_as_of)
     )

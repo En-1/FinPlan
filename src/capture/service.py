@@ -23,7 +23,7 @@ from datetime import datetime
 
 import pyodbc
 
-from src.capture.analytic_groups import assert_groups_resolvable, load_bi_groups
+from src.capture.analytic_groups import load_bi_groups, unresolved_group_codes
 from src.capture.fingerprint import checksums, fingerprint
 from src.capture.grains import fold
 from src.capture.model import CaptureMeta, CaptureRow, Grain, ReadinessVerdict, SourceStamp
@@ -180,7 +180,14 @@ def build_capture(
 
     rows = fold(tab, ctx, groups, grain)
     used_codes = {r.analytic_group_code for r in rows if r.analytic_group_code}
-    assert_groups_resolvable(used_codes, register_groups)
+    unknown_codes = unresolved_group_codes(used_codes, register_groups)
+    if unknown_codes:
+        logger.warning(
+            "Коды аналитических групп не разрешаются dict_analytic_group: %s. Захват принят — "
+            "справочник соседнего контура зеркало, и его отставание не делает данные BI неверными; "
+            "коды сохранены в метаданных версии и должны быть заведены до записи оперативного плана",
+            ", ".join(f"{code} ({verdict})" for code, verdict in unknown_codes.items()),
+        )
     # Штуки есть, а массы нет — признак неразрешённого атрибута номенклатуры: после перевода лукапов на
     # `LEFT JOIN` (конституция 1.4.0) такая строка больше не исчезает, и её масса приходит `NULL`, а в
     # `#таб` подставляется ноль. Молчать об этом нельзя: сумма штук сойдётся, а масса — нет, и в отчёте
@@ -208,7 +215,6 @@ def build_capture(
     assert_valid(
         rows,
         grain,
-        known_group_codes=set(register_groups),
         checksums=sums,
         declared_as_of=decision.as_of,
         applied_as_of=applied_as_of,
@@ -227,6 +233,7 @@ def build_capture(
         created_at=server_now(conn),
         created_by=getpass.getuser(),
         tool_version=TOOL_VERSION,
+        unknown_group_codes=unknown_codes,
     )
     logger.info(
         "Захват собран: as_of=%s, grain=%s, строк=%d, отпечаток=%s",

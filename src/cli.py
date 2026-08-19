@@ -634,11 +634,15 @@ def _capture_options(f: Callable[..., None]) -> Callable[..., None]:
 @click.option("--today", "today_", type=click.DateTime(formats=["%Y-%m-%d"]), default=None)
 @click.option("--shipping-end1", "shipping_end1", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
 @click.option("--shipping-end2", "shipping_end2", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--publish", is_flag=True, default=False,
+              help="После локального сохранения опубликовать версию через сервис fin-plan "
+                   "(нужны FINPLAN_SERVICE_*)")
 @_capture_options
 def capture_cmd(
     date0: datetime, date1: datetime, date2: datetime, date3: datetime, today_: datetime | None,
     shipping_end1: datetime, shipping_end2: datetime, grain: str, capture_dir: str | None,
     probe_interval: float | None, probe_attempts: int | None, probe_deadline: float | None,
+    publish: bool,
 ) -> None:
     """Этап 2.5: захват входных данных отчёта в версию регистра выборки.
 
@@ -650,9 +654,14 @@ def capture_cmd(
     предыдущая цела) · 18 — состав захвата недопустим · 11/12 — свежесть/давность (фича 003).
     """
     from src.capture.analytic_groups import load_register_groups
+    from src.capture.publisher import CapturePublisher
     from src.capture.service import build_capture, check_readiness, publish_local
     from src.capture.store import LocalCaptureStore
-    from src.config.settings import load_capture_dir, load_capture_probe_settings
+    from src.config.settings import (
+        load_capture_dir,
+        load_capture_probe_settings,
+        load_publisher_settings,
+    )
     from src.reconcile.cutoff_gate import assert_cutoff_order, formulas_for
     from src.transform.sources import build_tab
 
@@ -666,6 +675,11 @@ def capture_cmd(
     thresholds = load_as_of_thresholds(None, None)
     store = LocalCaptureStore(load_capture_dir(capture_dir))
     req_source = load_request_balances_source(None)
+
+    # Настройки публикации читаются ДО чтения BI — тем же правилом, что и справочник групп ниже: без
+    # `FINPLAN_SERVICE_*` прогон обязан упасть сразу, а не после нескольких минут ожидания батча и
+    # сборки захвата, когда публиковать уже нечем (найдено на code-review).
+    publisher_settings = load_publisher_settings() if publish else None
 
     with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
         readiness, decision, freshness = check_readiness(
@@ -710,32 +724,65 @@ def capture_cmd(
         )
 
     meta = publish_local(store, result)
-    click.echo(
-        json.dumps(
-            {
-                "capture_id": meta.capture_id,
-                "as_of": meta.as_of.isoformat(),
-                "as_of_source": meta.as_of_source,
-                "grain": meta.grain,
-                "status": meta.status,
-                "row_count": meta.row_count,
-                "fingerprint": meta.fingerprint,
-                "readiness": meta.readiness.overall,
-                "checksums": {
-                    source: {
-                        "row_count": c.row_count,
-                        "qty_pcs": str(c.sum_qty_pcs),
-                        "mass_g": str(c.sum_mass_g),
-                    }
-                    for source, c in sorted(meta.checksums.items())
+
+    def report(published: dict[str, object] | None) -> None:
+        """Напечатать паспорт локально сохранённой версии.
+
+        Вызывается и при неудачной публикации: оператору для разбора `409` нужен прежде всего
+        **отпечаток** нашей версии, и терять его вместе с отказом публикации значило бы отнять
+        единственное, с чем можно прийти к владельцу данных (найдено на code-review).
+        """
+        click.echo(
+            json.dumps(
+                {
+                    "published": published,
+                    "capture_id": meta.capture_id,
+                    "as_of": meta.as_of.isoformat(),
+                    "as_of_source": meta.as_of_source,
+                    "grain": meta.grain,
+                    "status": meta.status,
+                    "row_count": meta.row_count,
+                    "fingerprint": meta.fingerprint,
+                    "readiness": meta.readiness.overall,
+                    "unresolved_group_codes": dict(meta.unknown_group_codes),
+                    "checksums": {
+                        source: {
+                            "row_count": c.row_count,
+                            "qty_pcs": str(c.sum_qty_pcs),
+                            "mass_g": str(c.sum_mass_g),
+                        }
+                        for source, c in sorted(meta.checksums.items())
+                    },
+                    "residual_gaps_seconds": {
+                        s.source_code: s.residual_gap_seconds for s in meta.sources
+                    },
                 },
-                "residual_gaps_seconds": {
-                    s.source_code: s.residual_gap_seconds for s in meta.sources
-                },
-            },
-            ensure_ascii=False,
-            indent=2,
+                ensure_ascii=False,
+                indent=2,
+            )
         )
+
+    # Публикация — ПОСЛЕ локального сохранения и отдельным шагом: локальный архив остаётся, даже если
+    # сервис недоступен, поэтому неудача публикации не уничтожает уже собранный захват (FR-021).
+    if publisher_settings is None:
+        report(None)
+        return
+
+    try:
+        with CapturePublisher(publisher_settings) as publisher:
+            outcome = publisher.publish(meta, result.rows)
+    except FinplanRunError as exc:
+        report({"error": f"{type(exc).__name__}: {exc}"})
+        raise
+    logger.info(
+        "Версия опубликована: capture_id=%d, %s", outcome.capture_id, outcome.status_word
+    )
+    report(
+        {
+            "capture_id": outcome.capture_id,
+            "created": outcome.created,
+            "unknown_group_codes": list(outcome.unknown_group_codes),
+        }
     )
 
 

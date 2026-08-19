@@ -11,8 +11,15 @@
 ## Формат локальной версии
 
 Каталог `<as_of>_<grain>_<отпечаток[:12]>/` с двумя файлами: `rows.csv.gz` (строки в каноническом
-порядке) и `meta.json`. Формат — **тот же**, что требует публикация (`contracts/capture-publish.md`),
-поэтому включение REQ-7 сводится к отправке уже сформированного файла, а не к новой сериализации.
+порядке) и `meta.json`.
+
+**Это формат архива, а не формат провода.** Здесь все 17 колонок в обеих гранулярностях, разделитель
+`;` и BOM — чтобы версию можно было открыть руками при разборе расхождений. Сервис ждёт другого:
+заголовок по гранулярности (9 или 17 колонок) и запятую (`publisher.rows_csv`). Прежняя редакция этой
+докстроки обещала «тот же формат, поэтому публикация — отправка уже сформированного файла»; замер
+реализации 2026-08-18 это опроверг. Едиными остаются **канонический порядок строк**
+(`grains.sort_canonically`) и **нормализация значений** (`fingerprint.normalize`) — именно они
+определяют отпечаток, и расщепить их означало бы получить два отпечатка на одних данных.
 
 ## Атомарность
 
@@ -79,6 +86,7 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
         "created_at": meta.created_at.isoformat(),
         "created_by": meta.created_by,
         "tool_version": meta.tool_version,
+        "unknown_group_codes": dict(sorted(meta.unknown_group_codes.items())),
         "sources": [
             {**asdict(s), "vintage": s.vintage.isoformat() if s.vintage else None}
             for s in meta.sources
@@ -121,6 +129,9 @@ def _meta_from_json(data: Any) -> CaptureMeta:
         created_at=datetime.fromisoformat(data["created_at"]),
         created_by=data["created_by"],
         tool_version=data["tool_version"],
+        # `.get`, а не `[...]`: версии, снятые до 2026-08-18, поля не имеют, и падать на их чтении
+        # означало бы потерять уже собранный аудит входов ради формальности.
+        unknown_group_codes=dict(data.get("unknown_group_codes") or {}),
         sources=tuple(
             SourceStamp(
                 **{

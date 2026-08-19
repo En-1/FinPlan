@@ -29,8 +29,12 @@
 
 **Language/Version**: Python 3.12 (без изменений с этапа 1)
 
-**Primary Dependencies**: `pyodbc`, `click`, `tenacity`, `openpyxl`, `python-dotenv` — **новых нет**;
-HTTP-клиент появится **только** вместе с REQ-7 (публикация)
+**Primary Dependencies**: `pyodbc`, `click`, `tenacity`, `openpyxl`, `python-dotenv` и — с US5
+(публикация, REQ-7) — **`httpx`**. Выбран вместо `requests` из-за типизации: `httpx` поставляет
+`py.typed`, поэтому `mypy --strict src` проходит без пакета стабов, который иначе пришлось бы держать
+в dev-зависимостях и синхронизировать с рантайм-версией. Самописный multipart отвергнут: тело несёт
+бинарную gzip-часть, а ручная сборка границ/CRLF даёт не отказ, а испорченное тело. Ретраи — на уже
+имеющемся `tenacity`. Обоснование целиком — `research.md` §13
 
 **Storage**: чтение — MS SQL `bigsoft5_bi_storage` (BI, read-only) и `app_fin_plan_db` (read-only);
 запись — **только** через сервис `fin-plan`; до его готовности — локальные артефакты прогона
