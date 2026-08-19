@@ -38,7 +38,7 @@ def _sample(values: set[str] | list[str], limit: int = 10) -> str:
 
 
 def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
-    """INV-1…INV-4, INV-6 — инварианты состава строк."""
+    """INV-1, INV-3, INV-4, INV-6, INV-9 — инварианты состава строк (INV-2 снят, см. ниже)."""
     violations: list[Violation] = []
 
     bad_channels = {r.channel for r in rows if r.channel not in REPORT_CHANNELS}
@@ -86,6 +86,26 @@ def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
                     "суточный слой содержит только то, что идёт в отчёт (контракт §3)",
                 )
             )
+
+    # INV-9 (введён 2026-08-18 вместе с правилом `period`, контракт §4.1). Колонка регистра объявлена
+    # `NOT NULL`, и пустое значение сервис отклоняет `422 row_invalid`. Но проверять это здесь нужно не
+    # ради сервиса: `None` в `period` означает, что ни один из трёх уровней правила не разрешился, то
+    # есть плановый период строки неизвестен. Подставить его нечем — выдумывать дату нельзя (принцип I),
+    # — поэтому версия отклоняется, и отклоняется НАШИМ инвариантом, с перечислением источников. Иначе
+    # тот же отказ пришёл бы от сервиса, за минуты до конца прогона и без разбивки по источникам.
+    missing_period = [r.source_code for r in rows if r.period is None]
+    if missing_period:
+        by_source: dict[str, int] = {}
+        for source in missing_period:
+            by_source[source] = by_source.get(source, 0) + 1
+        violations.append(
+            Violation(
+                "INV-9",
+                f"у {len(missing_period)} строк не разрешился плановый период ни одним уровнем правила "
+                f"§4.1 (по источникам: {', '.join(f'{k}={v}' for k, v in sorted(by_source.items()))}). "
+                "Ни своя дата блока, ни ДатаАктуальности заявки, ни ДатаОкончанияОтгрузки плана",
+            )
+        )
 
     bad_refs: list[str] = []
     for row in rows:

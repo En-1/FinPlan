@@ -17,7 +17,7 @@ from datetime import date, datetime
 import pytest
 
 from src.capture.analytic_groups import load_register_groups
-from src.capture.model import CAPTURE_SOURCES
+from src.capture.model import CAPTURE_SOURCES, EMPTY_GROUP_CODE
 from src.capture.service import build_capture, check_readiness
 from src.config.settings import (
     CaptureProbeSettings,
@@ -108,9 +108,50 @@ def test_summary_holds_only_reporting_rows(capture) -> None:  # type: ignore[no-
 
 
 def test_every_analytic_group_code_resolves(capture) -> None:  # type: ignore[no-untyped-def]
-    """SC-006. Строки без группы допустимы (свойство данных) и считаются отдельно."""
-    codes = {r.analytic_group_code for r in capture.rows if r.analytic_group_code}
+    """SC-006. Все коды, кроме сентинела, разрешаются справочником фин-плана.
+
+    Сентинел `'00000'` исключён по контракту §4.4: он наш по построению, в `dict_analytic_group` его нет
+    и быть не должно. До 2026-08-18 строка без группы несла пустой код, и условие `if r.analytic_group_code`
+    отсеивало её само; с сентинелом код стал непустым, и исключение нужно назвать явно — иначе тест
+    падает на штатной конвенции.
+    """
+    codes = {
+        r.analytic_group_code
+        for r in capture.rows
+        if r.analytic_group_code and r.analytic_group_code != EMPTY_GROUP_CODE
+    }
     assert codes <= set(REGISTER_GROUPS_SNAPSHOT), f"неизвестные коды: {codes}"
+    assert EMPTY_GROUP_CODE not in REGISTER_GROUPS_SNAPSHOT, (
+        "сентинел появился в справочнике — он обязан оставаться структурно недостижимым"
+    )
+
+
+def test_every_row_has_a_resolved_period(capture) -> None:  # type: ignore[no-untyped-def]
+    """INV-9 и контракт §4.1: колонка регистра `NOT NULL`, пропусков быть не должно.
+
+    Это же и проверка правила на живых данных: до 2026-08-18 пустой период был у 160 строк из 898.
+    """
+    missing = [r for r in capture.rows if r.period is None]
+    assert not missing, f"строк без периода: {len(missing)}"
+    # Нулевая дата 1С не должна проходить как период (см. `real_month_start`).
+    assert not [r for r in capture.rows if r.period is not None and r.period.year < 1900]
+
+
+def test_sentinel_rows_carry_an_empty_name(capture) -> None:  # type: ignore[no-untyped-def]
+    """§4.4: при сентинеле наименование — пустая строка, чтобы сверка с эталоном сошлась."""
+    for row in capture.rows:
+        if row.analytic_group_code == EMPTY_GROUP_CODE:
+            assert row.analytic_group_name == "", (
+                f"сентинел с непустым наименованием {row.analytic_group_name!r}"
+            )
+
+
+def test_counters_match_the_rows_they_describe(capture) -> None:  # type: ignore[no-untyped-def]
+    """Счётчики метаданных считаются в строках ЗАХВАТА — сопоставимы с `row_count`."""
+    sentinel_rows = sum(1 for r in capture.rows if r.analytic_group_code == EMPTY_GROUP_CODE)
+    assert capture.meta.empty_group_rows == sentinel_rows
+    assert capture.meta.empty_group_rows <= capture.meta.row_count
+    assert capture.meta.period_from_plan_rows <= capture.meta.row_count
 
 
 def test_channels_are_report_names(capture) -> None:  # type: ignore[no-untyped-def]

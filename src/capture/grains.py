@@ -23,27 +23,104 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import date, datetime
 from decimal import Decimal
 
 from src.capture.analytic_groups import AnalyticGroup
-from src.capture.model import CAPTURE_SOURCES, CaptureRow, Grain, as_ref
+from src.capture.model import (
+    CAPTURE_SOURCES,
+    EMPTY_GROUP_CODE,
+    EMPTY_GROUP_NAME,
+    CaptureRow,
+    Grain,
+    as_ref,
+)
 from src.config.resolved_params import CONTRACT_TYPE_WITH_TOLLER
 from src.models.tab_row import TabRow
+from src.transform.aggregate import as_date, month_start
 from src.transform.channel import classify_channel
 from src.transform.context import TransformContext
 from src.transform.launch import compute_birom
 
 logger = logging.getLogger("finplan")
 
-#: Код группы для строки, у которой аналитическая группа не определена. Пустая строка, а не `NULL`:
-#: та же причина, что и у пустой ссылки — «нет значения» должно быть обычным значением ключа.
+#: Год, ниже которого дата 1С — не дата, а её отсутствие.
 #:
-#: Такие строки **допустимы и не роняют захват**: отсутствие аналитической группы — свойство исходных
-#: данных (номенклатура без номенклатурной группы, строки B9b без документа-источника), а не дефект,
-#: внесённый захватом. Но и молчать о них нельзя: соединить их с выходом на этапе 3 будет нечем,
-#: поэтому их количество логируется и попадает в метаданные отдельным источником `''`.
-UNKNOWN_GROUP_CODE = ""
+#: 1С пишет в незаполненный реквизит «нулевую» дату (`0001-01-01`), а не `NULL`. Для правила `period`
+#: это принципиально: `НачалоМесяца(0001-01-01)` даёт формально валидный `date`, который прошёл бы и
+#: `NOT NULL` регистра, и INV-9, и осел бы в сводной фантомным периодом «январь 1 года». Хуже того, он
+#: **перекрыл бы** переход к следующему уровню правила — строка навсегда осталась бы с мусорной датой
+#: вместо периода из плана. Замер контракта §4.1: нулевая дата у 2 заявок из 66 264 — мало, но это
+#: молча неверное число, а не отказ (найдено гейтом `verifier`).
+_MIN_REAL_YEAR = 1900
+
+
+def real_month_start(value: date | datetime | None) -> date | None:
+    """Начало месяца, если значение — настоящая дата; иначе `None`.
+
+    Единая точка для всех уровней правила `period`: фильтр, стоящий только на одном из них, — ровно тот
+    случай, когда одно правило получает два поведения.
+    """
+    as_day = as_date(value)
+    if as_day is None or as_day.year < _MIN_REAL_YEAR:
+        return None
+    return month_start(as_day)
+
+
+def resolve_period(
+    row: TabRow, ctx: TransformContext
+) -> tuple[date | None, bool]:
+    """`period` строки захвата и признак «сработал третий уровень» (контракт §4.1).
+
+    ```
+    period = COALESCE( собственное выражение блока,
+                       НачалоМесяца(Заявка.ДатаАктуальности),
+                       НачалоМесяца(План.ДатаОкончанияОтгрузки) )
+    ```
+
+    **Правило закрывает пропуски, а не переводит блоки на одну ось.** Первый уровень не трогается:
+    `ФактПлан`, `ФактБрак` и `ОстатокПланов` считают дату сами, `ЗаяУтв` бакетится по `ДатаУтверждения`.
+    Второй закрывает `Остатки`, `ОстаткиНепр`, `ЗаяНеСогл` — те, у кого в эталоне стоит литерал `«Мес»`.
+    Третий нужен строкам **без заявки вообще**: у `ФактБрак` и у `ОстатокПланов` из `ОстаткиПланов.Итоги`
+    заявки нет по построению.
+
+    **Метка `«Мес»` сознательно не воспроизводится** (решение владельца 2026-08-18): выгрузка — сырьё для
+    отчёта, а не отчёт, и типом `date` литерал не выражается вовсе. Прежний порт сводил его к `None`,
+    из-за чего в регистре появлялись пустые значения.
+
+    **Все три уровня выводятся из данных строки, а не из даты прогона** — поэтому повтор захвата даёт тот
+    же `period`. Вариант «текущий месяц» этим свойством не обладает и потому отклонён: он сделал бы
+    `period` функцией дня запуска, а отпечаток — невоспроизводимым.
+
+    **Нулевая дата 1С не считается датой ни на одном уровне** (`real_month_start`): иначе она дала бы
+    формально валидный период и заодно перекрыла бы переход к следующему уровню.
+
+    Второй элемент кортежа — признак срабатывания **третьего** уровня ЭТОЙ функции. Тот же третий
+    уровень частично стоит и в SQL (`extract/sources/fact_plan.py` — `COALESCE(..., НачалоМесяца(
+    pl.ДатаОкончанияОтгрузки))` для `ФактПлан`; `plan_balances_src.py` — период B9b целиком из
+    `ДатаОкончанияОтгрузки`), и для правила такие строки приходят уже с готовым `period`, то есть
+    уровнем 1. Поэтому счётчик отвечает на вопрос «сколько строк ДОБРАЛА эта функция», а не «сколько
+    строк взяли период из плана» — второе больше (найдено гейтом `verifier`). Он попадает в счётчик метаданных:
+    строки, чей период выведен из плана, а не из заявки, иначе исчезли бы из вида (замер: 10 из 220 у
+    `ФактБрак`, 5 из 91 у `ОстатокПланов`).
+    """
+    if row.period is not None and row.period.year >= _MIN_REAL_YEAR:
+        return (row.period, False)
+
+    from_request = real_month_start(row.actuality_date)
+    if from_request is not None:
+        return (from_request, False)
+
+    if row.plan_ref is not None:
+        from_plan = real_month_start(ctx.plan_shipping_end.get(bytes(row.plan_ref)))
+        if from_plan is not None:
+            return (from_plan, True)
+
+    # Ни одного уровня: ни своей даты, ни заявки, ни плана с датой отгрузки. Возвращаем `None` — его
+    # поймает инвариант INV-9 и отклонит версию с разбивкой по источникам. Подставлять здесь что-либо
+    # значило бы выдумать плановый период, которого в данных нет (принцип I).
+    return (None, False)
 
 
 def _contract_type_d(row: TabRow) -> bool:
@@ -60,19 +137,24 @@ def to_capture_row(
     ctx: TransformContext,
     groups: dict[bytes, AnalyticGroup],
     grain: Grain,
-) -> CaptureRow:
-    """Одна строка `#таб` → строка захвата нужной гранулярности (до свёртки)."""
+) -> tuple[CaptureRow, bool]:
+    """Одна строка `#таб` → строка захвата нужной гранулярности (до свёртки).
+
+    Второй элемент — признак «`period` выведен третьим уровнем правила» (из плана, а не из заявки);
+    он копится в счётчик метаданных версии.
+    """
     channel = classify_channel(row, ctx)
     use_flag = compute_birom(row, channel, ctx) == 1
     group = groups.get(bytes(row.analytic_group_ref)) if row.analytic_group_ref else None
+    period, from_plan = resolve_period(row, ctx)
 
+    # Наименование берётся из справочника только вместе с кодом: код-сентинел и непустое наименование —
+    # противоречивая пара, которая сломала бы сверку колонка-в-колонку (в эталоне ячейка пуста).
     common = CaptureRow(
-        period=row.period,
+        period=period,
         channel=channel,
-        analytic_group_code=group.code if group else UNKNOWN_GROUP_CODE,
-        analytic_group_name=(
-            group.name if group else _name(ctx.analytic_group_names, row.analytic_group_ref)
-        ),
+        analytic_group_code=group.code if group else EMPTY_GROUP_CODE,
+        analytic_group_name=group.name if group else EMPTY_GROUP_NAME,
         source_code=row.source,
         contract_type_d=_contract_type_d(row),
         use_flag=use_flag,
@@ -80,8 +162,8 @@ def to_capture_row(
         mass_g=row.qty,
     )
     if grain == "summary":
-        return common
-    return replace(
+        return (common, from_plan)
+    return (replace(
         common,
         request_ref=as_ref(row.request_ref),
         request_name=_name(ctx.request_names, row.request_ref),
@@ -91,7 +173,28 @@ def to_capture_row(
         cw_name=_name(ctx.cw_names, row.cw_field3_ref),
         nomenclature_ref=as_ref(row.nomenclature_ref),
         plan_type_name=_name(ctx.plan_vidplana_names, row.plan_ref),
-    )
+    ), from_plan)
+
+
+@dataclass(frozen=True)
+class FoldResult:
+    """Строки захвата и счётчики применённых конвенций (контракт §4.1, §4.4).
+
+    Счётчики — **обязательное условие честности** обеих конвенций, а не диагностика на вырост. Сентинел
+    `'00000'` и период, выведенный из плана, выглядят в данных как обычные значения: без счётчиков через
+    полгода не отличить настоящую группу от заглушки, а строки с неразрешённой датой плана исчезнут из
+    вида совсем. Поэтому они едут в метаданные версии рядом с контрольными суммами.
+    """
+
+    rows: list[CaptureRow]
+    empty_group_rows: int
+    period_from_plan_rows: int
+
+    #: Счётчики считаются по строкам **захвата** (после свёртки), а не по строкам `#таб`, — чтобы их
+    #: можно было сопоставлять с `row_count` той же версии. Первая редакция считала до свёртки и давала
+    #: 261 при `row_count = 729`; выглядело как «36 % строк с заглушкой», хотя это были 261 строка `#таб`
+    #: из 83 143. Счётчик, единицы которого молча расходятся с `row_count`, вводит в заблуждение ровно
+    #: тот аудит, ради которого он и заведён.
 
 
 def fold(
@@ -99,16 +202,21 @@ def fold(
     ctx: TransformContext,
     groups: dict[bytes, AnalyticGroup],
     grain: Grain,
-) -> list[CaptureRow]:
+) -> FoldResult:
     """Свернуть `#таб` в строки захвата.
 
     В `summary` попадают только строки, идущие в отчёт (`use_flag`), — контракт §3: суточный слой и
     есть источник отчёта. В `detail` остаются обе группы: строки `use_flag = 0` нужны для разбора
     «почему не запущено», ради которого недельный слой и существует.
+
+    Счётчики считаются по строкам `#таб` **после** фильтров и **до** свёртки: свёртка склеивает строки
+    по ключу, и после неё «сколько строк получили сентинел» было бы уже не восстановить.
     """
     acc: dict[tuple[object, ...], CaptureRow] = {}
     skipped_nonpositive = 0
     skipped_sources: dict[str, int] = {}
+    #: Ключи строк захвата, в которые вложилась хотя бы одна строка `#таб` с периодом из плана.
+    keys_from_plan: set[tuple[object, ...]] = set()
     for row in rows:
         # Состав захвата — СЕМЬ источников (контракт §4.3). `#таб` шире: он несёт ещё `ЗаяФакт` (в
         # расчётных показателях отчёта не участвует) и `Коррект` (исключён вместе с задокументированной
@@ -121,10 +229,12 @@ def fold(
         if row.qty_pcs is None or row.qty_pcs <= 0:
             skipped_nonpositive += 1
             continue
-        capture_row = to_capture_row(row, ctx, groups, grain)
+        capture_row, period_from_plan = to_capture_row(row, ctx, groups, grain)
         if grain == "summary" and not capture_row.use_flag:
             continue
         key = capture_row.key(grain)
+        if period_from_plan:
+            keys_from_plan.add(key)
         existing = acc.get(key)
         if existing is None:
             acc[key] = capture_row
@@ -135,16 +245,26 @@ def fold(
                 mass_g=existing.mass_g + capture_row.mass_g,
             )
     result = list(acc.values())
+    empty_group_rows = sum(1 for r in result if r.analytic_group_code == EMPTY_GROUP_CODE)
+    period_from_plan_rows = sum(1 for r in result if r.key(grain) in keys_from_plan)
     logger.info(
         "Свёртка захвата (%s): строк=%d из #таб=%d (отброшено КоличествоШт<=0: %d; "
-        "источников вне состава семи: %s)",
+        "источников вне состава семи: %s); сентинел группы '%s' — %d строк; "
+        "период из плана (третий уровень) — %d строк",
         grain,
         len(result),
         len(rows),
         skipped_nonpositive,
         ", ".join(f"{k}={v}" for k, v in sorted(skipped_sources.items())) or "нет",
+        EMPTY_GROUP_CODE,
+        empty_group_rows,
+        period_from_plan_rows,
     )
-    return result
+    return FoldResult(
+        rows=result,
+        empty_group_rows=empty_group_rows,
+        period_from_plan_rows=period_from_plan_rows,
+    )
 
 
 def sort_canonically(rows: list[CaptureRow], grain: Grain) -> list[CaptureRow]:

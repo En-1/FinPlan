@@ -52,18 +52,18 @@ def _row(source: str, nomenclature: bytes | None = b"\x22" * 16) -> TabRow:
 
 def test_detail_keeps_rows_excluded_from_the_report() -> None:
     """`Остатки` без авторазмещения и склада-отправителя → Биром = 0; строка обязана остаться."""
-    rows = fold([_row("Остатки")], _ctx(), {}, "detail")
+    rows = fold([_row("Остатки")], _ctx(), {}, "detail").rows
     assert len(rows) == 1
     assert rows[0].use_flag is False
 
 
 def test_summary_drops_the_same_row() -> None:
     """Тот же вход в суточной гранулярности отбрасывается — слои различаются составом, не логикой."""
-    assert fold([_row("Остатки")], _ctx(), {}, "summary") == []
+    assert fold([_row("Остатки")], _ctx(), {}, "summary").rows == []
 
 
 def test_detail_has_all_five_extra_dimensions() -> None:
-    row = fold([_row("ФактПлан")], _ctx(), {}, "detail")[0]
+    row = fold([_row("ФактПлан")], _ctx(), {}, "detail").rows[0]
     for field in ("request_ref", "plan_ref", "cw_ref", "nomenclature_ref"):
         assert getattr(row, field) is not None, field
     assert row.plan_type_name is not None
@@ -71,7 +71,7 @@ def test_detail_has_all_five_extra_dimensions() -> None:
 
 def test_missing_reference_becomes_empty_ref_not_none() -> None:
     """Пустая ссылка — 16 нулевых байт (контракт §4.4): `NULL` в ключе имеет особую семантику."""
-    row = fold([_row("ФактПлан", nomenclature=None)], _ctx(), {}, "detail")[0]
+    row = fold([_row("ФактПлан", nomenclature=None)], _ctx(), {}, "detail").rows[0]
     assert row.nomenclature_ref == EMPTY_REF
     assert row.plan_ref == EMPTY_REF, "у строки нет плана — тоже пустая ссылка, а не None"
 
@@ -93,11 +93,11 @@ def test_empty_and_missing_reference_are_distinguishable_after_serialization(
     from pathlib import Path
 
     path = Path(str(tmp_path)) / "rows.csv.gz"
-    detail_rows = fold([_row("ФактПлан", nomenclature=None)], _ctx(), {}, "detail")
+    detail_rows = fold([_row("ФактПлан", nomenclature=None)], _ctx(), {}, "detail").rows
     write_rows_csv_gz(path, detail_rows, "detail")
     assert read_rows_csv_gz(path, "detail")[0].nomenclature_ref == EMPTY_REF
 
-    summary_rows = fold([_row("ФактПлан")], _ctx(), {}, "summary")
+    summary_rows = fold([_row("ФактПлан")], _ctx(), {}, "summary").rows
     write_rows_csv_gz(path, summary_rows, "summary")
     assert read_rows_csv_gz(path, "summary")[0].nomenclature_ref is None
 

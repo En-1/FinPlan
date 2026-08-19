@@ -745,6 +745,8 @@ def capture_cmd(
                     "fingerprint": meta.fingerprint,
                     "readiness": meta.readiness.overall,
                     "unresolved_group_codes": dict(meta.unknown_group_codes),
+                    "empty_group_rows": meta.empty_group_rows,
+                    "period_from_plan_rows": meta.period_from_plan_rows,
                     "checksums": {
                         source: {
                             "row_count": c.row_count,
@@ -1007,7 +1009,7 @@ def capture_verify_cmd(
         )
         ctx = load_context(conn, tab)
         groups = load_bi_groups(conn, {r.analytic_group_ref for r in tab if r.analytic_group_ref})
-        live_rows = fold(tab, ctx, groups, meta.grain)
+        live_rows = fold(tab, ctx, groups, meta.grain).rows
 
     from_capture = build_pivot(captured_rows, meta.grain)
     from_live = build_pivot(live_rows, meta.grain)

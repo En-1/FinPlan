@@ -200,6 +200,8 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
             # Наша сторона проверки кодов: сервис вернёт свой список незнакомых, но наш снят на
             # момент захвата и против нашего зеркала, и эти два списка могут не совпасть.
             "unresolved_group_codes": dict(sorted(meta.unknown_group_codes.items())),
+            "empty_group_rows": meta.empty_group_rows,
+            "period_from_plan_rows": meta.period_from_plan_rows,
             "tool_version": meta.tool_version,
             "created_at": meta.created_at.isoformat(),
             "readiness": {

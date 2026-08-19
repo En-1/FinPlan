@@ -92,7 +92,7 @@ def saved_capture(tmp_path_factory: pytest.TempPathFactory):  # type: ignore[no-
         # Живая сторона — тот же `#таб` на том же `as_of`, свёрнутый теми же функциями.
         ctx = load_context(conn, tab)
         groups = load_bi_groups(conn, {r.analytic_group_ref for r in tab if r.analytic_group_ref})
-        live_rows = fold(tab, ctx, groups, "summary")
+        live_rows = fold(tab, ctx, groups, "summary").rows
 
     return store, meta, live_rows
 

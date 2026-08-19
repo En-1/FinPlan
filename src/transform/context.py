@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import pyodbc
@@ -82,6 +82,10 @@ class TransformContext:
     cw_names: dict[bytes, str] = field(default_factory=dict)              # КС1 → наименование (отчёт)
     request_names: dict[bytes, str] = field(default_factory=dict)         # заявка/корр.заявки → представление
     plan_names: dict[bytes, str] = field(default_factory=dict)            # план → представление
+    #: План → `ДатаОкончанияОтгрузки`. Третий уровень правила `period` (контракт §4.1): нужен строкам
+    #: **без заявки вообще** — у `ФактБрак` и у `ОстатокПланов` из `ОстаткиПланов.Итоги`, где заявки нет
+    #: по построению. Правило взято из самого эталона: он так считает период в B1/B9b.
+    plan_shipping_end: dict[bytes, date] = field(default_factory=dict)
 
     def flags(self, node: bytes | None) -> ChannelFlags:
         if node is None:
@@ -103,14 +107,17 @@ def load_context(conn: pyodbc.Connection, rows: list[TabRow]) -> TransformContex
     warehouse_names = _names(conn, "Справочники.Склады", sender_refs)
     analytic_group_names = _names(conn, "Справочники.АналитическиеГруппы", ag_refs)
 
-    # ВидПлана-наименование по плану: план → ВидПлана → наименование
+    # ВидПлана-наименование и дата окончания отгрузки по плану — одним запросом: обе величины лежат в
+    # `Документы.План`, и разносить их на два обращения значило бы платить лишним round-trip за ничто.
     plan_vidplana_names: dict[bytes, str] = {}
+    plan_shipping_end: dict[bytes, date] = {}
     clean_plans = [r for r in plan_refs if r]
     for i in range(0, len(clean_plans), _BATCH):
         chunk = clean_plans[i : i + _BATCH]
         ph = ", ".join("?" for _ in chunk)
         q = (
-            "SELECT pl.Ссылка AS ref, vp.Наименование AS name "
+            "SELECT pl.Ссылка AS ref, vp.Наименование AS name, "
+            "pl.ДатаОкончанияОтгрузки AS shipping_end "
             "FROM bigsoft5_bi_storage.dbo.[Документы.План] pl "
             "LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.КлассификаторВидовПланов] vp ON vp.Ссылка = pl.ВидПлана "
             f"WHERE pl.Ссылка IN ({ph})"
@@ -118,6 +125,14 @@ def load_context(conn: pyodbc.Connection, rows: list[TabRow]) -> TransformContex
         for row in fetch_all(conn, q, tuple(chunk)):
             if row.name is not None:
                 plan_vidplana_names[bytes(row.ref)] = row.name
+            shipping_end = row.shipping_end
+            if shipping_end is not None:
+                # Отдаём как есть, включая «нулевую» дату 1С: отсеивает её правило периода
+                # (`grains.real_month_start`), одной проверкой для всех уровней. Фильтровать ещё и здесь
+                # значило бы держать одно правило в двух местах.
+                plan_shipping_end[bytes(row.ref)] = (
+                    shipping_end.date() if isinstance(shipping_end, datetime) else shipping_end
+                )
 
     # Имена КС1 для отчёта (склад ИЛИ контрагент)
     cw_names = {ref: a.name for ref, a in ks_attr.items() if a.name}
@@ -149,4 +164,5 @@ def load_context(conn: pyodbc.Connection, rows: list[TabRow]) -> TransformContex
         warehouse_names=warehouse_names, analytic_group_names=analytic_group_names,
         plan_vidplana_names=plan_vidplana_names, cw_names=cw_names,
         request_names=request_names, plan_names=plan_names,
+        plan_shipping_end=plan_shipping_end,
     )

@@ -57,14 +57,22 @@ class AggRow:
     warehouse_sender_ref: bytes | None
 
 
-def _month_start(d: date | None) -> date | None:
+def month_start(d: date | None) -> date | None:
+    """Начало месяца — общая ось бакетирования отчёта и правила `period` захвата (контракт §4.1)."""
     return date(d.year, d.month, 1) if d is not None else None
 
 
-def _as_date(v: date | datetime | None) -> date | None:
+def as_date(v: date | datetime | None) -> date | None:
+    """`datetime` → `date`; `None` остаётся `None`."""
     if isinstance(v, datetime):
         return v.date()
     return v
+
+
+#: Прежние приватные имена: публичными они стали, когда правило `period` захвата начало переиспользовать
+#: ту же ось (контракт §4.1). Псевдонимы сохранены, чтобы не переписывать вызовы внутри модуля.
+_month_start = month_start
+_as_date = as_date
 
 
 def aggregate(rows: list[TabRow], ctx: TransformContext) -> list[AggRow]:

@@ -87,6 +87,8 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
         "created_by": meta.created_by,
         "tool_version": meta.tool_version,
         "unknown_group_codes": dict(sorted(meta.unknown_group_codes.items())),
+        "empty_group_rows": meta.empty_group_rows,
+        "period_from_plan_rows": meta.period_from_plan_rows,
         "sources": [
             {**asdict(s), "vintage": s.vintage.isoformat() if s.vintage else None}
             for s in meta.sources
@@ -132,6 +134,8 @@ def _meta_from_json(data: Any) -> CaptureMeta:
         # `.get`, а не `[...]`: версии, снятые до 2026-08-18, поля не имеют, и падать на их чтении
         # означало бы потерять уже собранный аудит входов ради формальности.
         unknown_group_codes=dict(data.get("unknown_group_codes") or {}),
+        empty_group_rows=int(data.get("empty_group_rows") or 0),
+        period_from_plan_rows=int(data.get("period_from_plan_rows") or 0),
         sources=tuple(
             SourceStamp(
                 **{

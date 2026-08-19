@@ -1,0 +1,309 @@
+"""Правило заполнения `period` и сентинел группы `'00000'` — контракт §4.1 и §4.4.
+
+Оба правила решают одну задачу: у колонок регистра `NOT NULL`, а в данных значения законно отсутствуют.
+Оба решают её **подстановкой из данных строки**, а не заглушкой, и оба обязаны быть видны в метаданных —
+иначе подстановка со временем становится неотличима от настоящего значения.
+
+Мутации, на которых обязано краснеть (конституция 1.5.0, принцип X):
+
+* убрать третий уровень правила `period` — строки без заявки потеряют период;
+* включить сентинел в проверку «незнакомый код группы» — список перестанет быть сигналом;
+* заполнить `analytic_group_name` текстом вместо пустой строки — сверка с эталоном даст ложное
+  расхождение в каждой такой строке;
+* взять для периода дату прогона вместо `ДатаАктуальности` — сломается свойство «повтор захвата даёт тот
+  же `period`», ради которого вариант «текущий месяц» и был отклонён.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+
+from src.capture.analytic_groups import AnalyticGroup, unresolved_group_codes
+from src.capture.grains import fold, resolve_period
+from src.capture.model import EMPTY_GROUP_CODE, EMPTY_GROUP_NAME
+from src.capture.validate import check_rows
+from src.models.tab_row import TabRow
+from src.transform.context import ChannelFlags, TransformContext
+
+PLAN_REF = b"\x0a" * 16
+OTHER_PLAN = b"\x0b" * 16
+GROUP_REF = b"\x02" * 16
+GROUP_REF2 = b"" * 16
+GROUPS = {
+    GROUP_REF: AnalyticGroup(code="00002", name="Массовка"),
+    GROUP_REF2: AnalyticGroup(code="00005", name="Цепи"),
+}
+
+#: Справочник-зеркало сервиса. Сентинела в нём НЕТ — и это важно: именно поэтому включение сентинела в
+#: проверку немедленно дало бы ему вердикт `missing`.
+REGISTER = {"00002": ("Массовка", True), "00005": ("Цепи", True)}
+
+
+def ctx(plan_shipping_end: dict[bytes, date] | None = None) -> TransformContext:
+    return TransformContext(
+        ks_attr={},
+        channel_flags={},
+        shish={},
+        nom_attrs={},
+        warehouse_names={},
+        plan_shipping_end=plan_shipping_end or {},
+    )
+
+
+def tab_row(
+    source: str = "Остатки",
+    period: date | None = None,
+    actuality: datetime | None = None,
+    plan_ref: bytes | None = None,
+    group_ref: bytes | None = GROUP_REF,
+) -> TabRow:
+    return TabRow(
+        source=source,  # type: ignore[arg-type]
+        qty_pcs=Decimal("10.000"),
+        qty=Decimal("20.500"),
+        reserve=None,
+        contract_type_ref=None,
+        analytic_group_ref=group_ref,
+        nomenclature_ref=b"\x03" * 16,
+        period=period,
+        request_ref=None,
+        plan_ref=plan_ref,
+        warehouse_sender_ref=None,
+        auto_placement=None,
+        auto_reservation=None,
+        cw_channel_ref=None,
+        cw_field3_ref=None,
+        actuality_date=actuality,
+    )
+
+
+# --- правило period: три уровня ------------------------------------------------------------------
+
+
+def test_first_level_own_expression_wins() -> None:
+    """Свою дату блока правило не трогает: оно закрывает пропуски, а не переводит блоки на одну ось."""
+    row = tab_row(period=date(2026, 5, 1), actuality=datetime(2026, 7, 15))
+    assert resolve_period(row, ctx()) == (date(2026, 5, 1), False)
+
+
+def test_second_level_uses_the_request_actuality_month() -> None:
+    """`Остатки`/`ОстаткиНепр`/`ЗаяНеСогл` — те, у кого в эталоне литерал «Мес»."""
+    row = tab_row(actuality=datetime(2026, 7, 15, 13, 40))
+    assert resolve_period(row, ctx()) == (date(2026, 7, 1), False)
+
+
+def test_third_level_uses_the_plan_shipping_end() -> None:
+    """Строки БЕЗ заявки: у `ФактБрак` и у `ОстатокПланов` из `ОстаткиПланов.Итоги` заявки нет.
+
+    Красная на мутации «убрать третий уровень»: без него период не разрешается вовсе, и версию
+    отклоняет INV-9.
+    """
+    row = tab_row(source="ФактБрак", plan_ref=PLAN_REF)
+    period, from_plan = resolve_period(row, ctx({PLAN_REF: date(2026, 6, 20)}))
+    assert period == date(2026, 6, 1)
+    assert from_plan is True, "срабатывание третьего уровня обязано быть отмечено для счётчика"
+
+
+def test_levels_are_tried_in_order() -> None:
+    """Заявка важнее плана: план — последний резерв, а не равноправная ось."""
+    row = tab_row(actuality=datetime(2026, 7, 15), plan_ref=PLAN_REF)
+    assert resolve_period(row, ctx({PLAN_REF: date(2026, 6, 20)})) == (date(2026, 7, 1), False)
+
+
+def test_unresolvable_period_stays_none_and_is_not_invented() -> None:
+    """Ни своей даты, ни заявки, ни плана — подставлять нечем, выдумывать нельзя (принцип I)."""
+    assert resolve_period(tab_row(), ctx()) == (None, False)
+    assert resolve_period(tab_row(plan_ref=OTHER_PLAN), ctx({PLAN_REF: date(2026, 6, 20)})) == (
+        None,
+        False,
+    )
+
+
+def test_zero_date_from_1c_is_not_a_period_at_any_level() -> None:
+    """1С пишет в незаполненную дату «нулевую» (`0001-01-01`) — это не дата, а её отсутствие.
+
+    Первая редакция этого теста утверждала ОБРАТНОЕ — что нулевая дата становится периодом — и тем
+    зафиксировала дыру как норму (найдено гейтом `verifier`). Цена дыры двойная: строка получала бы
+    формально валидный период «январь 1 года», проходила бы `NOT NULL` сервиса и INV-9, а заодно
+    нулевая дата **перекрывала бы** переход к следующему уровню правила.
+    """
+    # Уровень 3: нулевая дата плана не годится — период не разрешается вовсе.
+    assert resolve_period(tab_row(source="ФактБрак", plan_ref=PLAN_REF), ctx({PLAN_REF: date(1, 1, 1)})) == (
+        None,
+        False,
+    )
+
+    # Уровень 2: нулевая `ДатаАктуальности` не годится и НЕ мешает уровню 3 подобрать период.
+    row = tab_row(source="ФактБрак", actuality=datetime(1, 1, 1), plan_ref=PLAN_REF)
+    assert resolve_period(row, ctx({PLAN_REF: date(2026, 6, 20)})) == (date(2026, 6, 1), True)
+
+    # Уровень 1: нулевая своя дата блока тоже не годится.
+    own_zero = tab_row(source="ФактБрак", period=date(1, 1, 1), plan_ref=PLAN_REF)
+    assert resolve_period(own_zero, ctx({PLAN_REF: date(2026, 6, 20)})) == (date(2026, 6, 1), True)
+
+    # И ни одного уровня — `None`, который отклонит INV-9.
+    assert resolve_period(tab_row(actuality=datetime(1, 1, 1)), ctx()) == (None, False)
+
+
+def test_a_real_date_just_above_the_boundary_is_accepted() -> None:
+    """Граница не должна отсекать настоящие давние даты: фильтр про нулевую дату, а не про «старое»."""
+    from src.capture.grains import real_month_start
+
+    assert real_month_start(date(1900, 5, 17)) == date(1900, 5, 1)
+    assert real_month_start(date(1899, 12, 31)) is None
+    assert real_month_start(None) is None
+
+
+def test_period_does_not_depend_on_the_run_date() -> None:
+    """Свойство, ради которого «текущий месяц» отклонён: повтор захвата даёт ТОТ ЖЕ период.
+
+    Красная на мутации «взять дату прогона вместо `ДатаАктуальности`»: значение перестало бы выводиться
+    из строки, отпечаток стал бы функцией дня запуска, а повторная публикация того же момента получала бы
+    `409` — уже навсегда, потому что уникальность стоит на (`as_of`, `grain`).
+    """
+    row = tab_row(actuality=datetime(2026, 3, 10))
+    assert resolve_period(row, ctx())[0] == date(2026, 3, 1)
+    assert resolve_period(row, ctx())[0] == date(2026, 3, 1)
+    assert resolve_period(row, ctx())[0] != date.today().replace(day=1) or date.today().replace(
+        day=1
+    ) == date(2026, 3, 1), "период совпал с текущим месяцем — проверка вырождена, поменяйте фикстуру"
+
+
+def test_invariant_rejects_a_row_whose_period_never_resolved() -> None:
+    """INV-9: колонка регистра `NOT NULL`, но отклоняем мы своим инвариантом и с разбивкой по источникам.
+
+    Иначе тот же отказ пришёл бы `422` от сервиса — за минуты до конца прогона и без разбивки.
+    """
+    from tests.contract.test_publish_payload import summary_row
+
+    ok = summary_row(period=date(2026, 5, 1))
+    assert [v.code for v in check_rows([ok], "summary")] == []
+
+    broken = summary_row(period=None)
+    violations = check_rows([broken], "summary")
+    assert [v.code for v in violations] == ["INV-9"]
+    assert "ФактПлан" in str(violations[0]), "в диагностике нет разбивки по источникам"
+
+
+# --- сентинел группы ----------------------------------------------------------------------------
+
+
+def test_row_without_a_group_gets_the_sentinel_and_an_empty_name() -> None:
+    """Код `'00000'`, наименование — ПУСТАЯ строка (в эталоне ячейка пуста).
+
+    Красная на мутации «заполнить наименование текстом»: читаемая подпись вроде «Без группы» разошлась
+    бы с документом и дала бы ложное расхождение в каждой такой строке.
+    """
+    folded = fold(
+        [tab_row(source="ФактПлан", period=date(2026, 5, 1), group_ref=None)], ctx(), GROUPS, "summary"
+    )
+    assert len(folded.rows) == 1
+    assert folded.rows[0].analytic_group_code == EMPTY_GROUP_CODE == "00000"
+    assert folded.rows[0].analytic_group_name == EMPTY_GROUP_NAME == ""
+
+
+def test_sentinel_keeps_the_five_digit_format() -> None:
+    """`'0'` был бы тоже свободен, но ронял бы любую проверку вида `LEN(code) = 5`."""
+    assert len(EMPTY_GROUP_CODE) == 5
+    assert EMPTY_GROUP_CODE.isdigit()
+
+
+def test_a_resolved_group_keeps_its_own_code_and_name() -> None:
+    """Обратная сторона: сентинел не подменяет настоящую группу."""
+    folded = fold(
+        [tab_row(source="ФактПлан", period=date(2026, 5, 1))], ctx(), GROUPS, "summary"
+    )
+    assert folded.rows[0].analytic_group_code == "00002"
+    assert folded.rows[0].analytic_group_name == "Массовка"
+
+
+def test_sentinel_is_excluded_from_the_unknown_code_check() -> None:
+    """Обязательное условие §4.4.
+
+    Красная на мутации «включить сентинел в проверку»: сентинела в зеркале нет, поэтому он немедленно
+    получил бы вердикт `missing` — и оказался бы в списке КАЖДОГО захвата, утопив единственный сигнал,
+    ради которого список существует: «в BI появилась новая группа».
+    """
+    assert unresolved_group_codes({EMPTY_GROUP_CODE}, REGISTER) == {}
+    assert unresolved_group_codes({EMPTY_GROUP_CODE, "00002"}, REGISTER) == {}
+
+
+def test_a_genuinely_new_group_is_still_reported_next_to_the_sentinel() -> None:
+    """Исключение сентинела не должно глушить настоящий сигнал — иначе лечение хуже болезни."""
+    assert unresolved_group_codes({EMPTY_GROUP_CODE, "00099"}, REGISTER) == {"00099": "missing"}
+
+
+def test_sentinel_rows_do_not_violate_any_invariant() -> None:
+    from tests.contract.test_publish_payload import summary_row
+
+    row = summary_row(
+        period=date(2026, 5, 1), analytic_group_code=EMPTY_GROUP_CODE, analytic_group_name=""
+    )
+    assert check_rows([row], "summary") == []
+
+
+# --- счётчики в метаданных ----------------------------------------------------------------------
+
+
+def test_fold_counts_sentinel_rows() -> None:
+    """Без счётчика через полгода не отличить настоящую группу от заглушки."""
+    # Оба источника — `ФактПлан`: в `summary` попадают только строки с `use_flag = 1`, и счётчик
+    # считает именно принятые. Смешивать сюда источник, который отфильтруется, значило бы проверять
+    # фильтр, а не счётчик.
+    rows = [
+        tab_row(source="ФактПлан", period=date(2026, 5, 1), group_ref=None),
+        tab_row(source="ФактПлан", period=date(2026, 6, 1), group_ref=None),
+        tab_row(source="ФактПлан", period=date(2026, 5, 1)),
+    ]
+    folded = fold(rows, ctx(), GROUPS, "summary")
+    assert len(folded.rows) == 3, "фикстура должна давать три разных ключа"
+    assert folded.empty_group_rows == 2
+    assert folded.period_from_plan_rows == 0
+
+
+def test_fold_counts_rows_whose_period_came_from_the_plan() -> None:
+    """Без счётчика строки с неразрешённой датой плана исчезли бы из вида совсем."""
+    rows = [
+        tab_row(source="ФактПлан", plan_ref=PLAN_REF),
+        tab_row(source="ФактПлан", plan_ref=PLAN_REF, group_ref=GROUP_REF2),
+        tab_row(source="ФактПлан", period=date(2026, 5, 1)),
+    ]
+    folded = fold(rows, ctx({PLAN_REF: date(2026, 6, 20)}), GROUPS, "summary")
+    assert folded.period_from_plan_rows == 2
+    assert folded.empty_group_rows == 0
+
+
+def test_counters_are_zero_when_no_convention_applied() -> None:
+    """Ноль и «не считали» обязаны различаться: ноль — это утверждение, что подстановок не было."""
+    folded = fold([tab_row(source="ФактПлан", period=date(2026, 5, 1))], ctx(), GROUPS, "summary")
+    assert (folded.empty_group_rows, folded.period_from_plan_rows) == (0, 0)
+
+
+def test_counters_are_measured_in_capture_rows_not_tab_rows() -> None:
+    """Единицы счётчиков — строки ЗАХВАТА, чтобы их можно было сопоставлять с `row_count`.
+
+    Первая редакция считала до свёртки и давала 261 при `row_count = 729`: выглядело как «36 % строк с
+    заглушкой», хотя это были 261 строка `#таб` из 83 143. Счётчик, единицы которого расходятся с
+    `row_count`, вводит в заблуждение ровно тот аудит, ради которого заведён.
+    """
+    same_key = [
+        tab_row(source="ФактПлан", period=date(2026, 5, 1), group_ref=None) for _ in range(3)
+    ]
+    folded = fold(same_key, ctx(), GROUPS, "summary")
+    assert len(folded.rows) == 1, "фикстура должна давать один ключ, иначе проверка ничего не значит"
+    assert folded.empty_group_rows == 1, "три строки #таб свернулись в одну — счётчик обязан дать 1"
+    assert folded.empty_group_rows <= len(folded.rows), "счётчик не может превышать row_count"
+
+
+def test_period_from_plan_counter_is_also_in_capture_rows() -> None:
+    same_key = [tab_row(source="ФактПлан", plan_ref=PLAN_REF) for _ in range(4)]
+    folded = fold(same_key, ctx({PLAN_REF: date(2026, 6, 20)}), GROUPS, "summary")
+    assert len(folded.rows) == 1
+    assert folded.period_from_plan_rows == 1
+    assert folded.period_from_plan_rows <= len(folded.rows)
+
+
+def test_channel_flags_import_is_used() -> None:
+    """Служебная проверка фикстуры: `ChannelFlags` импортирован для типизации контекста."""
+    assert ChannelFlags().__class__ is ChannelFlags

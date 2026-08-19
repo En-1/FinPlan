@@ -26,7 +26,7 @@ import pyodbc
 from src.capture.analytic_groups import load_bi_groups, unresolved_group_codes
 from src.capture.fingerprint import checksums, fingerprint
 from src.capture.grains import fold
-from src.capture.model import CaptureMeta, CaptureRow, Grain, ReadinessVerdict, SourceStamp
+from src.capture.model import EMPTY_GROUP_CODE, CaptureMeta, CaptureRow, Grain, ReadinessVerdict, SourceStamp
 from src.capture.readiness import (
     propagation_result,
     stability_probe,
@@ -178,8 +178,12 @@ def build_capture(
     group_refs = {r.analytic_group_ref for r in tab if r.analytic_group_ref}
     groups = load_bi_groups(conn, group_refs)
 
-    rows = fold(tab, ctx, groups, grain)
-    used_codes = {r.analytic_group_code for r in rows if r.analytic_group_code}
+    folded = fold(tab, ctx, groups, grain)
+    rows = folded.rows
+    # Сентинел `'00000'` и пустой код отсеивает сама проверка (`unresolved_group_codes`,
+    # контракт §4.4) — здесь передаётся всё население кодов, без предварительной фильтрации: держать
+    # одно правило в двух местах значит получить два места, где его можно забыть.
+    used_codes = {r.analytic_group_code for r in rows}
     unknown_codes = unresolved_group_codes(used_codes, register_groups)
     if unknown_codes:
         logger.warning(
@@ -204,11 +208,31 @@ def build_capture(
             ", ".join(f"{k}={v}" for k, v in sorted(by_source.items())),
         )
 
-    ungrouped = sum(1 for r in rows if not r.analytic_group_code)
+    # Считаем по СЕНТИНЕЛУ, а не по пустой строке: с 2026-08-18 код отсутствующей группы — `'00000'`
+    # (контракт §4.4), и прежнее условие `not r.analytic_group_code` стало тождественно ложным, то есть
+    # предупреждение молча умерло бы вместе с введением сентинела.
+    # «Ссылка группы есть, но не разрешилась в BI» — ОТДЕЛЬНЫЙ сигнал, а не часть `empty_group_rows`.
+    # Сентинел делает два случая неотличимыми в данных, а из проверки незнакомых кодов он исключён,
+    # поэтому разрыв синхронизации справочника иначе растворился бы без следа. Лечатся они по-разному:
+    # «ссылки нет» — мастер-данными в 1С, «не резолвится» — синхронизацией BI (найдено гейтом verifier).
+    unresolved_refs = sum(
+        1 for r in tab
+        if r.analytic_group_ref is not None and bytes(r.analytic_group_ref) not in groups
+    )
+    if unresolved_refs:
+        logger.warning(
+            "Ссылок аналитических групп, не разрешённых в BI: %d строк #таб — это разрыв синхронизации "
+            "справочника, а не отсутствие группы в номенклатуре; такие строки получили сентинел '%s' "
+            "и в unknown_group_codes не попадут",
+            unresolved_refs, EMPTY_GROUP_CODE,
+        )
+
+    ungrouped = sum(1 for r in rows if r.analytic_group_code == EMPTY_GROUP_CODE)
     if ungrouped:
         logger.warning(
-            "Строк без аналитической группы: %d из %d — на этапе 3 их не с чем сопоставить в выходе",
-            ungrouped, len(rows),
+            "Строк с сентинелом группы '%s': %d из %d — на этапе 3 их не с чем сопоставить в выходе; "
+            "число уехало в метаданные версии (empty_group_rows)",
+            EMPTY_GROUP_CODE, ungrouped, len(rows),
         )
 
     sums = checksums(rows)
@@ -234,6 +258,8 @@ def build_capture(
         created_by=getpass.getuser(),
         tool_version=TOOL_VERSION,
         unknown_group_codes=unknown_codes,
+        empty_group_rows=folded.empty_group_rows,
+        period_from_plan_rows=folded.period_from_plan_rows,
     )
     logger.info(
         "Захват собран: as_of=%s, grain=%s, строк=%d, отпечаток=%s",

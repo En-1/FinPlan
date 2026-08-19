@@ -11,7 +11,8 @@ from datetime import date
 from decimal import Decimal
 
 from src.capture.analytic_groups import AnalyticGroup
-from src.capture.grains import UNKNOWN_GROUP_CODE, by_source, fold, sort_canonically, totals
+from src.capture.grains import by_source, fold, sort_canonically, totals
+from src.capture.model import EMPTY_GROUP_CODE
 from src.capture.model import EMPTY_REF
 from src.models.tab_row import TabRow
 from src.transform.aggregate import aggregate
@@ -81,7 +82,7 @@ def test_summary_totals_equal_report_aggregation() -> None:
     report_pcs = sum((a.qty_pcs for a in agg if a.birom == 1), Decimal(0))
     report_mass = sum((a.qty for a in agg if a.birom == 1), Decimal(0))
 
-    capture_pcs, capture_mass = totals(fold(rows, ctx, GROUPS, "summary"))
+    capture_pcs, capture_mass = totals(fold(rows, ctx, GROUPS, "summary").rows)
     assert capture_pcs == report_pcs
     assert capture_mass == report_mass
 
@@ -90,8 +91,8 @@ def test_detail_totals_equal_summary_totals_on_reporting_rows() -> None:
     """Детальная свёртка — измельчение той же выборки, а не другая выборка."""
     rows = [_row(nomenclature=bytes([i]) * 16) for i in range(1, 4)]
     ctx = _ctx()
-    summary = fold(rows, ctx, GROUPS, "summary")
-    detail = [r for r in fold(rows, ctx, GROUPS, "detail") if r.use_flag]
+    summary = fold(rows, ctx, GROUPS, "summary").rows
+    detail = [r for r in fold(rows, ctx, GROUPS, "detail").rows if r.use_flag]
     assert totals(detail) == totals(summary)
 
 
@@ -112,14 +113,14 @@ def test_nonpositive_rows_are_dropped_like_in_the_report() -> None:
         _row(qty_pcs="0", mass="99.000", period=date(2026, 9, 1)),
         _row(qty_pcs="-3", mass="7.000", period=date(2026, 10, 1)),
     ]
-    captured = fold(rows, ctx, GROUPS, "summary")
+    captured = fold(rows, ctx, GROUPS, "summary").rows
     assert len(captured) == 1, "нулевая и отрицательная строки обязаны исчезнуть целиком"
     assert totals(captured) == (Decimal(10), Decimal("20.500"))
 
 
 def test_negative_quantity_never_reaches_the_capture() -> None:
     """Отрицательные штуки в `#таб` встречаются; в отчёт они не идут, значит и в захват — тоже."""
-    captured = fold([_row(qty_pcs="-5", mass="-9.000")], _ctx(), GROUPS, "detail")
+    captured = fold([_row(qty_pcs="-5", mass="-9.000")], _ctx(), GROUPS, "detail").rows
     assert captured == []
 
 
@@ -137,7 +138,7 @@ def test_sources_outside_the_seven_are_excluded_offline() -> None:
         _row(source="Коррект", period=date(2026, 10, 1)),
     ]
     for grain in ("summary", "detail"):
-        captured = fold(rows, ctx, GROUPS, grain)  # type: ignore[arg-type]
+        captured = fold(rows, ctx, GROUPS, grain).rows  # type: ignore[arg-type]
         assert {r.source_code for r in captured} == {"ФактПлан"}, grain
 
 
@@ -150,7 +151,7 @@ def test_all_seven_sources_pass_through() -> None:
         _row(source=src, period=date(2026, 1 + i, 1))
         for i, src in enumerate(CAPTURE_SOURCES)
     ]
-    captured = fold(rows, ctx, GROUPS, "detail")
+    captured = fold(rows, ctx, GROUPS, "detail").rows
     assert {r.source_code for r in captured} == set(CAPTURE_SOURCES)
 
 
@@ -160,7 +161,7 @@ def test_summary_folds_away_nomenclature() -> None:
     """Разная номенклатура одной группы схлопывается в одну сводную строку."""
     ctx = _ctx()
     rows = [_row(nomenclature=b"\x01" * 16), _row(nomenclature=b"\x02" * 16)]
-    captured = fold(rows, ctx, GROUPS, "summary")
+    captured = fold(rows, ctx, GROUPS, "summary").rows
     assert len(captured) == 1
     assert captured[0].qty_pcs == Decimal(20)
 
@@ -168,21 +169,21 @@ def test_summary_folds_away_nomenclature() -> None:
 def test_detail_keeps_nomenclature_apart() -> None:
     ctx = _ctx()
     rows = [_row(nomenclature=b"\x01" * 16), _row(nomenclature=b"\x02" * 16)]
-    captured = fold(rows, ctx, GROUPS, "detail")
+    captured = fold(rows, ctx, GROUPS, "detail").rows
     assert len(captured) == 2
     assert {r.nomenclature_ref for r in captured} == {b"\x01" * 16, b"\x02" * 16}
 
 
 def test_summary_has_no_detail_dimensions() -> None:
     """В сводной гранулярности дополнительных измерений нет вовсе — это не «пустые значения»."""
-    captured = fold([_row()], _ctx(), GROUPS, "summary")[0]
+    captured = fold([_row()], _ctx(), GROUPS, "summary").rows[0]
     assert captured.nomenclature_ref is None
     assert captured.request_ref is None
     assert captured.plan_type_name is None
 
 
 def test_detail_fills_names_and_plan_type() -> None:
-    captured = fold([_row()], _ctx(), GROUPS, "detail")[0]
+    captured = fold([_row()], _ctx(), GROUPS, "detail").rows[0]
     assert captured.request_name == "Заявка 1 от 01.08.2026 0:00:00"
     assert captured.plan_type_name == "План ручной сборки"
     assert captured.cw_name == "Склад отгрузки"
@@ -190,7 +191,7 @@ def test_detail_fills_names_and_plan_type() -> None:
 
 def test_empty_reference_is_zero_bytes_not_none() -> None:
     """Конвенция 1С: пустая ссылка — 16 нулевых байт (контракт §4.4)."""
-    captured = fold([_row(nomenclature=None)], _ctx(), GROUPS, "detail")[0]
+    captured = fold([_row(nomenclature=None)], _ctx(), GROUPS, "detail").rows[0]
     assert captured.nomenclature_ref == EMPTY_REF
 
 
@@ -199,17 +200,17 @@ def test_summary_contains_only_reporting_rows() -> None:
     ctx = _ctx()
     # `Остатки` без авторазмещения и без склада-отправителя → Биром = 0 (launch.py, ветвь «иначе»).
     rows = [_row(source="Остатки"), _row(source="ФактПлан", nomenclature=b"\x07" * 16)]
-    summary = fold(rows, ctx, GROUPS, "summary")
-    detail = fold(rows, ctx, GROUPS, "detail")
+    summary = fold(rows, ctx, GROUPS, "summary").rows
+    detail = fold(rows, ctx, GROUPS, "detail").rows
     assert all(r.use_flag for r in summary)
     assert any(not r.use_flag for r in detail), "детальный слой обязан хранить непрошедшие строки"
 
 
 def test_row_without_analytic_group_is_kept_with_empty_code() -> None:
     """Отсутствие группы — свойство данных: строку теряем не мы, и терять её нельзя."""
-    captured = fold([_row(group=None)], _ctx(), GROUPS, "summary")
+    captured = fold([_row(group=None)], _ctx(), GROUPS, "summary").rows
     assert len(captured) == 1
-    assert captured[0].analytic_group_code == UNKNOWN_GROUP_CODE
+    assert captured[0].analytic_group_code == EMPTY_GROUP_CODE
 
 
 # --- Канонический порядок и разрезы ----------------------------------------------------------------
@@ -218,7 +219,7 @@ def test_canonical_sort_is_total_and_stable() -> None:
     """Ключ содержит `None`, `bytes`, `date`, `bool` — прямое сравнение упало бы на первой же паре."""
     ctx = _ctx()
     rows = [_row(period=None), _row(period=date(2026, 7, 1), nomenclature=b"\x03" * 16)]
-    captured = fold(rows, ctx, GROUPS, "detail")
+    captured = fold(rows, ctx, GROUPS, "detail").rows
     first = sort_canonically(captured, "detail")
     second = sort_canonically(list(reversed(captured)), "detail")
     assert [r.key("detail") for r in first] == [r.key("detail") for r in second]
@@ -227,5 +228,5 @@ def test_canonical_sort_is_total_and_stable() -> None:
 def test_by_source_splits_rows() -> None:
     ctx = _ctx()
     rows = [_row(source="ФактПлан"), _row(source="ФактБрак", nomenclature=b"\x08" * 16)]
-    grouped = by_source(fold(rows, ctx, GROUPS, "summary"))
+    grouped = by_source(fold(rows, ctx, GROUPS, "summary").rows)
     assert set(grouped) == {"ФактПлан", "ФактБрак"}

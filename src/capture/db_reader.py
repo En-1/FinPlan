@@ -13,9 +13,11 @@ capture-register-storage.md`): прав на её создание у нас н�
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 
 import pyodbc
 
@@ -42,12 +44,21 @@ FROM app_fin_plan_db.INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = N'dbo' AND TABLE_NAME IN (N'capture_batch', N'capture_row')
 """
 
+#: Запрос приведён к ФАКТИЧЕСКОЙ схеме `capture_batch` (T088, замер 2026-08-18).
+#:
+#: Развёрнутая таблица отличается от запрошенной в `contracts/capture-register-storage.md` §1: колонок
+#: `as_of_source`, `readiness_json`, `sources_json`, `checksums_json`, `tool_version` в ней НЕТ, а
+#: `created_at`/`created_by` называются `loaded_at`/`loaded_by`. Отдельных колонок мы у сервиса и не
+#: просим (решение планирующего чата): всё, что не разложено по колонкам, публикация складывает в
+#: `source_diagnostics` — сервис принимает лишние ключи `meta` и хранит их дословно
+#: (`publisher.meta_payload`). Поэтому читаем оттуда, а не требуем расширения чужой таблицы.
 _VERSIONS_SQL = f"""
-SELECT capture_id, as_of, grain, as_of_source, status, row_count, fingerprint,
-       readiness_json, sources_json, checksums_json, tool_version, created_at, created_by
+SELECT capture_id, as_of, grain, status, row_count, fingerprint,
+       checksum_qty_pcs, checksum_mass_g, unknown_group_codes, source_diagnostics,
+       loaded_at, loaded_by
 FROM {BATCH_TABLE}
 WHERE status = N'accepted'{{grain_filter}}
-ORDER BY as_of DESC, created_at DESC
+ORDER BY as_of DESC, loaded_at DESC
 """
 
 _ROWS_SQL = f"""
@@ -78,48 +89,120 @@ def _require_deployed(conn: pyodbc.Connection) -> None:
         )
 
 
-def _meta_from_row(row: pyodbc.Row) -> CaptureMeta:
-    import json
+def _diagnostics_of(row: pyodbc.Row) -> dict[str, Any]:
+    """`source_diagnostics` версии как словарь. Пусто или неразбираемо → пустой словарь.
 
-    readiness = json.loads(row.readiness_json)
-    checks = {
-        name: CheckResult(**readiness[name]) for name in ("stability", "propagation", "thresholds")
-    }
+    Версия, опубликованная не нашим клиентом (или до введения диагностики), метаданных аудита не несёт.
+    Падать на этом нельзя: строки и контрольные суммы у неё на месте, а отсутствие паспортов источников
+    — известное свойство такой версии, а не дефект чтения. Что потеряно, видно по пустым `sources` и по
+    вердикту `readiness`, а не по исключению на середине чтения.
+    """
+    raw = getattr(row, "source_diagnostics", None)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        logger.warning(
+            "Версия %s: source_diagnostics не разбирается как JSON — паспорта источников недоступны",
+            row.capture_id,
+        )
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _check_result(name: str, data: dict[str, Any] | None) -> CheckResult:
+    """Проверка готовности из диагностики; отсутствие — честное «не записано», а не «прошла»."""
+    if not data:
+        return CheckResult(name=name, status="failed", detail="не записано в диагностике версии")
+    return CheckResult(name=name, status=data.get("status", "failed"), detail=str(data.get("detail", "")))
+
+
+def _unknown_codes_of(row: pyodbc.Row) -> dict[str, str]:
+    """`unknown_group_codes` версии: наш словарь «код → причина» либо плоский список сервиса."""
+    raw = getattr(row, "unknown_group_codes", None)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if isinstance(parsed, dict):
+        return {str(k): str(v) for k, v in parsed.items()}
+    if isinstance(parsed, list):
+        # Сервис возвращает свой список плоским — причина в нём не указана, и выдумывать её нельзя.
+        return {str(code): "unspecified" for code in parsed}
+    return {}
+
+
+def _meta_from_row(row: pyodbc.Row) -> CaptureMeta:
+    """Строка `capture_batch` → `CaptureMeta`.
+
+    Скалярные величины берутся из колонок таблицы, метаданные аудита — из `source_diagnostics`
+    (см. комментарий к `_VERSIONS_SQL`).
+    """
+    diagnostics = _diagnostics_of(row)
+    readiness = diagnostics.get("readiness") or {}
+    checks = readiness.get("checks") or {}
+    by_source = diagnostics.get("checksums_by_source") or {}
+
+    if by_source:
+        checksums = {
+            source: Checksum(
+                row_count=int(c["row_count"]),
+                sum_qty_pcs=Decimal(str(c["qty_pcs"])),
+                sum_mass_g=Decimal(str(c["mass_g"])),
+            )
+            for source, c in by_source.items()
+        }
+    else:
+        # Разбивки по источникам нет — остаются итоговые колонки таблицы. Ключ `''`, а не имя одного из
+        # семи источников: приписать итог конкретному источнику значило бы соврать о его составе.
+        checksums = {
+            "": Checksum(
+                row_count=int(row.row_count),
+                sum_qty_pcs=Decimal(str(row.checksum_qty_pcs)),
+                sum_mass_g=Decimal(str(row.checksum_mass_g)),
+            )
+        }
+
     return CaptureMeta(
         capture_id=int(row.capture_id),
         as_of=row.as_of,
         grain=row.grain,
-        as_of_source=row.as_of_source,
+        as_of_source=str(diagnostics.get("as_of_source") or "unknown"),
         status=row.status,
         row_count=int(row.row_count),
         fingerprint=row.fingerprint,
         sources=tuple(
             SourceStamp(
-                **{
-                    **s,
-                    "tables": tuple(s["tables"]),
-                    "vintage": datetime.fromisoformat(s["vintage"]) if s["vintage"] else None,
-                }
+                source_code=str(s.get("source_code", "")),
+                tables=tuple(s.get("tables") or ()),
+                load_class=str(s.get("load_class", "")),
+                vintage=datetime.fromisoformat(s["vintage"]) if s.get("vintage") else None,
+                residual_gap_seconds=s.get("residual_gap_seconds"),
+                cutoff_applied=bool(s.get("cutoff_applied", False)),
+                threshold_seconds=s.get("threshold_seconds"),
             )
-            for s in json.loads(row.sources_json)
+            for s in (diagnostics.get("sources") or ())
         ),
-        checksums={
-            source: Checksum(
-                row_count=int(c["row_count"]),
-                sum_qty_pcs=Decimal(str(c["sum_qty_pcs"])),
-                sum_mass_g=Decimal(str(c["sum_mass_g"])),
-            )
-            for source, c in json.loads(row.checksums_json).items()
-        },
+        checksums=checksums,
         readiness=ReadinessVerdict(
-            stability=checks["stability"],
-            propagation=checks["propagation"],
-            thresholds=checks["thresholds"],
-            decided_at=datetime.fromisoformat(readiness["decided_at"]),
+            stability=_check_result("stability", checks.get("stability")),
+            propagation=_check_result("propagation", checks.get("propagation")),
+            thresholds=_check_result("thresholds", checks.get("thresholds")),
+            decided_at=(
+                datetime.fromisoformat(readiness["decided_at"])
+                if readiness.get("decided_at")
+                else row.loaded_at
+            ),
         ),
-        created_at=row.created_at,
-        created_by=row.created_by,
-        tool_version=row.tool_version,
+        created_at=row.loaded_at,
+        created_by=row.loaded_by,
+        tool_version=str(diagnostics.get("tool_version") or "unknown"),
+        unknown_group_codes=_unknown_codes_of(row),
+        empty_group_rows=int(diagnostics.get("empty_group_rows") or 0),
+        period_from_plan_rows=int(diagnostics.get("period_from_plan_rows") or 0),
     )
 
 
