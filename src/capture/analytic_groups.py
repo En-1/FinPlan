@@ -81,6 +81,38 @@ def load_register_groups(conn: pyodbc.Connection) -> dict[str, tuple[str, bool]]
     }
 
 
+def unresolved_group_refs(
+    rows: list[object], groups: dict[bytes, AnalyticGroup]
+) -> int:
+    """Сколько строк несут ссылку группы, которую **не удалось разрешить** в BI.
+
+    Отдельный счёт от «ссылки нет вовсе», и это не педантизм: случаи лечатся по-разному. «Ссылки нет» —
+    у номенклатуры не заполнена номенклатурная группа, правится мастер-данными в 1С. «Ссылка есть, но не
+    резолвится» — разрыв синхронизации справочника в BI. В данных они неотличимы (оба дают сентинел), а
+    из проверки незнакомых кодов сентинел исключён, поэтому без отдельного счётчика второй случай
+    исчезает без следа.
+
+    Пустая ссылка 1С (`0x00…00`) считается «ссылки нет» наравне с `None`: объявлять её разрывом
+    синхронизации значило бы ровно то смешение, которое счётчик обязан различать.
+
+    Чистая функция, а не выражение внутри `build_capture`: поведение так проверяется числами, а не
+    текстом исходника (найдено гейтом `verifier` — мутации «пустая ссылка = разрыв» и «счётчик занулён»
+    проходили зелёными).
+    """
+    from src.capture.model import EMPTY_REF
+
+    total = 0
+    for row in rows:
+        ref = getattr(row, "analytic_group_ref", None)
+        if not ref:
+            continue
+        as_bytes = bytes(ref)
+        if as_bytes == EMPTY_REF or as_bytes in groups:
+            continue
+        total += 1
+    return total
+
+
 def unresolved_group_codes(
     used_codes: set[str], register_groups: dict[str, tuple[str, bool]]
 ) -> dict[str, str]:

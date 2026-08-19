@@ -263,22 +263,27 @@ def test_sentinel_warning_counts_by_the_sentinel_not_by_emptiness() -> None:
 
 
 def test_unresolved_group_reference_gets_its_own_warning() -> None:
-    """«Ссылка есть, но не резолвится в BI» ≠ «ссылки нет»: лечатся по-разному.
+    """Проводка: `build_capture` обязан ЗВАТЬ счётчик и предупреждать по нему.
 
-    Сентинел делает два случая неотличимыми в данных, а из проверки незнакомых кодов он исключён —
-    без отдельного предупреждения разрыв синхронизации справочника растворился бы без следа.
+    Само поведение счётчика проверяется числами ниже; здесь — только то, что он подключён. Иначе
+    корректная функция лежала бы мёртвой, и сигнал «справочник BI не досинхронизирован» не появился бы.
     """
     source = _REPO_PATH("src/capture/service.py").read_text(encoding="utf-8")
-    assert "unresolved_refs" in source
-    assert "bytes(r.analytic_group_ref) not in groups" in source, (
-        "предупреждение больше не различает неразрешённую ссылку"
-    )
+    assert "unresolved_group_refs(" in source, "чистый счётчик не вызывается из build_capture"
     tree = ast.parse(source)
     func = next(
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "build_capture"
     )
+    called = [
+        node
+        for node in ast.walk(func)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "unresolved_group_refs"
+    ]
+    assert called, "unresolved_group_refs не вызывается внутри build_capture"
     warnings = [
         node
         for node in ast.walk(func)
@@ -287,4 +292,38 @@ def test_unresolved_group_reference_gets_its_own_warning() -> None:
         and node.func.attr == "warning"
         and "unresolved_refs" in ast.dump(node)
     ]
-    assert warnings, "неразрешённые ссылки не логируются отдельно"
+    assert warnings, "неразрешённые ссылки не логируются отдельным предупреждением"
+
+
+def test_unresolved_group_refs_counts_only_genuinely_unresolved() -> None:
+    """«Ссылка есть, но не резолвится в BI» ≠ «ссылки нет» — лечатся по-разному.
+
+    Мутации «пустая ссылка 1С считается разрывом синхронизации» и «счётчик занулён» проходили зелёными,
+    пока проверка смотрела текст исходника, а не числа: счёт жил выражением внутри `build_capture`.
+    Теперь это чистая функция — и проверяется числами.
+    """
+    from src.capture.analytic_groups import AnalyticGroup, unresolved_group_refs
+    from src.capture.model import EMPTY_REF
+
+    known = b"\x02" * 16
+    unknown = b"\x09" * 16
+    groups = {known: AnalyticGroup(code="00002", name="Массовка")}
+
+    class Row:
+        def __init__(self, ref: bytes | None) -> None:
+            self.analytic_group_ref = ref
+
+    # Разрешённая ссылка, отсутствующая и пустая — не считаются.
+    assert unresolved_group_refs([Row(known)], groups) == 0
+    assert unresolved_group_refs([Row(None)], groups) == 0
+    assert unresolved_group_refs([Row(EMPTY_REF)], groups) == 0, (
+        "пустая ссылка 1С — это «ссылки нет», а не разрыв синхронизации справочника"
+    )
+
+    # Неразрешённая — считается, и счёт идёт по строкам.
+    assert unresolved_group_refs([Row(unknown)], groups) == 1
+    assert unresolved_group_refs([Row(unknown), Row(unknown), Row(known)], groups) == 2
+
+    # Смешанный набор: только настоящие неразрешённые.
+    mixed = [Row(known), Row(None), Row(EMPTY_REF), Row(unknown)]
+    assert unresolved_group_refs(mixed, groups) == 1

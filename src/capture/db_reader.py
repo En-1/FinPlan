@@ -22,6 +22,7 @@ from typing import Any
 import pyodbc
 
 from src.capture.model import (
+    EMPTY_GROUP_CODE,
     CaptureMeta,
     CaptureRow,
     CheckResult,
@@ -128,7 +129,7 @@ def _unknown_codes_of(row: pyodbc.Row, diagnostics: dict[str, Any]) -> dict[str,
     """
     ours = diagnostics.get("unresolved_group_codes")
     if isinstance(ours, dict) and ours:
-        return {str(k): str(v) for k, v in ours.items()}
+        return {str(k): str(v) for k, v in ours.items() if str(k) != EMPTY_GROUP_CODE}
 
     raw = getattr(row, "unknown_group_codes", None)
     if not raw:
@@ -137,11 +138,17 @@ def _unknown_codes_of(row: pyodbc.Row, diagnostics: dict[str, Any]) -> dict[str,
         parsed = json.loads(raw)
     except ValueError:
         return {}
+    # Сентинел вычитается и здесь — на пути ЧТЕНИЯ, не только при публикации. Колонка
+    # `capture_batch.unknown_group_codes` содержит `["00000"]` (замер по опубликованной версии 35):
+    # сервис наш сентинел знать не обязан и честно пишет его как незнакомый код. Оставить — значит
+    # получать ложно-положительный сигнал «в BI появилась новая группа» в КАЖДОЙ версии, где есть строки
+    # без группы, то есть ровно то, что §4.4 называет обязательным условием честности. Вычитание при
+    # публикации без вычитания при чтении закрывало только половину пути (найдено гейтом `verifier`).
     if isinstance(parsed, dict):
-        return {str(k): str(v) for k, v in parsed.items()}
+        return {str(k): str(v) for k, v in parsed.items() if str(k) != EMPTY_GROUP_CODE}
     if isinstance(parsed, list):
         # Сервис возвращает свой список плоским — причина в нём не указана, и выдумывать её нельзя.
-        return {str(code): "unspecified" for code in parsed}
+        return {str(code): "unspecified" for code in parsed if str(code) != EMPTY_GROUP_CODE}
     return {}
 
 

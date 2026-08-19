@@ -23,12 +23,15 @@ from datetime import datetime
 
 import pyodbc
 
-from src.capture.analytic_groups import load_bi_groups, unresolved_group_codes
+from src.capture.analytic_groups import (
+    load_bi_groups,
+    unresolved_group_codes,
+    unresolved_group_refs,
+)
 from src.capture.fingerprint import checksums, fingerprint
 from src.capture.grains import fold
 from src.capture.model import (
     EMPTY_GROUP_CODE,
-    EMPTY_REF,
     CaptureMeta,
     CaptureRow,
     Grain,
@@ -219,21 +222,10 @@ def build_capture(
     # Считаем по СЕНТИНЕЛУ, а не по пустой строке: с 2026-08-18 код отсутствующей группы — `'00000'`
     # (контракт §4.4), и прежнее условие `not r.analytic_group_code` стало тождественно ложным, то есть
     # предупреждение молча умерло бы вместе с введением сентинела.
-    # «Ссылка группы есть, но не разрешилась в BI» — ОТДЕЛЬНЫЙ сигнал, а не часть `empty_group_rows`.
-    # Сентинел делает два случая неотличимыми в данных, а из проверки незнакомых кодов он исключён,
-    # поэтому разрыв синхронизации справочника иначе растворился бы без следа. Лечатся они по-разному:
-    # «ссылки нет» — мастер-данными в 1С, «не резолвится» — синхронизацией BI (найдено гейтом verifier).
-    #
-    # Пустая ссылка 1С (`0x00…00`) исключается наравне с `None`: это «ссылки нет», и объявлять её
-    # разрывом синхронизации значило бы ровно то смешение, которое предупреждение обязано различать.
-    # Счёт идёт по строкам `#таб` **до** фильтров свёртки — это сказано в сообщении, чтобы число не
-    # сравнивали с `row_count` (та же ловушка единиц, что была у счётчиков; найдено на code-review).
-    unresolved_refs = sum(
-        1 for r in tab
-        if r.analytic_group_ref
-        and bytes(r.analytic_group_ref) != EMPTY_REF
-        and bytes(r.analytic_group_ref) not in groups
-    )
+    # «Ссылка группы есть, но не разрешилась в BI» — ОТДЕЛЬНЫЙ сигнал, а не часть `empty_group_rows`:
+    # лечится он синхронизацией BI, а не мастер-данными в 1С. Счёт — по строкам `#таб` ДО фильтров
+    # свёртки, это сказано в сообщении, чтобы число не сравнивали с `row_count`.
+    unresolved_refs = unresolved_group_refs(list(tab), groups)
     if unresolved_refs:
         logger.warning(
             "Ссылок аналитических групп, не разрешённых в BI: %d строк #таб (до фильтров свёртки) — "
