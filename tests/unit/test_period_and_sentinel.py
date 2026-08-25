@@ -12,7 +12,14 @@
   расходится с решением владельца, второе отклоняется сервисом (`422` у всех строк, не только
   сентинельных);
 * взять для периода дату прогона вместо `ДатаАктуальности` — сломается свойство «повтор захвата даёт тот
-  же `period`», ради которого вариант «текущий месяц» и был отклонён.
+  же `period`», ради которого вариант «текущий месяц» и был отклонён;
+* снять ограничение «сентинел периода только при `use_flag = 0`» — неразрешимый период попал бы в отчёт;
+* заменить сентинел периода правдоподобным месяцем (`НачалоМесяца(Заявка.Дата)`) — одно нереальное
+  значение подменилось бы другим и выглядело бы плановым фактом;
+* убрать счётчик `unresolved_period_rows` — дефект мастер-данных 1С растворился бы в «пропусков нет»;
+* вернуть INV-9 к отклонению захвата при любом неразрешённом периоде — недельный слой снова не
+  опубликуется из-за 14 строк, которые в отчёт не идут;
+* сузить `_MIN_REAL_YEAR` так, что `1753-01-01` проходит — заглушка стала бы периодом «январь 1753».
 """
 
 from __future__ import annotations
@@ -22,7 +29,7 @@ from decimal import Decimal
 
 from src.capture.analytic_groups import AnalyticGroup, unresolved_group_codes
 from src.capture.grains import fold, resolve_period
-from src.capture.model import EMPTY_GROUP_CODE, EMPTY_GROUP_NAME
+from src.capture.model import EMPTY_GROUP_CODE, EMPTY_GROUP_NAME, UNRESOLVED_PERIOD
 from src.capture.validate import check_rows
 from src.models.tab_row import TabRow
 from src.transform.context import TransformContext
@@ -157,6 +164,23 @@ def test_zero_date_from_1c_is_not_a_period_at_any_level() -> None:
     assert resolve_period(tab_row(actuality=datetime(1, 1, 1)), ctx()) == (None, False)
 
 
+def test_the_boundary_is_a_range_not_a_list_of_known_stubs() -> None:
+    """`1753-01-01` — минимум `datetime` MS SQL; контракт знал только `0001-01-01` (T106, замер 2026-08-19).
+
+    Перечень значений здесь бесполезен: следующая заглушка может быть `1899-12-31`, и о ней мы узнали бы
+    из неверного числа в отчёте. Красная на мутации «сузить `_MIN_REAL_YEAR` так, что `1753-01-01`
+    проходит»: без границы 14 строк заявки ЗС00367648 ушли бы в регистр с периодом «январь 1753 года».
+    """
+    from src.capture.grains import is_real_date, real_month_start
+
+    for stub in (date(1, 1, 1), date(1753, 1, 1), date(1899, 12, 31)):
+        assert not is_real_date(stub), f"{stub} — заглушка 1С, а не дата"
+        assert real_month_start(stub) is None
+
+    # Ровно та строка из замера: ДатаАктуальности-заглушка, плана нет — не разрешается ни один уровень.
+    assert resolve_period(tab_row(actuality=datetime(1753, 1, 1)), ctx()) == (None, False)
+
+
 def test_a_real_date_just_above_the_boundary_is_accepted() -> None:
     """Граница не должна отсекать настоящие давние даты: фильтр про нулевую дату, а не про «старое»."""
     from src.capture.grains import real_month_start
@@ -195,6 +219,142 @@ def test_invariant_rejects_a_row_whose_period_never_resolved() -> None:
     violations = check_rows([broken], "summary")
     assert [v.code for v in violations] == ["INV-9"]
     assert "ФактПлан" in str(violations[0]), "в диагностике нет разбивки по источникам"
+
+
+# --- четвёртый уровень: сентинел периода (контракт §4.1, T106) -----------------------------------
+
+
+def test_sentinel_is_set_for_a_row_that_does_not_go_to_the_report() -> None:
+    """Неразрешимый период на строке вне отчёта — сентинел, а не отказ захвата (решение владельца).
+
+    Фикстура — тот самый класс из замера: `Остатки` без своей даты, `ДатаАктуальности` — заглушка
+    `1753-01-01`, плана нет. `compute_birom` даёт для неё `0`, то есть в отчёт строка не идёт.
+    """
+    rows = [tab_row(source="Остатки", actuality=datetime(1753, 1, 1))]
+    folded = fold(rows, ctx(), GROUPS, "detail")
+    assert len(folded.rows) == 1
+    assert folded.rows[0].use_flag is False, "фикстура должна давать строку вне отчёта"
+    assert folded.rows[0].period == UNRESOLVED_PERIOD
+    assert check_rows(folded.rows, "detail") == [], "сентинел при use_flag = 0 захват не отклоняет"
+
+
+def test_the_sentinel_is_not_a_plausible_month() -> None:
+    """Правдоподобный месяц запрещён: он выглядел бы плановым фактом.
+
+    Отклонённый кандидат — `НачалоМесяца(Заявка.Дата)`: у ЗС00367648 `Дата = 2027-01-01`, то есть одно
+    нереальное значение подменилось бы другим («январь 2027»). Красная на любой такой мутации: сверка
+    точная, а год сентинела заведомо вне планового горизонта.
+    """
+    assert UNRESOLVED_PERIOD == date(3999, 11, 1)
+    assert UNRESOLVED_PERIOD.day == 1, "сентинел обязан быть началом месяца, как и все значения колонки"
+    folded = fold([tab_row(source="Остатки", actuality=datetime(1753, 1, 1))], ctx(), GROUPS, "detail")
+    assert folded.rows[0].period == UNRESOLVED_PERIOD
+
+
+def test_a_row_that_goes_to_the_report_still_drops_the_capture() -> None:
+    """Сентинел допустим ТОЛЬКО при `use_flag = 0`: иначе строка попала бы в сводную и в запись этапа 3.
+
+    Красная на мутации «снять ограничение `use_flag = 0`»: `ФактПлан` даёт `Биром = 1` по первой же
+    ветви, период не разрешается ни одним уровнем — и захват обязан упасть, а не подставить сентинел.
+    """
+    folded = fold([tab_row(source="ФактПлан")], ctx(), GROUPS, "summary")
+    assert folded.rows[0].use_flag is True, "фикстура должна давать строку отчёта"
+    assert folded.rows[0].period is None, "строке отчёта сентинел не ставится"
+    assert folded.unresolved_period_rows == 0
+    assert [v.code for v in check_rows(folded.rows, "summary")] == ["INV-9"]
+
+
+def test_invariant_rejects_the_sentinel_on_a_row_of_the_report() -> None:
+    """Вторая половина INV-9: сентинел, доехавший до строки с `use_flag = 1`, — тоже нарушение.
+
+    Первая половина (`period is None`) ловит непроставленный сентинел; эта — проставленный не там.
+    Без неё ограничение держалось бы только на `to_capture_row`, и любой другой путь построения строк
+    обошёл бы его молча.
+    """
+    from tests.contract.test_publish_payload import detail_row, summary_row
+
+    in_report = summary_row(period=UNRESOLVED_PERIOD, use_flag=True)
+    violations = check_rows([in_report], "summary")
+    assert [v.code for v in violations] == ["INV-9"]
+    assert "use_flag" in str(violations[0]), "в диагностике не сказано, чем строка отличается"
+    assert "ФактПлан" in str(violations[0]), "в диагностике нет разбивки по источникам"
+
+    # Строка вне отчёта проверяется в СВОЕЙ гранулярности: `use_flag = 0` живёт только в `detail`,
+    # и сводная фикстура здесь означала бы строку без единого детального измерения.
+    out_of_report = detail_row(period=UNRESOLVED_PERIOD, use_flag=False)
+    assert [v.code for v in check_rows([out_of_report], "detail")] == []
+
+
+def test_fold_counts_rows_with_the_period_sentinel() -> None:
+    """Дефект мастер-данных 1С обязан остаться видимым, а не раствориться в «пропусков нет».
+
+    Красная на мутации «убрать счётчик». Единицы — строки захвата, как и у двух соседних счётчиков:
+    четыре строки `#таб` одного ключа дают одну строку и единицу в счётчике.
+    """
+    same_key = [tab_row(source="Остатки", actuality=datetime(1753, 1, 1)) for _ in range(4)]
+    resolved = tab_row(source="Остатки", actuality=datetime(2026, 7, 15))
+    folded = fold([*same_key, resolved], ctx(), GROUPS, "detail")
+    assert len(folded.rows) == 2, "фикстура должна давать два ключа"
+    assert folded.unresolved_period_rows == 1
+    assert folded.unresolved_period_rows <= len(folded.rows), "счётчик не может превышать row_count"
+
+    clean = fold([resolved], ctx(), GROUPS, "detail")
+    assert clean.unresolved_period_rows == 0, "ноль — утверждение, что подстановок не было"
+
+
+def test_the_period_sentinel_counter_survives_the_whole_wire() -> None:
+    """Счётчик без места в метаданных версии — диагностика в логе, который к этапу 3 читать негде.
+
+    Контракт §4.2.2: новый сентинел вводится ТОЛЬКО вместе со счётчиком в метаданных. Проверяется
+    **поведением на всей проводке**, а не поиском подстроки в исходнике: строковая проверка падала бы от
+    безобидного переноса аргумента и молча проходила бы, если значение потерялось на обратном чтении
+    (найдено на code-review). Звенья: `fold` → `CaptureMeta` → запись в хранилище → чтение обратно →
+    тело публикации.
+    """
+    import dataclasses
+
+    from src.capture.publisher import meta_payload
+    from src.capture.store import _meta_from_json, _meta_to_json
+    from tests.contract.test_publish_payload import meta_for
+
+    # Звено 1: свёртка считает и отдаёт число.
+    folded = fold(
+        [tab_row(source="Остатки", actuality=datetime(1753, 1, 1)) for _ in range(3)],
+        ctx(),
+        GROUPS,
+        "detail",
+    )
+    assert folded.unresolved_period_rows == 1
+
+    # Звено 2: число доезжает в метаданные версии тем же полем.
+    meta = dataclasses.replace(
+        meta_for("detail"), unresolved_period_rows=folded.unresolved_period_rows
+    )
+    assert meta.unresolved_period_rows == 1
+
+    # Звенья 3-4: запись в хранилище и чтение обратно — счётчик обязан пережить круг.
+    written = _meta_to_json(meta)
+    assert written["unresolved_period_rows"] == 1
+    assert _meta_from_json(written).unresolved_period_rows == 1
+
+    # Звено 5: тело публикации. Именно оно уезжает в регистр, и только из него счётчик прочтёт этап 3.
+    assert meta_payload(meta)["source_diagnostics"]["unresolved_period_rows"] == 1  # type: ignore[index]
+
+
+def test_the_counter_is_wired_into_the_capture_build() -> None:
+    """Отдельно — что `build_capture` берёт число из свёртки, а не оставляет ноль по умолчанию.
+
+    Поведением это не проверить без живой БД (`build_capture` требует соединения), поэтому здесь
+    проверка по исходнику — и она признаётся слабее соседней: она поймает удаление проводки, но не
+    поймает искажение значения по дороге. Круг «запись → чтение → тело» закрыт тестом выше.
+    """
+    import inspect
+
+    from src.capture import service
+
+    assert "unresolved_period_rows=folded.unresolved_period_rows" in inspect.getsource(
+        service.build_capture
+    ), "счётчик не доезжает из свёртки в метаданные версии"
 
 
 def test_the_plan_lookup_is_cut_off_by_as_of() -> None:

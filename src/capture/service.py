@@ -32,6 +32,7 @@ from src.capture.fingerprint import checksums, fingerprint
 from src.capture.grains import fold
 from src.capture.model import (
     EMPTY_GROUP_CODE,
+    UNRESOLVED_PERIOD,
     CaptureMeta,
     CaptureRow,
     Grain,
@@ -244,6 +245,19 @@ def build_capture(
             EMPTY_GROUP_CODE, ungrouped, len(rows),
         )
 
+    # Сентинел периода — след дефекта мастер-данных 1С (контракт §4.1 «Четвёртый уровень»). В лог он
+    # выводится по той же причине, что и сентинел группы: число уезжает в метаданные версии, но прогон
+    # обязан назвать его вслух, иначе «пропусков нет» читается как «данные в порядке».
+    unresolved_period = folded.unresolved_period_rows
+    if unresolved_period:
+        logger.warning(
+            "Строк с сентинелом периода '%s': %d из %d — плановый период не разрешился ни одним "
+            "уровнем правила §4.1, исходные даты нереальны (дефект мастер-данных 1С). Все такие строки "
+            "имеют use_flag = 0 и в отчёт не идут; число уехало в метаданные версии "
+            "(unresolved_period_rows)",
+            UNRESOLVED_PERIOD, unresolved_period, len(rows),
+        )
+
     sums = checksums(rows)
     assert_valid(
         rows,
@@ -269,6 +283,7 @@ def build_capture(
         unknown_group_codes=unknown_codes,
         empty_group_rows=folded.empty_group_rows,
         period_from_plan_rows=folded.period_from_plan_rows,
+        unresolved_period_rows=folded.unresolved_period_rows,
     )
     logger.info(
         "Захват собран: as_of=%s, grain=%s, строк=%d, отпечаток=%s",

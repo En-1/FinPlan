@@ -15,6 +15,7 @@
 | `checksums` — по каждому источнику | `checksums` — **итоговый** объект `{qty_pcs, mass_g}`, значения **строками** |
 | незнакомый код группы — отказ захвата | сервис **принимает** и возвращает списком в ответе |
 | авторизация — токен сервиса | логин/пароль → JWT (решение владельца) |
+| хвостовые пробелы в тексте сохраняются | сервис **обрезает** их на записи (`RTRIM`) |
 
 ## Почему заголовок зависит от гранулярности
 
@@ -202,6 +203,7 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
             "unresolved_group_codes": dict(sorted(meta.unknown_group_codes.items())),
             "empty_group_rows": meta.empty_group_rows,
             "period_from_plan_rows": meta.period_from_plan_rows,
+            "unresolved_period_rows": meta.unresolved_period_rows,
             "tool_version": meta.tool_version,
             "created_at": meta.created_at.isoformat(),
             "readiness": {

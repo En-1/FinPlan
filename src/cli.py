@@ -750,6 +750,7 @@ def capture_cmd(
                     "unresolved_group_codes": dict(meta.unknown_group_codes),
                     "empty_group_rows": meta.empty_group_rows,
                     "period_from_plan_rows": meta.period_from_plan_rows,
+                    "unresolved_period_rows": meta.unresolved_period_rows,
                     "checksums": {
                         source: {
                             "row_count": c.row_count,

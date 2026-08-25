@@ -12,7 +12,13 @@ from datetime import datetime
 from decimal import Decimal
 
 from src.capture.channels import REPORT_CHANNELS
-from src.capture.model import CAPTURE_SOURCES, CaptureRow, Checksum, Grain
+from src.capture.model import (
+    CAPTURE_SOURCES,
+    UNRESOLVED_PERIOD,
+    CaptureRow,
+    Checksum,
+    Grain,
+)
 from src.models.errors import CaptureInvalidError
 
 _REF_FIELDS = ("request_ref", "plan_ref", "cw_ref", "nomenclature_ref")
@@ -85,23 +91,36 @@ def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
                 )
             )
 
-    # INV-9 (введён 2026-08-18 вместе с правилом `period`, контракт §4.1). Колонка регистра объявлена
-    # `NOT NULL`, и пустое значение сервис отклоняет `422 row_invalid`. Но проверять это здесь нужно не
-    # ради сервиса: `None` в `period` означает, что ни один из трёх уровней правила не разрешился, то
-    # есть плановый период строки неизвестен. Подставить его нечем — выдумывать дату нельзя (принцип I),
-    # — поэтому версия отклоняется, и отклоняется НАШИМ инвариантом, с перечислением источников. Иначе
-    # тот же отказ пришёл бы от сервиса, за минуты до конца прогона и без разбивки по источникам.
-    missing_period = [r.source_code for r in rows if r.period is None]
-    if missing_period:
-        by_source: dict[str, int] = {}
-        for source in missing_period:
-            by_source[source] = by_source.get(source, 0) + 1
+    # INV-9 (введён 2026-08-18 вместе с правилом `period`; роль изменена 2026-08-19, контракт §4.1
+    # «Четвёртый уровень»). Раньше он отклонял захват при любом неразрешённом периоде. Теперь он
+    # **требует сентинел `'3999-11-01'` и `use_flag = 0`**: неразрешимость — реальное свойство части
+    # данных (дефект мастер-данных 1С), и ронять из-за неё строки, которые в отчёт всё равно не идут,
+    # значит терять весь недельный слой ради 14 строк из 184 362 (замер версии 36, 2026-08-25).
+    #
+    # Отклоняется ровно то, что подставить нечем и спрятать нельзя:
+    #   * `period is None` — сентинел не проставлен (дефект проводки: `to_capture_row` ставит его сам);
+    #   * сентинел на строке с `use_flag = 1` — она идёт в отчёт, и «периода нет» там означало бы
+    #     фантомный ноябрь 3999 года в целевой сводной и в записи этапа 3.
+    # Проверяем это своим инвариантом, а не ждём `422 row_invalid` от сервиса: тот пришёл бы за минуты
+    # до конца прогона и без разбивки по источникам.
+    bad_period: dict[str, int] = {}
+    for row in rows:
+        if row.period is None:
+            key = f"{row.source_code} (период пуст, ожидался сентинел)"
+        elif row.period == UNRESOLVED_PERIOD and row.use_flag:
+            key = f"{row.source_code} (строка идёт в отчёт, а периода нет: сентинел при use_flag = 1)"
+        else:
+            continue
+        bad_period[key] = bad_period.get(key, 0) + 1
+    if bad_period:
         violations.append(
             Violation(
                 "INV-9",
-                f"у {len(missing_period)} строк не разрешился плановый период ни одним уровнем правила "
-                f"§4.1 (по источникам: {', '.join(f'{k}={v}' for k, v in sorted(by_source.items()))}). "
-                "Ни своя дата блока, ни ДатаАктуальности заявки, ни ДатаОкончанияОтгрузки плана",
+                f"у {sum(bad_period.values())} строк плановый период не разрешился ни одним уровнем "
+                f"правила §4.1 (ни своя дата блока, ни ДатаАктуальности заявки, ни "
+                f"ДатаОкончанияОтгрузки плана) и не обозначен допустимым способом "
+                f"(по источникам: {', '.join(f'{k}={v}' for k, v in sorted(bad_period.items()))}). "
+                f"Сентинел '{UNRESOLVED_PERIOD}' допустим ТОЛЬКО при use_flag = 0",
             )
         )
 

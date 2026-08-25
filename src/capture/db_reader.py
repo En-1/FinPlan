@@ -220,6 +220,7 @@ def _meta_from_row(row: pyodbc.Row) -> CaptureMeta:
         unknown_group_codes=_unknown_codes_of(row, diagnostics),
         empty_group_rows=int(diagnostics.get("empty_group_rows") or 0),
         period_from_plan_rows=int(diagnostics.get("period_from_plan_rows") or 0),
+        unresolved_period_rows=int(diagnostics.get("unresolved_period_rows") or 0),
     )
 
 
