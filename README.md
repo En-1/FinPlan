@@ -35,8 +35,8 @@ cp .env.example .env                                        # заполнить
 1. Синхронизировать форк: `git fetch upstream && git merge upstream/main`; работать в `main` форка.
 2. **Спецификация:** `/speckit-specify «...»` → `specs/NNN-*/spec.md`.
 3. `/speckit-clarify` — до 5 уточняющих вопросов; ответы дописываются в spec.
-4. **План:** `/speckit-plan` → `plan.md` + `research.md` (Phase 0 — дедупликация через Service Catalog /
-   GitLab MCP, см. `docs/process/service-discovery.md`).
+4. **План:** `/speckit-plan` → `plan.md` + `research.md` (Phase 0 — поиск дублирования по репозиторию
+   проекта).
 5. `/speckit-tasks` — задачи; по каждой `/gitlab-issue`.
 6. **Разработка:** `/speckit-implement` — код только в `src/`.
 7. `/speckit-git-commit` — коммит с трассировкой `REQ → код → тест`.

@@ -11,9 +11,8 @@ Batch/ETL-отчёт по планированию производства и �
 
 1. `/speckit-specify «...»` — создаёт `specs/NNN-*/spec.md`.
 2. `/speckit-clarify` — до 5 уточняющих вопросов; ответы дописываются в spec.
-3. `/speckit-plan` — `plan.md` + `research.md`. **Phase 0 обязательна:** `search_by_capability`
-   в Service Catalog MCP и `search_in_repositories` в GitLab MCP по дублированию
-   (`docs/process/service-discovery.md`).
+3. `/speckit-plan` — `plan.md` + `research.md`. Phase 0 — поиск дублирования **по репозиторию
+   проекта** (`src/`, `tests/`, `specs/`).
 4. `/speckit-tasks` — разбиение плана на задачи; по каждой — `/gitlab-issue`.
 5. `/speckit-implement` — реализация. **Исходники — только в `src/`** (`docs/process/repository-standard.md`).
 6. `/speckit-git-commit`; при обновлении версии — MR `origin/main → upstream/main` по
@@ -59,10 +58,10 @@ Batch/ETL-отчёт по планированию производства и �
 ## MCP-инструменты
 
 - `mssql` — доступ к mcp-БД (MS SQL), настроен в `.mcp.json` (**не изменять** — конфигурацию задаёт архитектор).
-- `gitlab` — поиск по проектам, файлам, issues, MR в GitLab (`http://10.0.3.71:8990/mcp`).
-- `service-catalog` — поиск по каталогу сервисов (capabilities, keywords, tags; `http://10.0.3.71:8991/mcp`).
 
-Правила использования — `docs/process/service-discovery.md`. Настройка — `docs/process/mcp-installation.md`, шаг 6.
+Каталоги сервисов (Service Catalog / GitLab MCP) в этом проекте **не используются** — решение
+владельца 2026-08-26. Их отсутствие не является ошибкой, не требует объявления пробела в
+`research.md` и не должно упоминаться в отчётах.
 
 ## Установленные скиллы (`.claude/skills/`)
 

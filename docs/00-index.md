@@ -7,7 +7,7 @@
 - [project-profile.md](project-profile.md) — назначение, тип (batch/ETL), стек, capabilities, критичные зоны.
 - [deployment-profile.md](deployment-profile.md) — batch-профиль запуска: расписание, входы/выходы, CI variables, откат.
 - [architecture-brief.md](architecture-brief.md) — карточка для архитектурного контроля: границы, интеграции, данные, риски.
-- [service-catalog-entry.yml](service-catalog-entry.yml) — машинно-читаемая запись для Service Catalog MCP.
+- [service-catalog-entry.yml](service-catalog-entry.yml) — машинно-читаемая карточка сервиса (корпоративный реестр).
 - [roadmap.md](roadmap.md) — эпик «Планирование запуска и остатков», этапы 1–8, риск/статус.
 
 ## Как вести задачу
@@ -27,7 +27,6 @@
 - [testing-baseline.md](process/testing-baseline.md) — команды тестов/`typecheck:strict`, **golden-master**, покрытие по риску.
 - [environments.md](process/environments.md) — среды dev/test/prod и Docker.
 - [repository-standard.md](process/repository-standard.md) — стандарт структуры репозитория.
-- [service-discovery.md](process/service-discovery.md) — дедупликация через Service Catalog / GitLab MCP.
 - [security-baseline.md](process/security-baseline.md) — базовые правила безопасности.
 
 ## GitLab и выкладка
@@ -35,7 +34,6 @@
 - [gitlab-repositories-and-deploy.md](process/gitlab-repositories-and-deploy.md) — два контура (форк + upstream).
 - [gitlab-issues-milestones.md](process/gitlab-issues-milestones.md) — задачи и этапы.
 - [gitlab-token-policy.md](process/gitlab-token-policy.md) — политика GitLab-токена для ИИ.
-- [mcp-installation.md](process/mcp-installation.md) — установка MCP (GitLab, Service Catalog).
 - [playbooks/release-flow.md](playbooks/release-flow.md) — ход релиза.
 
 ## Правила для ИИ
