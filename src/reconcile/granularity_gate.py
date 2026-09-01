@@ -546,7 +546,14 @@ def _join_equalities(sql: str, alias: str) -> tuple[tuple[str, str, str], ...]:
         rf"|\n\s*ORDER\b|\n\s*\)|\Z)",
         re.IGNORECASE | re.DOTALL,
     )
-    match = pattern.search(sql)
+    matches = list(pattern.finditer(sql))
+    if len(matches) > 1:
+        raise GranularityViolation(
+            f"G4: соединение `JOIN {alias} ... ON` встречается {len(matches)} раз — какое из них "
+            "исполняется, гейт решать не вправе. Отказ, а не догадка: первое вхождение могло быть "
+            "декоем, как уже было с объявлением CTE (см. _extract_cte)."
+        )
+    match = matches[0] if matches else None
     if match is None:
         raise GranularityViolation(
             f"G4: не найдено соединение с CTE {alias!r} в распознаваемой форме "

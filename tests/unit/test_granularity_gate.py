@@ -588,6 +588,35 @@ def test_symmetric_swapped_join_pairing_reddens_gate(monkeypatch: pytest.MonkeyP
         assert_granularity_all_copies()
 
 
+def test_symmetric_duplicated_join_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M-G1⁸: условие соединения `JOIN rez ... ON` продублировано СИММЕТРИЧНО в обеих копиях.
+
+    `_join_equalities` брала ПЕРВОЕ вхождение `JOIN {alias} ... ON` и не отказывала при
+    неоднозначности — тот же класс, что и декой-CTE у `_extract_cte` (там неоднозначность уже
+    отказывает), но для условия соединения приём применён не был. Замер `formula-verifier`
+    (2026-09-01): при двух вхождениях G1 и оба инварианта проходят зелёными, публикуемое
+    +1 895 шт / +1 593 строки, резерв обнулён.
+    """
+    apply_symmetric(
+        monkeypatch,
+        "reserve-join",
+        (
+            "LEFT JOIN rez ON rez.req = o.req AND rez.nom = o.nom AND rez.ka = o.ka",
+            "rez.req = pop.req AND rez.nom = pop.nom AND rez.ka = pop.ka",
+        ),
+        (
+            "LEFT JOIN rez ON rez.req = o.req AND rez.nom = o.nom AND rez.ka = o.ka"
+            "\n    LEFT JOIN rez ON rez.nom = o.nom AND rez.ka = o.ka AND rez.req = o.req",
+            "rez.req = pop.req AND rez.nom = pop.nom AND rez.ka = pop.ka"
+            "\n    JOIN rez ON rez.nom = pop.nom AND rez.ka = pop.ka AND rez.req = pop.req",
+        ),
+    )
+    with pytest.raises(GranularityViolation, match="G4"):
+        assert_granularity(_productive_sql())
+    with pytest.raises(GranularityViolation, match="G4"):
+        assert_granularity_all_copies()
+
+
 # --- M-G5⁷: значение связываемого параметра ---------------------------------------------------------
 #
 # Текст CTE содержит `?`. Значит allow-list, сравнивающий текст — хоть дословно, хоть с исходной
