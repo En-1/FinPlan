@@ -1,4 +1,4 @@
-SHA: (заполняется после коммита ниже)
+SHA: 9636c7a7a11e8eba88b9aacb53635119963722de
 ТЕСТЫ: .venv/Scripts/python.exe -m pytest tests/ -q -> 561 passed / 4 failed / 29 errors (586.35s)
 СОСТАВ КОММИТА: .specify/feature.json, src/cli.py, src/config/resolved_params.py, src/config/settings.py, src/extract/sources/balances_src.py, src/reconcile/balance_terms.py, src/reconcile/cutoff_gate.py, src/reconcile/granularity_gate.py, tests/support/, tests/unit/test_as_of_cutoff.py, tests/unit/test_dimension_joins.py, tests/unit/test_exit_codes.py, tests/unit/test_granularity_gate.py, tests/unit/test_mutation_harness.py, tests/unit/test_reserve_match_guard.py, tests/unit/test_reserve_match_key.py, tests/integration/test_invariant_mutations.py, tests/integration/test_reserve_acceptance.py, specs/005-sopostavlenie-rezerva-b6/
 ОТЛОЖЕНО:
