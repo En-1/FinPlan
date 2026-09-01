@@ -174,9 +174,13 @@ def test_b6_has_no_cutoff_in_latest(request_source: str) -> None:
 
 
 def test_b6_snapshot_table_is_not_cut() -> None:
-    """Снимок `ОстаткиЗаявок.Итоги` не отсекается: отсечка обнулила бы его целиком (research §1)."""
+    """Снимок `ОстаткиЗаявок.Итоги` не отсекается: отсечка обнулила бы его целиком (research §1).
+
+    Срез берётся по БАЛАНСУ СКОБОК CTE (`_extract_cte`), а не по имени соседнего CTE — тот же класс
+    дефекта, что был найден и исправлен в `test_b6_reserve_movements_are_cut`.
+    """
     sql = build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi")
-    snapshot_cte = sql.split("ost AS (")[1].split("),\nzt AS (")[0]
+    snapshot_cte = _extract_cte(sql, "ost", "test_b6_snapshot_table_is_not_cut")
     assert "ОстаткиЗаявок.Итоги" in snapshot_cte
     assert not _CUT_RE.search(snapshot_cte)
 
@@ -186,9 +190,12 @@ def test_b6_upsert_aggregate_is_not_cut() -> None:
 
     Именно так возникал рост B6 на +1 371 шт при `as_of = MIN`: вычитаемое оказывалось урезано строже
     уменьшаемого-снимка. Правило 12–13: не-откатываемые источники читаются целиком и задают `as_of`.
+
+    Срез берётся по БАЛАНСУ СКОБОК CTE (`_extract_cte`), а не по имени соседнего CTE — тот же класс
+    дефекта, что был найден и исправлен в `test_b6_reserve_movements_are_cut`.
     """
     sql = build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi")
-    rzm_cte = sql.split("rzm AS (")[1].split("\n),")[0]
+    rzm_cte = _extract_cte(sql, "rzm", "test_b6_upsert_aggregate_is_not_cut")
     assert "РазмещениеВПланы.Обороты" in rzm_cte
     assert not _CUT_RE.search(rzm_cte)
 
