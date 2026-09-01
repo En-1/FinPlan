@@ -126,3 +126,56 @@ def test_every_declared_term_has_a_matching_logic_unit() -> None:
             f"член {term.unit!r} объявлен в гейте, но единицы с таким именем нет в LOGIC_COPIES — "
             "симметрично сломать его нечем, значит требование FR-006 для него не доказуемо"
         )
+
+
+# --- Копия — не обязательно текст (найдено на гейте /speckit-verify) --------------------------------
+#
+# `apply_symmetric` умел только `str` и падал `TypeError` на `bytes`. Это не косметика: значение,
+# связываемое с `СерияНоменклатуры = ?`, — такая же копия логики, живёт в двух модулях и меняет
+# публикуемые числа. Пока оснастка его не поддерживала, симметричную подмену параметра было НЕЧЕМ
+# выразить — то есть дыру в гейте нечем было покрыть тестом (FR-015).
+
+def test_applies_to_non_text_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S1 для значения: подстановка вносится в обе `bytes`-копии за один вызов."""
+    before = {(m.__name__, a): getattr(m, a) for m, a in copies_of("reserve-series-param")}
+    apply_symmetric(
+        monkeypatch, "reserve-series-param", b"\x00" * 16, b"\x01" + b"\x00" * 15
+    )
+    for module, attr in copies_of("reserve-series-param"):
+        value = getattr(module, attr)
+        assert value != before[(module.__name__, attr)], (
+            f"{module.__name__}.{attr} не изменился — мутация асимметрична"
+        )
+        assert isinstance(value, bytes), "тип копии обязан сохраниться"
+
+
+def test_type_mismatch_is_named_not_a_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Текстовая подстановка к `bytes`-копии — дефект объявления, и он обязан быть НАЗВАН.
+
+    Прежняя редакция роняла `TypeError` из середины оснастки: такое читается как поломка теста, а
+    не как «мутация задана неверно», и настоящую причину пришлось бы искать в трассировке.
+    """
+    with pytest.raises(MutationNotApplied, match="типы обязаны совпасть"):
+        apply_symmetric(monkeypatch, "reserve-series-param", "пустая серия", "другая серия")
+
+
+def test_every_declared_bound_parameter_is_mutable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Каждое объявленное гейтом значение параметра обязано быть представлено в реестре копий.
+
+    Тот же класс, что и перекрёстная сверка выше: гейт объявляет, ЧТО проверять, реестр — ЧТО можно
+    сломать. Объявление, которое нечем сломать симметрично, требование FR-006 не доказывает.
+    """
+    from src.reconcile.granularity_gate import DECLARED_TERMS
+
+    registry = {
+        (module.__name__, attr)
+        for copies in LOGIC_COPIES.values()
+        for module, attr in copies
+    }
+    for term in DECLARED_TERMS:
+        for param in term.bound_params:
+            for module_path, attr in param.constants:
+                assert (module_path, attr) in registry, (
+                    f"{term.unit}: значение {module_path}.{attr} для {param.predicate!r} гейт "
+                    "проверяет, но в LOGIC_COPIES его нет — симметрично подменить нечем"
+                )

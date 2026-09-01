@@ -345,13 +345,16 @@ FROM ost o
     LEFT JOIN kamap km ON km.ka = o.ka
     LEFT JOIN rez ON rez.req = km.req AND rez.nom = km.nom AND rez.ka = km.ka
 """
-    # Синтетический член без объявленных предикатов, отсечки и ключа населения: проверяем ИМЕННО
-    # область поиска G3. Иначе тест покраснел бы на G1/G2/G5 и ничего не сказал бы про посредника.
+    # Синтетический член без объявленных предикатов и отсечки: проверяем ИМЕННО область поиска G3.
+    # Иначе тест покраснел бы на G1/G2/G5 и ничего не сказал бы про посредника. Населением здесь
+    # объявлен сам посредник `kamap` — в этом синтетическом запросе член присоединён к нему, и
+    # умолчать об этом нельзя: G1 обязан краснеть на чужом источнике (см.
+    # `test_g1_rejects_join_against_the_wrong_source`), поэтому «просто не заметить» не получится.
     term = DeclaredTerm(
         unit="synthetic",
         cte_alias="rez",
-        join_key=("req", "nom", "ka"),
-        population_key=("req", "nom", "ka"),
+        join_pairs=(("req", "req"), ("nom", "nom"), ("ka", "ka")),
+        population_sources=("kamap",),
         group_key=("Заявка", "Номенклатура", "КлючиАналитики"),
         rationale="синтетический член для проверки области поиска G3",
     )
@@ -497,6 +500,133 @@ def test_g1_rejects_join_against_another_cte() -> None:
     assert mutated != _productive_sql(), "мутация не применилась"
     with pytest.raises(GranularityViolation, match="G1"):
         assert_granularity(mutated)
+
+
+def test_g1_rejects_join_against_the_wrong_source() -> None:
+    """ВСЕ равенства переведены на другой CTE — источник по-прежнему один, и он не население.
+
+    Промотировано из deferred в must-fix гейтом `/speckit-verify`: прежняя проверка спрашивала
+    только «сколько источников справа», а не «какой». Ответ «один» её удовлетворял, поэтому
+    `rez.* = rzm.*` — готовый fan-out — проходил зелёным, хотя комментарий в этом же месте объявлял
+    класс закрытым. Проверять надо СТОРОНУ ссылки: алиас разрешается в имя источника, и оно обязано
+    быть в объявленном `population_sources`.
+    """
+    mutated = _productive_sql().replace(
+        "rez.req = o.req AND rez.nom = o.nom AND rez.ka = o.ka",
+        "rez.req = rzm.req AND rez.nom = rzm.nom AND rez.ka = rzm.ka",
+    )
+    assert mutated != _productive_sql(), "мутация не применилась"
+    with pytest.raises(GranularityViolation, match="G1"):
+        assert_granularity(mutated)
+
+
+def test_g1_rejects_population_alias_pointing_at_another_source() -> None:
+    """Алиас населения сохранён, а источник под ним подменён (`FROM rzm o`).
+
+    Контроль того, что проверяется именно ИСТОЧНИК, а не имя алиаса: список допустимых алиасов
+    закрыл бы предыдущий тест и остался бы слеп к этому. Класс тот же — «сравнивается тень предмета,
+    а не предмет».
+    """
+    mutated = _productive_sql().replace("FROM ost o", "FROM rzm o")
+    assert mutated != _productive_sql(), "мутация не применилась"
+    with pytest.raises(GranularityViolation, match="G1"):
+        assert_granularity(mutated)
+
+
+def test_symmetric_join_against_another_source_reddens_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Тот же перевод на чужой источник, внесённый СИММЕТРИЧНО в обе копии.
+
+    Асимметричная версия выше доказывает лишь, что разборщик видит подмену в тексте. Гейтом
+    проверка становится здесь: обе копии соединяются с `rzm` одинаково, инвариант сокращается —
+    краснеть обязан именно структурный гейт.
+
+    В продуктивном пути это G1 (`rzm` — реальный CTE, но не население); в независимом пересчёте
+    члена резерва `rzm` вообще нет, и алиас не разрешается ни в один источник — это G4. Оба ответа
+    блокирующие, и оба обязаны быть ответом, а не молчанием.
+    """
+    apply_symmetric(
+        monkeypatch,
+        "reserve-join",
+        (
+            "rez.req = o.req AND rez.nom = o.nom AND rez.ka = o.ka",
+            "rez.req = pop.req AND rez.nom = pop.nom AND rez.ka = pop.ka",
+        ),
+        (
+            "rez.req = rzm.req AND rez.nom = rzm.nom AND rez.ka = rzm.ka",
+            "rez.req = rzm.req AND rez.nom = rzm.nom AND rez.ka = rzm.ka",
+        ),
+    )
+    with pytest.raises(GranularityViolation, match="G1"):
+        assert_granularity(_productive_sql())
+    with pytest.raises(GranularityViolation, match="G[14]"):
+        assert_granularity_all_copies()
+
+
+def test_symmetric_swapped_join_pairing_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M-G1⁵: ПАРНОСТЬ равенств перепутана симметрично в обеих копиях.
+
+    Колонки с обеих сторон те же самые — меняется только то, что с чем соединяется. Прежняя
+    редакция сравнивала множества имён и потому не видела разницы: мутация проходила зелёной И у
+    гейта, И у инварианта (симметрична — сокращается), сдвигая публикуемое на +1 825 шт /
+    +1 528 строк (замер `formula-verifier` на живом BI, 2026-09-01).
+    """
+    apply_symmetric(
+        monkeypatch,
+        "reserve-join",
+        (
+            "rez.nom = o.nom AND rez.ka = o.ka",
+            "rez.nom = pop.nom AND rez.ka = pop.ka",
+        ),
+        (
+            "rez.nom = o.ka AND rez.ka = o.nom",
+            "rez.nom = pop.ka AND rez.ka = pop.nom",
+        ),
+    )
+    with pytest.raises(GranularityViolation, match="G1"):
+        assert_granularity_all_copies()
+
+
+# --- M-G5⁷: значение связываемого параметра ---------------------------------------------------------
+#
+# Текст CTE содержит `?`. Значит allow-list, сравнивающий текст — хоть дословно, хоть с исходной
+# константой, — про смысл предиката `СерияНоменклатуры = ?` не говорит НИЧЕГО. Значение живёт
+# отдельно и в двух копиях, поэтому его симметричная подмена сокращается в тождестве сумм так же,
+# как симметричная правка текста: до этой проверки её не видел никто, и ни один тест не утверждал
+# это значение (найдено `/speckit-verify`, замер на живом BI: +1 825 шт / +1 528 строк).
+
+def test_symmetric_series_parameter_substitution_reddens_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Значение, связываемое с `СерияНоменклатуры = ?`, подменено симметрично в обеих копиях."""
+    apply_symmetric(
+        monkeypatch,
+        "reserve-series-param",
+        b"\x00" * 16,
+        b"\x01" + b"\x00" * 15,
+    )
+    with pytest.raises(GranularityViolation, match="G5"):
+        assert_granularity_all_copies()
+
+
+def test_every_placeholder_of_the_declared_shape_is_accounted_for() -> None:
+    """Каждый `?` объявленной формы обязан иметь объявленное значение — правило, а не перечень.
+
+    Класс закрывается тем, что НОВЫЙ связываемый параметр роняет объявление, а не проходит молча
+    под дословно совпадающим текстом. Проверяется на реальных членах, а не на синтетике.
+    """
+    from src.reconcile.granularity_gate import DECLARED_TERMS
+
+    for term in DECLARED_TERMS:
+        assert (term.required_shape or "").count("?") == len(term.bound_params), (
+            f"{term.unit}: число `?` в объявленной форме разошлось с числом объявленных значений"
+        )
+        for param in term.bound_params:
+            assert len(param.constants) >= 2, (
+                f"{term.unit}/{param.predicate}: значение объявлено менее чем в двух копиях — "
+                "симметричную подмену тогда нечем внести, и проверка недоказуема"
+            )
 
 
 # --- M-G5′: СИММЕТРИЧНО ДОБАВЛЕННЫЙ предикат и подменённое выражение ресурса ------------------------
@@ -780,11 +910,52 @@ def test_duplicate_cte_declaration_reddens_gate() -> None:
 # проверку забытым полем. Обе дыры ниже были ровно такими: значение по умолчанию отключало половину
 # G1 или разрешало обе формы отсечки.
 
-def test_declaration_without_population_key_is_rejected() -> None:
-    """Без `population_key` G1 проверял бы только свою сторону равенства — объявление отвергается."""
-    with pytest.raises(ValueError, match="population_key"):
+def test_declaration_without_population_sources_is_rejected() -> None:
+    """Без `population_sources` G1 знал бы лишь «источник один» — объявление отвергается.
+
+    Проверка «один источник» без «какой именно» и была той дырой, через которую перевод ВСЕХ
+    равенств на чужой CTE проходил зелёным. Значение по умолчанию `()` осталось ради порядка полей
+    dataclass, поэтому пустое объявление обязано падать, а не молча выключать половину G1.
+    """
+    with pytest.raises(ValueError, match="population_sources"):
         DeclaredTerm(
-            unit="x", cte_alias="rez", join_key=("req",), group_key=("Заявка",), rationale="—"
+            unit="x",
+            cte_alias="rez",
+            join_pairs=(("req", "req"),),
+            group_key=("Заявка",),
+            rationale="—",
+        )
+
+
+def test_declaration_without_join_pairs_is_rejected() -> None:
+    """Без `join_pairs` парность сверять не с чем — объявление отвергается."""
+    with pytest.raises(ValueError, match="join_pairs"):
+        DeclaredTerm(
+            unit="x",
+            cte_alias="rez",
+            join_pairs=(),
+            population_sources=("ost",),
+            group_key=("Заявка",),
+            rationale="—",
+        )
+
+
+def test_declaration_with_unaccounted_bound_parameter_is_rejected() -> None:
+    """`?` в объявленной форме без объявленного значения — fail-open, отвергается.
+
+    Это и есть правило, закрывающее класс: не «проверьте вот этот параметр», а «каждый `?` обязан
+    быть объявлен вместе со значением». Новый связываемый параметр, добавленный завтра, уронит
+    объявление, а не пройдёт молча под дословно совпадающим текстом.
+    """
+    with pytest.raises(ValueError, match="связываемых параметров"):
+        DeclaredTerm(
+            unit="x",
+            cte_alias="rez",
+            join_pairs=(("req", "req"),),
+            population_sources=("ost",),
+            group_key=("Заявка",),
+            rationale="—",
+            required_shape="SELECT 1 FROM t WHERE Серия = ? GROUP BY Заявка",
         )
 
 
@@ -794,8 +965,8 @@ def test_declaration_with_cutoff_marker_requires_a_registry_table() -> None:
         DeclaredTerm(
             unit="x",
             cte_alias="rez",
-            join_key=("req",),
-            population_key=("req",),
+            join_pairs=(("req", "req"),),
+            population_sources=("ost",),
             group_key=("Заявка",),
             rationale="—",
             required_shape="SELECT 1 FROM t WHERE AdmDeleted IS NULL <CUT> GROUP BY Заявка",

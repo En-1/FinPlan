@@ -27,6 +27,10 @@ from src.extract.sources.balances_src import (
 )
 from src.extract.sources.plan_balances_src import build_b9a_sql
 
+# Разбор CTE берётся у структурного гейта, а не пишется здесь третьим самодельным `split`:
+# самодельный срез уже дал зелёный-по-построению тест (см. `test_b6_reserve_movements_are_cut`).
+from src.reconcile.granularity_gate import _extract_cte
+
 AS_OF = datetime(2026, 8, 4, 8, 9, 43)
 # Граница — `< as_of + 1 мкс`, а не `<= as_of`: колонки имеют точность datetime2(7), а Python
 # datetime — только микросекунды (см. обоснование в src/db/cutoff.py).
@@ -190,11 +194,39 @@ def test_b6_upsert_aggregate_is_not_cut() -> None:
 
 
 def test_b6_reserve_movements_are_cut() -> None:
-    """Движения резерва — инкрементальный источник: их отсечка обязательна (FR-034)."""
+    """Движения резерва — инкрементальный источник: их отсечка обязательна (FR-034).
+
+    Срез берётся по БАЛАНСУ СКОБОК CTE, а не по имени соседнего CTE. Прежняя редакция резала
+    `…split("kamap AS (")[0]`, а фича 005 удалила `kamap` из пути по умолчанию — второй `split`
+    перестал что-либо отрезать, и в «CTE резерва» попадал 4 171 символ из 4 185 всего запроса.
+    Обе проверки проходили за счёт ОСТАЛЬНЫХ CTE: тест стал зелёным по построению и не краснел
+    даже при снятой отсечке — то есть перестал стеречь ровно то, что называет (найдено
+    `/speckit-review`). Способность падать проверяется ниже, а не предполагается.
+    """
     sql = build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi")
-    rez_cte = sql.split("rez AS (")[1].split("kamap AS (")[0]
+    rez_cte = _extract_cte(sql, "rez", "test_b6_reserve_movements_are_cut")
     assert "[РегистрыНакопления.РезервированиеТоваровСоСклада]" in rez_cte
     assert _CUT_RE.search(rez_cte)
+
+
+def test_b6_reserve_cut_check_can_fail() -> None:
+    """Контроль: проверка выше обязана КРАСНЕТЬ при снятой отсечке.
+
+    Принцип X, применённый к самой проверке: «зелёный» без доказанной способности падать
+    неотличим от отсутствующей проверки — ровно этим и был дефект прежнего среза. Отсечка
+    снимается из текста CTE, то есть так же, как её сняла бы неосторожная правка.
+    """
+    sql = build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi")
+    rez_cte = _extract_cte(sql, "rez", "control")
+    mutated = sql.replace(rez_cte, _CUT_RE.sub("", rez_cte), 1)
+    assert mutated != sql, "мутация не применилась — контроль ничего не проверяет"
+
+    cut_rez_cte = _extract_cte(mutated, "rez", "control")
+    assert "[РегистрыНакопления.РезервированиеТоваровСоСклада]" in cut_rez_cte
+    assert not _CUT_RE.search(cut_rez_cte), (
+        "срез CTE резерва захватывает чужой текст: отсечка снята, а проверка её всё ещё находит — "
+        "ровно тот дефект, из-за которого тест был зелёным по построению"
+    )
 
 
 def test_b6_base_population_variant_drops_publication_filter_only() -> None:
