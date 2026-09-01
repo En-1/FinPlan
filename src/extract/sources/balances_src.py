@@ -8,7 +8,28 @@
 Источник — **движения** `РегистрыНакопления.РезервированиеТоваровСоСклада`:
 `SUM(±КоличествоШт)` со знаком по `ВидДвижения` (0 приход, 1 расход), `Активность = 0x01`,
 `СерияНоменклатуры = @СерияНом`, отсечка по `AdmInserted <= as_of`, ключ
-Заявка+Номенклатура+ИДХарактеристики+ПартияГарнитурНомер, `HAVING SUM(...) > 0`.
+**Заявка+Номенклатура+КлючиАналитики**, `HAVING SUM(...) > 0` на том же ключе.
+
+### Ключ сопоставления резерва (фича 005)
+
+Прежде резерв присоединялся через мост `kamap`: `КлючиАналитики → MIN(ИДХарактеристики),
+MIN(ПартияГарнитурНомер)`. Это **«нарушение гранулярности», форма (а)** (конституция 1.6.0,
+принцип X): соединение по ключу, не являющемуся ключом единственности источника.
+
+Замер (specs/005-*/research.md, `as_of = 2026-08-26T09:02:17`) показал, в какую сторону сломано:
+прямая проекция `(Заявка, Номенклатура, ИДХарактеристики, ПартияГарнитурНомер) → КлючиАналитики`
+неоднозначна в 0,013 % ключей, **обратная — в 7,35 %**. Мост брал `MIN` именно в обратной,
+неопределённой стороне, и группировал только по `КлючиАналитики` — то есть выбирал представителя
+глобально по таблице, вне заявки. Следствие: у одной строки вычитался чужой резерв, у другой не
+вычитался свой (190 ключей из 36 200; на публикуемом населении сдвиг ±1 шт при нулевом итоге —
+ошибки взаимно гасятся в агрегате, но не по отдельной заявке).
+
+Регистр резервирования **содержит** `КлючиАналитики` (`binary(16) NOT NULL`), а его семантика
+подтверждена пообъектно: 9 039 совпадений из 9 055 сопоставленных ключей, все 16 расхождений —
+одна объяснённая категория «резерв на аналитику, которой в позициях заявки уже нет». Поэтому
+посредник не нужен, и путь по умолчанию соединяет напрямую.
+
+Мост сохранён **только** как диагностический режим `reserve_match="bridge"` — см. `_REZ_BRIDGE`.
 
 Прежний источник `РезервированиеТоваровСоСклада.Итоги` **удалён навсегда**: он содержит данные
 2023-09-24 (три независимых замера), ключи заявок 2026 в нём отсутствуют, поэтому резерв вычитался
@@ -71,6 +92,7 @@ import pyodbc
 from src.config.source_registry import TABLE_PLACEMENT_TURNOVERS, TABLE_RESERVE_MOVES
 from src.config.resolved_params import (
     PLAN_STATE_CLOSED,
+    RESERVE_MATCH_MODES,
     STATUS_APPROVED,
     SUPPLIER_KOSTROMA_CHAIN_FACTORY,
     SUPPLIER_TOPAZ_KOYUZ,
@@ -90,7 +112,43 @@ _ITOGI = "bigsoft5_bi_storage.dbo.[РегистрыНакопления.Оста
 _MOVES = "bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок]"
 
 # --- Резерв: движения регистра со знаком по ВидДвижения (FR-007) -----------------------------------
+#
+# Ключ свёртки == ключ соединения == ключ строки блока (фича 005, FR-001/FR-002). Регистр
+# резервирования СОДЕРЖИТ `КлючиАналитики`, поэтому посредник не нужен: соединяем по естественному
+# ключу строки, как это делает эталон `.sel` против `.Итоги`.
+#
+# `HAVING > 0` стоит на ТОМ ЖЕ ключе, что и `GROUP BY` (D2). Прежняя редакция отсекала знак на
+# «узком» ключе — ДО сведения к `КлючиАналитики`, из-за чего компенсирующие пары между
+# характеристиками внутри одного ключа не схлопывались перед проверкой.
 _REZ = """rez AS (
+    SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka,
+           SUM(CASE WHEN ВидДвижения = 0 THEN КоличествоШт ELSE -КоличествоШт END) AS kolost
+    FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РезервированиеТоваровСоСклада]
+    WHERE Активность = 0x01 AND СерияНоменклатуры = ? AND AdmDeleted IS NULL{cut}
+    GROUP BY Заявка, Номенклатура, КлючиАналитики
+    HAVING SUM(CASE WHEN ВидДвижения = 0 THEN КоличествоШт ELSE -КоличествоШт END) > 0
+)"""
+
+_REZ_JOIN = "LEFT JOIN rez ON rez.req = o.req AND rez.nom = o.nom AND rez.ka = o.ka"
+
+# --- Диагностический режим `bridge`: воспроизведение ИЗВЕСТНОГО ДЕФЕКТА (FR-013) --------------------
+#
+# Это НЕ альтернативная семантика и не «второй источник» — это буквальное воспроизведение дефекта
+# сопоставления, существующее ради одного: снять «до/после» на ОДНОМ `as_of` в одном прогоне (FR-010).
+# Сравнение с числами прошлых дней измерило бы дрейф BI, а не эффект правки.
+#
+# Почему это дефект (замер specs/005-*/research.md §1, на 2026-08-26):
+#   (Заявка, Номенклатура, ИДХарактеристики, ПартияГарнитурНомер) → КлючиАналитики
+#       неоднозначно в     0,013 % ключей (25 516 417 всего) — практически функция;
+#   (Заявка, Номенклатура, КлючиАналитики) → (ИДХарактеристики, ПартияГарнитурНомер)
+#       неоднозначно в      7,35 % ключей (21 630 349 всего) — функцией НЕ является.
+# Мост берёт `MIN` именно во второй, неопределённой стороне, причём группирует ТОЛЬКО по
+# `КлючиАналитики` — представитель выбирается глобально по всей таблице, вне заявки.
+# Класс — «нарушение гранулярности», форма (а) (конституция 1.6.0, принцип X).
+#
+# Ограждения: не по умолчанию, публиковать отчёт в этом режиме запрещено (`src/cli.py`), блок выходит
+# за область определения инварианта (`invariant_is_defined`).
+_REZ_BRIDGE = """rez AS (
     SELECT Заявка AS req, Номенклатура AS nom, ИДХарактеристики AS idh, ПартияГарнитурНомер AS pgn,
            SUM(CASE WHEN ВидДвижения = 0 THEN КоличествоШт ELSE -КоличествоШт END) AS kolost
     FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РезервированиеТоваровСоСклада]
@@ -98,6 +156,21 @@ _REZ = """rez AS (
     GROUP BY Заявка, Номенклатура, ИДХарактеристики, ПартияГарнитурНомер
     HAVING SUM(CASE WHEN ВидДвижения = 0 THEN КоличествоШт ELSE -КоличествоШт END) > 0
 )"""
+
+_KAMAP_BRIDGE = """kamap AS (
+    SELECT КлючиАналитики AS ka, MIN(ИДХарактеристики) AS idh, MIN(ПартияГарнитурНомер) AS pgn
+    FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары]
+    WHERE AdmDeleted IS NULL{cut_kamap}
+    GROUP BY КлючиАналитики
+),
+"""
+
+_REZ_JOIN_BRIDGE = (
+    "LEFT JOIN kamap km ON km.ka = o.ka\n"
+    "    LEFT JOIN rez ON rez.req = o.req AND rez.nom = o.nom "
+    "AND rez.idh = km.idh AND rez.pgn = km.pgn"
+)
+
 
 # --- Остатки заявок: три источника (FR-010/FR-011) -------------------------------------------------
 _OST_ITOGI = f"""ost AS (
@@ -169,13 +242,7 @@ _RZM_REG = """rzm AS (
 
 _SQL_TEMPLATE = """
 WITH {rez_cte},
-kamap AS (
-    SELECT КлючиАналитики AS ka, MIN(ИДХарактеристики) AS idh, MIN(ПартияГарнитурНомер) AS pgn
-    FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары]
-    WHERE AdmDeleted IS NULL{cut_kamap}
-    GROUP BY КлючиАналитики
-),
-{rzm_cte},
+{kamap_cte}{rzm_cte},
 {ost_cte},
 zt AS (
     SELECT Ссылка AS req, Номенклатура AS nom, КлючиАналитики AS ka,
@@ -198,8 +265,7 @@ netto AS (
     JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z0 ON z0.Ссылка = o.req AND z0.Статус = ?{cut_z0}
     JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n ON n.Ссылка = o.nom
          AND n.ОсновнойПоставщик IN (?, ?)
-    LEFT JOIN kamap km ON km.ka = o.ka
-    LEFT JOIN rez ON rez.req = o.req AND rez.nom = o.nom AND rez.idh = km.idh AND rez.pgn = km.pgn
+    {rez_join}
     LEFT JOIN rzm ON rzm.req = o.req AND rzm.nom = o.nom AND rzm.ka = o.ka
     LEFT JOIN zt ON zt.req = o.req AND zt.nom = o.nom AND zt.ka = o.ka
 ),
@@ -255,13 +321,23 @@ def build_balances_sql(
     request_source: str,
     published: bool = True,
     totals_only: bool = False,
+    reserve_match: str = "ka",
 ) -> str:
     """Собрать SQL блока B6 под выбранные источники и отсечку (вынесено для тестируемости).
 
     `published=False` — та же формула на базе блока (без фильтра публикации). Нужна инварианту
     (FR-037): тождество проверяется и на базе, и на публикуемом населении, но обязательно по тому же
     тексту запроса, который даёт числа отчёта.
+
+    `reserve_match="bridge"` — ДИАГНОСТИЧЕСКИЙ режим: воспроизводит известный дефект сопоставления
+    резерва ради замера «до/после» на одном `as_of` (фича 005, FR-013). Публиковать отчёт в нём
+    нельзя, и блок выходит за область определения инварианта.
     """
+    if reserve_match not in RESERVE_MATCH_MODES:  # pragma: no cover — валидируется в settings
+        raise ValueError(
+            f"Неизвестный режим сопоставления резерва: {reserve_match!r} "
+            f"(ожидалось {'|'.join(RESERVE_MATCH_MODES)})"
+        )
     if request_source == "itogi":
         ost_cte = _OST_ITOGI
     elif request_source == "moves":
@@ -279,11 +355,22 @@ def build_balances_sql(
         if placement_from_docs
         else _RZM_REG.format(cut_reg=cut_placement)
     )
+    # И резерв спрашивает реестр: иначе при смене его класса продуктивный член остался бы отсечён,
+    # а независимый — нет, и тождество упало бы с неверной причиной (гейт formula-verifier).
+    cut_rez = as_of_clause(cutoff_as_of(TABLE_RESERVE_MOVES, as_of), "")
+    if reserve_match == "bridge":
+        rez_cte = _REZ_BRIDGE.format(cut=cut_rez)
+        kamap_cte = _KAMAP_BRIDGE.format(cut_kamap=as_of_clause(as_of, ""))
+        rez_join = _REZ_JOIN_BRIDGE
+    else:
+        rez_cte = _REZ.format(cut=cut_rez)
+        kamap_cte = ""
+        rez_join = _REZ_JOIN
+
     return _SQL_TEMPLATE.format(
-        # И резерв спрашивает реестр: иначе при смене его класса продуктивный член остался бы отсечён,
-        # а независимый — нет, и тождество упало бы с неверной причиной (гейт formula-verifier).
-        rez_cte=_REZ.format(cut=as_of_clause(cutoff_as_of(TABLE_RESERVE_MOVES, as_of), "")),
-        cut_kamap=as_of_clause(as_of, ""),
+        rez_cte=rez_cte,
+        kamap_cte=kamap_cte,
+        rez_join=rez_join,
         rzm_cte=rzm_cte,
         ost_cte=ost_cte,
         cut_zt=as_of_clause(as_of, ""),
@@ -300,6 +387,7 @@ def build_balances_netto_sql(
     placement_from_docs: bool,
     request_source: str,
     published: bool,
+    reserve_match: str = "ka",
 ) -> str:
     """Сумма `Поле1` ПРОДУКТИВНОГО пути расчёта B6 — член `netto` инварианта (FR-037.1).
 
@@ -314,6 +402,7 @@ def build_balances_netto_sql(
         request_source=request_source,
         published=published,
         totals_only=True,
+        reserve_match=reserve_match,
     )
 
 
@@ -343,9 +432,11 @@ def fetch_balances(
     *,
     placement_from_docs: bool = False,
     request_source: str = "itogi",
+    reserve_match: str = "ka",
 ) -> list[TabRow]:
     sql = build_balances_sql(
-        as_of, placement_from_docs=placement_from_docs, request_source=request_source
+        as_of, placement_from_docs=placement_from_docs, request_source=request_source,
+        reserve_match=reserve_match,
     )
     params = balances_params(
         period, placement_from_docs=placement_from_docs, request_source=request_source
@@ -364,7 +455,8 @@ def fetch_balances(
         for r in rows
     ]
     logger.info(
-        "B6 Остатки: строк #таб=%d (остатки из %s, размещение из %s)",
+        "B6 Остатки: строк #таб=%d (остатки из %s, размещение из %s, резерв по %s)",
         len(result), request_source, "план-документов" if placement_from_docs else "регистра",
+        "КлючиАналитики" if reserve_match == "ka" else "мосту MIN (ДИАГНОСТИКА)",
     )
     return result

@@ -76,21 +76,25 @@ _POP = """pop AS (
     GROUP BY o.Заявка, o.Номенклатура, o.КлючиАналитики
 )"""
 
-_KAMAP = """kamap AS (
-    SELECT КлючиАналитики AS ka, MIN(ИДХарактеристики) AS idh, MIN(ПартияГарнитурНомер) AS pgn
-    FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары]
-    WHERE AdmDeleted IS NULL{cut_kamap}
-    GROUP BY КлючиАналитики
-)"""
-
+# Резерв независимого пересчёта. Ключ свёртки == ключ соединения == ключ населения (фича 005).
+# Дублирование с `balances_src._REZ` — намеренное (независимость запросов инварианта); правка
+# внесена в ОБЕ копии, потому что оставить одну на старом ключе означало бы уронить тождество по
+# причине, не имеющей отношения к корректности формулы (FR-005).
+#
+# Мост `kamap` здесь **удалён вместе с продуктивным**. Диагностического режима у независимого члена
+# нет и быть не должно: инвариант для режима `bridge` не определён (`invariant_is_defined`), поэтому
+# вторая копия моста только вернула бы слепое пятно, ради устранения которого делалась фича.
 _REZ = """rez AS (
-    SELECT Заявка AS req, Номенклатура AS nom, ИДХарактеристики AS idh, ПартияГарнитурНомер AS pgn,
+    SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka,
            SUM(CASE WHEN ВидДвижения = 0 THEN КоличествоШт ELSE -КоличествоШт END) AS kolost
     FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РезервированиеТоваровСоСклада]
     WHERE Активность = 0x01 AND СерияНоменклатуры = ? AND AdmDeleted IS NULL{cut_rez}
-    GROUP BY Заявка, Номенклатура, ИДХарактеристики, ПартияГарнитурНомер
+    GROUP BY Заявка, Номенклатура, КлючиАналитики
     HAVING SUM(CASE WHEN ВидДвижения = 0 THEN КоличествоШт ELSE -КоличествоШт END) > 0
 )"""
+
+#: Соединение резерва с населением — по естественному ключу строки.
+_REZ_JOIN = "rez.req = pop.req AND rez.nom = pop.nom AND rez.ka = pop.ka"
 
 _RZM = """rzm AS (
     SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka,
@@ -109,12 +113,10 @@ FROM pop
 
 _REZ_SUM = """
 WITH {pop},
-{kamap},
 {rez}
 SELECT CAST(COALESCE(SUM(rez.kolost), 0) AS numeric(38,3)) AS reserve
 FROM pop
-LEFT JOIN kamap km ON km.ka = pop.ka
-JOIN rez ON rez.req = pop.req AND rez.nom = pop.nom AND rez.idh = km.idh AND rez.pgn = km.pgn
+JOIN rez ON {rez_join}
 """
 
 _RZM_SUM = """
@@ -130,7 +132,6 @@ JOIN rzm ON rzm.req = pop.req AND rzm.nom = pop.nom AND rzm.ka = pop.ka
 # Сравнивается с фактически опубликованными строками `#таб` — «экран == независимый пересчёт».
 _PUBLISHED_SUM = """
 WITH {pop},
-{kamap},
 {rez},
 {rzm},
 net AS (
@@ -140,8 +141,7 @@ net AS (
            n2.НеПроизводится AS np, n2.Освоено AS osv, n2.ВДоработке AS vd
     FROM pop
     LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n2 ON n2.Ссылка = pop.nom
-    LEFT JOIN kamap km ON km.ka = pop.ka
-    LEFT JOIN rez ON rez.req = pop.req AND rez.nom = pop.nom AND rez.idh = km.idh AND rez.pgn = km.pgn
+    LEFT JOIN rez ON {rez_join}
     LEFT JOIN rzm ON rzm.req = pop.req AND rzm.nom = pop.nom AND rzm.ka = pop.ka
 )
 SELECT CASE WHEN net.np = 0x01 OR net.osv = 0x00 OR net.vd = 0x01
@@ -167,7 +167,6 @@ GROUP BY CASE WHEN net.np = 0x01 OR net.osv = 0x00 OR net.vd = 0x01
 # задача — показать, ГДЕ расходится, когда агрегат уже сказал, ЧТО расходится.
 _ROW_TERMS = """
 WITH {pop},
-{kamap},
 {rez},
 {rzm}
 SELECT
@@ -180,20 +179,27 @@ SELECT
          - COALESCE(rez.kolost, 0)
          - (COALESCE(rzm.kol, 0) - COALESCE(rzm.sob, 0)) AS numeric(38,3)) AS netto
 FROM pop
-LEFT JOIN kamap km ON km.ka = pop.ka
-LEFT JOIN rez ON rez.req = pop.req AND rez.nom = pop.nom AND rez.idh = km.idh AND rez.pgn = km.pgn
+LEFT JOIN rez ON {rez_join}
 LEFT JOIN rzm ON rzm.req = pop.req AND rzm.nom = pop.nom AND rzm.ka = pop.ka
 """
 
 
-def invariant_is_defined(*, placement_from_docs: bool, request_source: str) -> bool:
+def invariant_is_defined(
+    *, placement_from_docs: bool, request_source: str, reserve_match: str = "ka"
+) -> bool:
     """Определён ли инвариант для выбранных источников прогона (см. «Область определения»).
 
     `False` — независимые члены считаются по другой конфигурации, чем продуктивный путь, поэтому
     расхождение говорило бы о выборе источника, а не о дефекте формулы. Вызывающий MUST напечатать, что
     проверка не выполнялась (принцип V), а не тихо её пропустить.
+
+    `reserve_match="bridge"` (диагностическое воспроизведение дефекта сопоставления, фича 005)
+    выводит блок за область определения по той же причине: продуктивный путь намеренно считает
+    заведомо неверный резерв, независимый — верный, и расхождение было бы **ожидаемым**, а не
+    находкой. Ограждение обязательное: без него диагностический прогон ронял бы блокирующий assert
+    и приучал бы гасить его глазами.
     """
-    return request_source == "itogi" and not placement_from_docs
+    return request_source == "itogi" and not placement_from_docs and reserve_match == "ka"
 
 
 def _pop_params() -> tuple[object, ...]:
@@ -206,14 +212,14 @@ def _cte(as_of_pop: datetime | None, as_of_rez: datetime | None, as_of_rzm: date
     Отсечка таблиц, класс которых мог измениться (`rez`, `rzm`), спрашивается у реестра
     (`cutoff_as_of`) — так же, как в продуктивном пути: иначе независимый член был бы отсечён, а
     продуктивный нет, и тождество расходилось бы по причине, не имеющей отношения к корректности формул.
-    Остальные (`z0`, `kamap`, `z`) — документы, то есть заведомо инкрементальные, и получают `as_of`
-    напрямую.
+    Остальные (`z0`, `z`) — документы, то есть заведомо инкрементальные, и получают `as_of`
+    напрямую. (`kamap` из перечня убран вместе с самим мостом — фича 005.)
     """
     return {
         "pop": _POP.format(cut_z0=as_of_clause(as_of_pop, "z0")),
-        "kamap": _KAMAP.format(cut_kamap=as_of_clause(as_of_pop, "")),
         "rez": _REZ.format(cut_rez=as_of_clause(cutoff_as_of(TABLE_RESERVE_MOVES, as_of_rez), "")),
         "rzm": _RZM.format(cut_rzm=as_of_clause(cutoff_as_of(TABLE_PLACEMENT_TURNOVERS, as_of_rzm), "")),
+        "rez_join": _REZ_JOIN,
     }
 
 

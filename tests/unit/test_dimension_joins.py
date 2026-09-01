@@ -108,7 +108,7 @@ def _is_pure_lookup(clause: str) -> bool:
 #: Плата за точность — правка номера при сдвиге строк; она осознанная: сдвиг обязан приводить человека
 #: к соединению и заставлять подтвердить, что исключение всё ещё относится именно к нему.
 DECLARED_POPULATION_FILTERS: dict[str, str] = {
-    "src/cli.py:87:Справочники.Номенклатура": "WHERE ном.ОсновнойМеталл = ? — отбор эталона",
+    "src/cli.py:89:Справочники.Номенклатура": "WHERE ном.ОсновнойМеталл = ? — отбор эталона",
     "src/extract/balances.py:89:Справочники.Номенклатура": "WHERE ном.ОсновнойПоставщик = ?",
     "src/extract/corrections.py:36:Справочники.Номенклатура": "WHERE ном.ОсновнойПоставщик = ?",
     "src/extract/plans.py:41:Справочники.Номенклатура": "WHERE ном.ОсновнойМеталл = ?",
@@ -116,7 +116,7 @@ DECLARED_POPULATION_FILTERS: dict[str, str] = {
     "src/extract/sources/corrections_src.py:46:Справочники.Номенклатура": (
         "WHERE n2.ОсновнойПоставщик IN (?, ?) — тот же фильтр, что в B3"
     ),
-    "src/extract/sources/balances_src.py:199:Справочники.Номенклатура": (
+    "src/extract/sources/balances_src.py:266:Справочники.Номенклатура": (
         "ON n.ОсновнойПоставщик IN (?, ?)"
     ),
     "src/extract/sources/requests_src.py:51:Справочники.Номенклатура": (

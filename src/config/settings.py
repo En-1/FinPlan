@@ -287,3 +287,24 @@ def load_request_balances_source(cli_override: str | None = None) -> str:
             "(ожидалось itogi|moves|itogi_plus_delta)"
         )
     return value
+
+
+def load_reserve_match(cli_override: str | None = None) -> str:
+    """Режим сопоставления резерва в B6: CLI-аргумент > `RESERVE_MATCH` > дефолт `ka` (фича 005).
+
+    Дефолт `ka` — соединение по естественному ключу строки. `bridge` воспроизводит **известный
+    дефект** ради замера «до/после» на одном `as_of` и публиковать в нём отчёт нельзя (проверяется в
+    `src/cli.py`); блок при этом выходит за область определения инварианта.
+    """
+    from src.config.resolved_params import RESERVE_MATCH_DEFAULT, RESERVE_MATCH_MODES
+
+    load_dotenv()
+    value = (
+        cli_override or os.environ.get("RESERVE_MATCH") or RESERVE_MATCH_DEFAULT
+    ).strip().lower()
+    if value not in RESERVE_MATCH_MODES:
+        raise MissingSettingError(
+            f"Неизвестный режим сопоставления резерва: {value!r} "
+            f"(ожидалось {'|'.join(RESERVE_MATCH_MODES)})"
+        )
+    return value

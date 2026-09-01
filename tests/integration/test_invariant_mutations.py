@@ -28,6 +28,7 @@ from src.db.freshness import decide_as_of, snapshot
 from src.extract.sources import balances_src
 from src.models.errors import InvariantError
 from src.models.run_metadata import PeriodParams
+from src.reconcile import balance_terms
 from src.reconcile.balance_terms import fetch_balance_terms, fetch_published_terms
 from src.reconcile.invariants import (
     PublishedTerms,
@@ -35,6 +36,7 @@ from src.reconcile.invariants import (
     assert_published_identity,
     check_identity,
 )
+from tests.support.mutations import apply_symmetric
 
 PERIOD = PeriodParams(
     date0=date(2018, 10, 1), date1=date(2026, 5, 1), date2=date(2026, 6, 1), date3=date(2026, 7, 1),
@@ -170,3 +172,95 @@ def test_member_on_a_different_as_of_breaks_identity(conn, as_of) -> None:  # ty
     )
     with pytest.raises(InvariantError):
         assert_block_identity([terms])
+
+
+# ====================================================================================================
+# Фича 005 — класс «нарушение гранулярности» и СИММЕТРИЯ мутации (конституция 1.6.0, принцип X)
+# ====================================================================================================
+#
+# Все мутации выше — АСИММЕТРИЧНЫЕ: они правят одну копию логики (`balances_src`), а независимый
+# пересчёт (`balance_terms`) остаётся нетронутым. По конституции 1.6.0 такая мутация краснеет **по
+# построению** — она доказывает лишь то, что копии различаются. Гейтом она не является.
+#
+# Ниже — мутации, вносимые ОДИНАКОВО во все копии через `apply_symmetric`. Ключевое ожидание
+# разное по классам, и это не небрежность, а суть дела:
+#   * класс (а) сопоставление  → тождество сумм НЕ падает (ошибка сокращается) → ловит СТРУКТУРНЫЙ гейт;
+#   * классы (в), (г)          → падают и структурный гейт, и/или инвариант.
+# Провал класса (а) при зелёных остальных = отсутствие гейта, а не частичный успех (FR-006, SC-003).
+
+
+def test_symmetric_bridge_is_invisible_to_the_sum_identity(  # type: ignore[no-untyped-def]
+    conn, as_of, monkeypatch
+) -> None:
+    """Класс (а), доказательство ПРИЧИНЫ: симметричный возврат моста НЕ виден тождеству сумм.
+
+    Это не «тест на баг» — это фиксация того, почему дефект прожил в коде: одинаковая ошибка в обеих
+    копиях сокращается, и Δ остаётся нулевой. Тест обязан быть здесь, иначе исчезнет обоснование, зачем
+    вообще нужен структурный гейт, и кто-нибудь «упростит» его как дублирующий инвариант.
+    """
+    # Ключ подменён на другой РЕАЛЬНЫЙ столбец регистра, а не на «узкую» пару: так мутация остаётся
+    # валидным SQL (алиас `ka` сохраняется, соединения не ломаются), но резерв начинает
+    # сопоставляться по ключу, не являющемуся ключом единственности — суть формы (а).
+    apply_symmetric(
+        monkeypatch, "reserve-match",
+        "КлючиАналитики AS ka", "Спецификация AS ka",
+    )
+    apply_symmetric(
+        monkeypatch, "reserve-match",
+        "GROUP BY Заявка, Номенклатура, КлючиАналитики",
+        "GROUP BY Заявка, Номенклатура, Спецификация",
+    )
+    # `netto` (продуктивный путь) и `reserve` (независимый член) читают ОДИН И ТОТ ЖЕ текст CTE,
+    # поэтому одинаковая ошибка меняет оба слагаемых на одну величину и Δ остаётся нулевой.
+    assert check_identity(_terms(conn, as_of)) is None, (
+        "тождество сумм упало на симметричной мутации — это опровергло бы обоснование структурного "
+        "гейта; разберите ПОЧЕМУ, прежде чем править тест"
+    )
+
+
+def test_asymmetric_matching_breaks_identity(conn, as_of, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Класс (б): сопоставление по `ka` на одной стороне и по «узкому» ключу на другой.
+
+    Асимметричная мутация — краснеет по построению, гейтом не является; включена как контроль того,
+    что инвариант вообще реагирует на расхождение копий.
+    """
+    mutated = balance_terms._REZ.replace(
+        "GROUP BY Заявка, Номенклатура, КлючиАналитики",
+        "GROUP BY Заявка, Номенклатура, ИДХарактеристики, ПартияГарнитурНомер",
+    ).replace(
+        "SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka,",
+        "SELECT Заявка AS req, Номенклатура AS nom, ИДХарактеристики AS idh, ПартияГарнитурНомер AS pgn,",
+    )
+    assert mutated != balance_terms._REZ, "мутация не применилась"
+    monkeypatch.setattr(balance_terms, "_REZ", mutated)
+    monkeypatch.setattr(
+        balance_terms, "_REZ_JOIN",
+        "rez.req = pop.req AND rez.nom = pop.nom AND rez.idh = pop.zakaz",
+    )
+    with pytest.raises(InvariantError):
+        assert_block_identity([_terms(conn, as_of)])
+
+
+def test_symmetric_series_condition_is_invisible_to_the_sum_identity(  # type: ignore[no-untyped-def]
+    conn, as_of, monkeypatch
+) -> None:
+    """Класс (г), findings-тест: симметричная подмена `СерияНоменклатуры` НЕ видна тождеству сумм.
+
+    Найдено при реализации фичи 005 и противоречит первоначальному ожиданию плана. Причина
+    структурная: `right = netto + reserve + placement`, где `netto` берётся из ПРОДУКТИВНОГО пути,
+    а `reserve` — из независимого, и **оба читают один и тот же текст CTE**. Одинаковая правка
+    меняет оба слагаемых на одну величину.
+
+    Следствие шире исходной постановки фичи: инвариант не покрывает симметрично НИ ОДНУ правку CTE
+    резерва — ни ключ, ни фильтры. Поэтому фильтры объявлены явно и проверяются структурным гейтом
+    (G5), а этот тест закрепляет саму причину, чтобы её не «починили» обратно.
+    """
+    apply_symmetric(
+        monkeypatch, "reserve-match",
+        "СерияНоменклатуры = ?",
+        "СерияНоменклатуры <> ?",
+    )
+    assert check_identity(_terms(conn, as_of)) is None, (
+        "тождество упало на симметричной правке фильтра — если это стало возможно, значит "
+        "независимость членов изменилась; разберите ПОЧЕМУ, прежде чем править тест"
+    )

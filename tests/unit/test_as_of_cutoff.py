@@ -228,9 +228,22 @@ def test_netto_sql_reuses_the_production_query_text() -> None:
 
 
 def test_b6_keeps_soft_delete_filter_everywhere() -> None:
-    """AdmDeleted IS NULL обязателен на всех запросах, включая новые (FR-027, finplan-bi-admdeleted)."""
+    """AdmDeleted IS NULL обязателен на КАЖДОЙ читаемой таблице (FR-027, finplan-bi-admdeleted).
+
+    Счёт был `>= 5` до фичи 005. Стал `>= 4`, потому что удалён CTE `kamap` — то есть исчезло одно
+    **чтение таблицы**, а не фильтр: `Документы.Заявка.Товары` по-прежнему читается (CTE `zt`) и
+    по-прежнему отфильтрована. Диагностический режим `bridge` возвращает мост и вместе с ним пятое
+    чтение — проверяется ниже, чтобы «стало меньше» не превратилось в способ ослабить правило.
+    """
     sql = build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi")
-    assert sql.count("AdmDeleted IS NULL") >= 5
+    assert sql.count("AdmDeleted IS NULL") >= 4
+
+    bridge = build_balances_sql(
+        AS_OF, placement_from_docs=False, request_source="itogi", reserve_match="bridge"
+    )
+    assert bridge.count("AdmDeleted IS NULL") == sql.count("AdmDeleted IS NULL") + 1, (
+        "вернувшийся мост читает Заявка.Товары ещё раз — и это чтение обязано быть отфильтровано"
+    )
 
 
 def test_b6_reserve_comes_from_movements_not_dead_itogi() -> None:

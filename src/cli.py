@@ -25,6 +25,7 @@ from src.config.resolved_params import (
     PLAN_BALANCES_FROM_DOCS,
     PLAN_STATE_CLOSED,
     PLAN_TYPE_EXCLUDED_RECUT,
+    RESERVE_MATCH_MODES,
     STATUS_APPROVED,
 )
 from src.config.source_registry import TABLE_REQUEST_BALANCES_TOTALS
@@ -37,6 +38,7 @@ from src.config.settings import (
     load_mssql_settings,
     load_register_settings,
     load_request_balances_source,
+    load_reserve_match,
     load_retry_settings,
 )
 from src.db.connection import fetch_all, get_connection
@@ -170,6 +172,22 @@ def _as_of_options(f: Callable[..., None]) -> Callable[..., None]:
                      type=click.Choice(["itogi", "moves", "itogi_plus_delta"]), default=None,
                      help="Источник остатков заявок (по умолчанию itogi — см. specs/003-*/research.md §4)")(f)
     return f
+
+
+def _resolve_placement_source(placement_source: str | None, policy: str) -> bool:
+    """Брать ли размещение из план-документов. Общий резолвинг для `build-report` и замера A/B.
+
+    Вынесен после повторного `/speckit-review`: `reserve-match-ab` резолвил проще
+    (`placement_source == "docs"`), и при `--policy latest` без явного флага замер считал бы Δ на
+    ДРУГОМ населении, чем отчёт. FR-010 требует «обе ветки в одном прогоне» — значит и остальной
+    контекст обязан совпадать.
+
+    В strict источник — эталонный регистр: вариант «из план-документов» смешивает моменты
+    (specs/003-*/research.md §6), а в strict выигрыша не даёт.
+    """
+    if placement_source is not None:
+        return placement_source == "docs"
+    return policy == "latest" and PLAN_BALANCES_FROM_DOCS
 
 
 def _resolve_as_of(
@@ -308,10 +326,17 @@ def extract_and_reconcile(
 @click.option("--output-dir", "output_dir", default=None, help="Каталог .xlsx (иначе REPORT_OUTPUT_DIR)")
 @click.option("--golden", "golden_path", default="specs/002-otchet-po-zapusku/golden-master/golden_baseline.json",
               help="Путь к golden-базовой линии для сверки (US3)")
+@click.option("--reserve-match", "reserve_match",
+              type=click.Choice(list(RESERVE_MATCH_MODES)), default=None,
+              help="Сопоставление резерва в B6: ka (по умолчанию — ключ строки) | bridge "
+                   "(ТОЛЬКО диагностика: воспроизводит известный дефект MIN ради замера «до/после» "
+                   "на одном as_of; публикация отчёта в этом режиме запрещена — "
+                   "см. specs/005-sopostavlenie-rezerva-b6/research.md)")
 @_as_of_options
 def build_report_cmd(
     date0: datetime, date1: datetime, date2: datetime, date3: datetime, today_: datetime | None,
     shipping_end1: datetime, shipping_end2: datetime, output_dir: str | None, golden_path: str,
+    reserve_match: str | None,
     policy: str | None, as_of_opt: datetime | None, error_hours: float | None,
     warn_hours: float | None, request_source: str | None, placement_source: str | None,
 ) -> None:
@@ -331,6 +356,7 @@ def build_report_cmd(
     )
     from src.reconcile.cutoff_gate import assert_cutoff_order, formulas_for
     from src.reconcile.freshness_report import render_all
+    from src.reconcile.granularity_gate import assert_granularity_all_copies
     from src.reconcile.invariants import (
         assert_block_identity,
         assert_published_identity,
@@ -352,6 +378,17 @@ def build_report_cmd(
         shipping_end1=shipping_end1.date(), shipping_end2=shipping_end2.date(),
     )
     req_source = load_request_balances_source(request_source)
+    # Ограждение диагностического режима (фича 005, FR-013): `bridge` воспроизводит ИЗВЕСТНЫЙ дефект
+    # сопоставления резерва. Публиковать такой отчёт нельзя — иначе режим для замера «до/после»
+    # незаметно превратится в путь выпуска. Отказ ДО подключения к БД: считать нечего.
+    rez_match = load_reserve_match(reserve_match)
+    if rez_match == "bridge":
+        raise click.UsageError(
+            "--reserve-match=bridge воспроизводит известный дефект сопоставления резерва и "
+            "предназначен ТОЛЬКО для диагностического замера «до/после» на одном as_of. "
+            "Публиковать отчёт в этом режиме запрещено (specs/005-*/spec.md, FR-013). "
+            "Для замера используйте команду `finplan reserve-match-ab`."
+        )
 
     with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
         decision, freshness_start, thresholds = _resolve_as_of(
@@ -363,11 +400,7 @@ def build_report_cmd(
         # моменты (research §6), а в strict он не даёт выигрыша — as_of и так = утренний батч.
         # `--placement-source docs` позволяет получить сравнимое «до/после» на ОДНОМ as_of (FR-028):
         # без такой возможности вклад смены источника нельзя отделить от прироста данных.
-        placement_from_docs = (
-            placement_source == "docs"
-            if placement_source is not None
-            else (decision.policy == "latest" and PLAN_BALANCES_FROM_DOCS)
-        )
+        placement_from_docs = _resolve_placement_source(placement_source, decision.policy)
         run_metadata = RunMetadata(period_params=period, as_of_decision=decision)
         logger.info(
             "build-report %s начат (период %s, as_of=%s, политика=%s, остатки из %s, размещение из %s)",
@@ -382,6 +415,17 @@ def build_report_cmd(
             formulas_for(placement_from_docs=placement_from_docs, request_source=req_source),
             as_of,
             watermarks,
+        )
+
+        # Структурный гейт гранулярности (фича 005, FR-006) — ДО тяжёлых запросов и до любых чисел.
+        # Проверяет ТЕКСТ обеих копий логики сопоставления: ключ свёртки == ключ соединения, отсечка
+        # на ключе свёртки, отсутствие произвольного представителя, объявленные предикаты на месте.
+        # Сумм не считает — поэтому симметричная ошибка, которая сокращается в тождестве баланса,
+        # здесь не сокращается (см. specs/005-*/contracts/granularity-gate.md).
+        # Параметры прогона передаются насквозь: проверяться обязан ТОТ САМЫЙ текст, который
+        # исполнится, а не его приближение с другой отсечкой и другим источником.
+        assert_granularity_all_copies(
+            as_of, placement_from_docs=placement_from_docs, request_source=req_source
         )
 
         propagation = propagation_check(conn, as_of)
@@ -413,7 +457,8 @@ def build_report_cmd(
         # `itogi_plus_delta`, `--placement-source docs`) продуктивный путь считает другое население, и
         # падение говорило бы о выборе источника, а не о дефекте формулы (найдено на code-review).
         invariant_defined = invariant_is_defined(
-            placement_from_docs=placement_from_docs, request_source=req_source
+            placement_from_docs=placement_from_docs, request_source=req_source,
+            reserve_match=rez_match,
         )
         terms = None
         produced: dict[str, PublishedTerms] = {}
@@ -564,6 +609,101 @@ def build_report_cmd(
     )
 
 
+@cli.command("reserve-match-ab")
+@click.option("--date0", type=click.DateTime(formats=["%Y-%m-%d"]), default="2018-10-01")
+@click.option("--date1", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--date2", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--date3", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--today", "today_", type=click.DateTime(formats=["%Y-%m-%d"]), default=None)
+@click.option("--shipping-end1", "shipping_end1", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@click.option("--shipping-end2", "shipping_end2", type=click.DateTime(formats=["%Y-%m-%d"]), required=True)
+@_as_of_options
+def reserve_match_ab_cmd(
+    date0: datetime, date1: datetime, date2: datetime, date3: datetime, today_: datetime | None,
+    shipping_end1: datetime, shipping_end2: datetime,
+    policy: str | None, as_of_opt: datetime | None, error_hours: float | None,
+    warn_hours: float | None, request_source: str | None, placement_source: str | None,
+) -> None:
+    """Замер «до/после» сопоставления резерва B6 — ОБА значения в ОДНОМ прогоне (фича 005, FR-010).
+
+    Зачем отдельная команда, а не два прогона `build-report` в разные дни: BI переписывает значения
+    фактовых строк **без изменения любого `Adm*`** («граница гарантии», конституция 1.3.0), поэтому
+    сравнение через день измерило бы дрейф данных, а не эффект правки. Здесь обе ветки считаются на
+    ОДНОМ `as_of`, внутри одного соединения.
+
+    Ветка `bridge` воспроизводит известный дефект и НЕ публикует ничего: команда печатает JSON и не
+    пишет ни Excel, ни БД.
+    """
+    from src.extract.sources.balances_src import fetch_balances
+
+    configure_logging()
+    period = PeriodParams(
+        date0=date0.date(), date1=date1.date(), date2=date2.date(), date3=date3.date(),
+        today=(today_.date() if today_ else date.today()),
+        shipping_end1=shipping_end1.date(), shipping_end2=shipping_end2.date(),
+    )
+    req_source = load_request_balances_source(request_source)
+
+    with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        decision, _freshness, _thresholds = _resolve_as_of(
+            conn, policy_opt=policy, as_of_opt=as_of_opt,
+            error_hours=error_hours, warn_hours=warn_hours, period_end=period.date3,
+        )
+        as_of = decision.as_of
+        # Тот же резолвинг, что в `build-report`: иначе при `--policy latest` замер считал бы Δ на
+        # другом населении, чем отчёт, и «до/после» перестало бы отвечать на заданный вопрос.
+        placement_from_docs = _resolve_placement_source(placement_source, decision.policy)
+        logger.info("reserve-match-ab: замер на as_of=%s (обе ветки в одном прогоне)", as_of)
+
+        def _totals(mode: str) -> dict[str, dict[str, str]]:
+            rows = fetch_balances(
+                conn, period, as_of, placement_from_docs=placement_from_docs,
+                request_source=req_source, reserve_match=mode,
+            )
+            out: dict[str, dict[str, Decimal | int]] = {}
+            for r in rows:
+                acc = out.setdefault(r.source, {"qty_pcs": Decimal(0), "qty_mass": Decimal(0), "rows": 0})
+                acc["qty_pcs"] += r.qty_pcs
+                acc["qty_mass"] += r.qty
+                acc["rows"] = int(acc["rows"]) + 1
+            return {k: {n: str(v) for n, v in acc.items()} for k, acc in out.items()}
+
+        before = _totals("bridge")   # «до» — воспроизведение дефекта
+        after = _totals("ka")        # «после» — исправленное сопоставление
+
+    sources = sorted(set(before) | set(after))
+    delta = {
+        s: {
+            "qty_pcs": str(
+                Decimal(after.get(s, {}).get("qty_pcs", "0"))
+                - Decimal(before.get(s, {}).get("qty_pcs", "0"))
+            ),
+            "qty_mass": str(
+                Decimal(after.get(s, {}).get("qty_mass", "0"))
+                - Decimal(before.get(s, {}).get("qty_mass", "0"))
+            ),
+            "rows": int(after.get(s, {}).get("rows", 0)) - int(before.get(s, {}).get("rows", 0)),
+        }
+        for s in sources
+    }
+    click.echo(
+        json.dumps(
+            {
+                "as_of": as_of.isoformat() if as_of else None,
+                "policy": decision.policy,
+                "request_source": req_source,
+                "placement": "docs" if placement_from_docs else "register",
+                "published": {"before_bridge": before, "after_ka": after, "delta": delta},
+                "note": (
+                    "Обе ветки посчитаны в одном прогоне на одном as_of. `before_bridge` "
+                    "воспроизводит известный дефект сопоставления и публикации не подлежит."
+                ),
+            },
+            ensure_ascii=False, indent=2, default=str,
+        )
+    )
+
+
 @cli.command("freshness")
 @_as_of_options
 @click.option("--date3", type=click.DateTime(formats=["%Y-%m-%d"]), default=None,
@@ -666,6 +806,7 @@ def capture_cmd(
         load_publisher_settings,
     )
     from src.reconcile.cutoff_gate import assert_cutoff_order, formulas_for
+    from src.reconcile.granularity_gate import assert_granularity_all_copies
     from src.transform.sources import build_tab
 
     configure_logging()
@@ -711,6 +852,14 @@ def capture_cmd(
             formulas_for(placement_from_docs=False, request_source=req_source),
             decision.as_of,
             watermarks,
+        )
+
+        # Структурный гейт гранулярности — на ТОМ ЖЕ месте, что в `build-report` (фича 005, FR-005):
+        # захват фиксирует те же числа B6, и если бы гейт стоял только в отчёте, версия могла бы стать
+        # неизменяемой с неверным сопоставлением резерва — ровно тот сценарий, ради которого гейт
+        # отсечки уже продублирован здесь.
+        assert_granularity_all_copies(
+            decision.as_of, placement_from_docs=False, request_source=req_source
         )
 
         # Справочник групп читается ДО чтения BI: без `FINPLAN_REGISTER_*` прогон обязан упасть сразу,
