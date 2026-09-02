@@ -135,6 +135,20 @@
   файлах; название принципа V цитируется неточно (в конституции 1.7.0 принцип V — «Сверка выгрузки с
   источником»).
 
+- **34 битые относительные ссылки** в `docs/process/*`, `templates/project-readiness.md`,
+  `ai/self-checks.md`, `.claude/hooks/README.md`, `.claude/skills/README.md`, `docs/01-start-here.md`:
+  файлы скопированы из стандарта и ссылаются на `templates/{architecture-brief-template,
+  docker-compose.dev.template.yml,env.example.template,gitlab-ci.template.yml,service-*,
+  project-profile-template,service-catalog-entry.template.yml}`, `agents/README.md`, `hooks/README.md`
+  и `docs/03-initialize-new-repo.md`, которых в проекте нет. Копия без адаптации ссылок. Лечится либо
+  переводом на URL форка стандарта, либо доносом отсутствующих файлов. Три ссылки на `hooks/*` в
+  `docs/process/testing-baseline.md` уже переведены на `.claude/hooks/` (2026-09-02); эффекта нет ·
+  найдено скриптом при внесении правил процесса · 2026-09-02
+- `docs/process/testing-baseline.md`, раздел «Конвенция команд» · таблица осталась Node/TS-копией из
+  стандарта (`vitest`, `tsc --noEmit`, `typecheck:strict` как npm-скрипт), а проект на Python: команды
+  `pytest`/`ruff`/`mypy`. Разделы про числа и наборы уже адаптированы, конвенция команд — нет ·
+  эффекта нет · найдено при внесении правил процесса · 2026-09-02
+
 ## Разделение наборов тестов — код vs данные (окно наведения порядка, 2026-09-02)
 
 Проверки `INV-9` по `ЗаяНеСогл` — про качество данных BI, а не про код (см. вердикт (а) выше).

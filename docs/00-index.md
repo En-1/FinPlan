@@ -18,7 +18,16 @@
 - [review checklist](../templates/review-checklist.md) — чек-лист проверки перед MR.
 - [merge request template](../templates/merge-request-template.md) — шаблон MR.
 - [project-readiness](../templates/project-readiness.md) / [release-readiness](../templates/release-readiness.md) — готовность.
-- [agent-workflow](../templates/agent-workflow.template.md) — памятка по оркестрации агентов.
+- [agent-workflow](../templates/agent-workflow.template.md) — памятка: оркестрация агентов, окна и пороги контекста, точки фиксации, закрытый мандат, гигиена контекста.
+- [gate-verdict](../templates/gate-verdict-template.md) — формат вердикта гейта → `docs/gates/<NNN>-<gate>.md`.
+- [handoff](../templates/handoff-template.md) — заморозка и передача состояния окна → `docs/handoff/<NNN>-freeze.md`.
+
+## Артефакты процесса
+
+- `gates/` — вердикты гейтов по фичам: [005-verify.md](gates/005-verify.md), [005-review.md](gates/005-review.md). Вердикт = закоммиченный файл; отчёт в чате не считается.
+- `handoff/` — заморозка состояния **окна**: [005-freeze.md](handoff/005-freeze.md). Вход гейт-прогона.
+- [backlog.md](backlog.md) — отложенные находки; планирующий чат читает при декомпозиции.
+- `issues/` — черновики GitLab issue для чужих зон: [draft-zayanesogl-inv9-period.md](issues/draft-zayanesogl-inv9-period.md).
 
 ## Процесс (стандарт)
 
