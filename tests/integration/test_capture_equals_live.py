@@ -50,6 +50,10 @@ from src.transform.report_from_capture import build_pivot, compare_pivots
 from src.transform.sources import build_tab
 from tests.integration.test_capture_live import REGISTER_GROUPS_SNAPSHOT
 
+pytestmark = pytest.mark.data_dependent
+# Та же фикстура `build_capture` (через `saved_capture`), тот же риск INV-9 по данным BI, не по коду —
+# не гейтит MR (см. `test_capture_live.py`, docs/backlog.md).
+
 PERIOD = PeriodParams(
     date0=date(2018, 10, 1),
     date1=date(2026, 6, 1),

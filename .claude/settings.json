@@ -8,6 +8,17 @@
           { "type": "command", "command": "node .claude/hooks/secret-scan.mjs" }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .claude/hooks/posttool-check.mjs \"(^|/)src/\" \".venv\\Scripts\\python.exe -m ruff check . && .venv\\Scripts\\python.exe -m mypy src && .venv\\Scripts\\python.exe -m pytest tests/unit/test_granularity_gate.py tests/unit/test_mutation_harness.py tests/unit/test_as_of_cutoff.py -q\""
+          }
+        ]
+      }
     ]
   }
 }

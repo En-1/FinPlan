@@ -15,6 +15,14 @@ from dotenv import load_dotenv
 load_dotenv()  # .env локально даёт MSSQL_HOST и т.п. до сбора тестов (см. ниже)
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "data_dependent: срабатывает по КАЧЕСТВУ ДАННЫХ живой BI, не по коду (напр. INV-9 по "
+        "ЗаяНеСогл, долг Ш6, docs/backlog.md); не гейтит MR — свой прогон, свой владелец",
+    )
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if os.environ.get("MSSQL_HOST"):
         return  # окружение с БД настроено — интеграционные тесты выполняются

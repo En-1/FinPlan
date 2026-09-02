@@ -30,6 +30,11 @@ from src.db.connection import get_connection
 from src.models.run_metadata import PeriodParams
 from src.transform.sources import build_tab
 
+pytestmark = pytest.mark.data_dependent
+# Весь модуль зависит от фикстуры `capture`, которая может отказать по INV-9 (`ЗаяНеСогл`, долг Ш6,
+# docs/backlog.md) в зависимости от сегодняшних данных BI, а не от кода — не гейтит MR
+# (`docs/handoff/005-freeze.md`, окно наведения порядка после 005).
+
 # Снимок `dict_analytic_group` 2026-08-14 (замер, research §5): коды и активность.
 REGISTER_GROUPS_SNAPSHOT: dict[str, tuple[str, bool]] = {
     "00001": ("Бриллианты", True),
