@@ -34,7 +34,7 @@ from __future__ import annotations
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from src.extract.sources import balances_src
+from src.extract.sources import balances_src, requests_src
 from src.reconcile import balance_terms
 
 if TYPE_CHECKING:  # pragma: no cover — только для аннотаций
@@ -84,9 +84,30 @@ LOGIC_COPIES: dict[str, tuple[tuple[ModuleType, str], ...]] = {
         (balances_src, "_EMPTY_SERIES"),
         (balance_terms, "_EMPTY_SERIES"),
     ),
+    # Задача Ш10. Сопоставление резерва с заявкой в B3 `ЗаяУтв` — форма (в), размножение через
+    # `JOIN`. **Копия ОДНА, и это вердикт, а не недосмотр**: единственный другой читатель
+    # `Документы.РезервированиеТоваровСоСклада.Товары` — `src/extract/reservations.py`, и это другая
+    # единица (`SELECT DISTINCT (Заявка, Номенклатура)` для булева `has_reservation`, без количеств
+    # и без `КонтрагентСклад`, в конвейере US2 `RequestLine`); независимого пересчёта инварианта для
+    # B3 не существует (`reconcile/balance_terms.py` — только B6). При одной копии «симметричная» и
+    # «асимметричная» мутации совпадают, различие неприменимо (так вышло у 50 из 57 мутаций
+    # этапа 2.5). Появится вторая копия — она дописывается сюда, и мутация станет симметричной без
+    # правки механизма.
+    "zaya-reserve-match": (
+        (requests_src, "_REZ"),
+    ),
+    "zaya-reserve-join": (
+        (requests_src, "_REZ_JOIN"),
+    ),
+    # Нетто-ветка B3: `CASE` СНАРУЖИ `SUM`. Единица отдельная от CTE намеренно — это не ключ, а
+    # форма выражения, и структурный гейт её не проверяет (объявленный предел, см.
+    # `tests/unit/test_b3_granularity.py`). Мутацию всё равно нужно уметь внести, иначе возврат
+    # прежней формы был бы невыразим.
+    "zaya-netto-branch": (
+        (requests_src, "_B3"),
+    ),
     # Следующие фичи класса «нарушение гранулярности» добавляют свои единицы ЗДЕСЬ, не трогая
-    # механизм ниже: B9a (`plan_balances_src`, форма (б) — свёртки нет вовсе), B3 (`requests_src`,
-    # форма (в) — размножение через JOIN).
+    # механизм ниже: B9a (`plan_balances_src`, форма (б) — свёртки нет вовсе).
 }
 
 

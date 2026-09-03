@@ -2,7 +2,8 @@
 
 B3 ЗаяУтв: нетто = ЕСЛИ Авторезервирование ТО Σ(проведённый резерв) ИНАЧЕ MAX(0, заявка − коррект).
   Резерв — CTE `rez` (ТОЛЬКО проведённые: INNER JOIN к шапке rh.Проведен=0x01; пре-агрегация по
-  документу-резерву — не считаем непроведённые/удалённые и не размножаем заявку построчно); #Коррект
+  ключу ПОТРЕБЛЕНИЯ (Заявка, Номенклатура, КонтрагентСклад) — не считаем непроведённые/удалённые и
+  не размножаем строку заявки ни построчно, ни по документам резервирования, задача Ш10); #Коррект
   (БЕЗ фильтра @Свойство — убран по решению владельца, params.md) — LEFT JOIN; КС1 = КС резервирования;
   Период = бакет ДатаУтверждения.
 B4 ЗаяФакт: заявка «как есть», Период = бакет Дата, КС1 = КС заявки. Line-level.
@@ -40,6 +41,43 @@ _BUCKET = (
 )
 
 # ---------- B3 ЗаяУтв ----------
+
+#: CTE резерва B3: только ПРОВЕДЁННЫЕ резервирования (INNER JOIN к шапке), пре-агрегация по ключу
+#: ПОТРЕБЛЕНИЯ — чтобы не считать непроведённые/удалённые и не размножать строку заявки.
+#:
+#: **Вынесен константой намеренно** (задача Ш10, `docs/task-spec-b3-zayautv-fanout.md`): оснастка
+#: симметричных мутаций и структурный гейт адресуют логику как `(модуль, имя атрибута)`
+#: (`tests/support/mutations.py`, `DeclaredTerm.cte_constants`), поэтому единица логики обязана
+#: существовать как отдельная константа, а не как кусок большого шаблона. Тот же приём, что у
+#: `balances_src._REZ`. Комментариев внутри текста быть НЕ должно: allow-list гейта сравнивает
+#: константу целиком, а комментарий вошёл бы в сравниваемый текст.
+#:
+#: **Ключ свёртки = `(Заявка, Номенклатура, КонтрагентСклад)`.** Прежняя редакция включала ещё
+#: `rt.Ссылка` (документ резервирования) — и это было нарушением гранулярности, форма (в): свёртка
+#: шла по ключу УЖЕ ключа соединения (`rez.req = zaya.req AND rez.nom = zaya.nom`), поэтому при
+#: нескольких документах резервирования на один `(заявка, номенклатура)` `LEFT JOIN rez` физически
+#: размножал строку населения. Замер на живом BI (2026-09-03): заявка ЗС00377286 — состав документа
+#: 70 шт / 152,490 г, отчёт давал 79 шт / 171,760 г, то есть БОЛЬШЕ документа-источника; по срезу
+#: блока −12 шт / −23,71 г. `rt.Ссылка` наружу не проецировалась вовсе — поле работало только как
+#: источник размножения. `КонтрагентСклад` наружу проецируется (`rez.cw AS cw_field3_ref` → `Поле3`
+#: и колонка отчёта) и стоит во внешнем `GROUP BY`, то есть входит в грануляцию потребления, —
+#: поэтому он в ключе остаётся, и после правки на одну внешнюю группу приходится ровно одна строка
+#: `rez`.
+_REZ = """rez AS (
+    SELECT rt.Заявка AS req, rt.Номенклатура AS nom, rh.КонтрагентСклад AS cw,
+           SUM(rt.КоличествоШт) AS rqty, SUM(rt.Количество) AS rmass
+    FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] rt
+    JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] rh
+         ON rh.Ссылка = rt.Ссылка AND rh.Проведен = 0x01 AND rh.Дата > ?
+    WHERE rt.AdmDeleted IS NULL{cut_rez}
+    GROUP BY rt.Заявка, rt.Номенклатура, rh.КонтрагентСклад
+)"""
+
+#: Условие соединения резерва с населением `zaya`. Отдельной константой по той же причине, что и
+#: `_REZ`: ключ соединения — самостоятельная единица логики, и симметрично сломать его (перепутать
+#: парность, увести на чужой CTE) нужно уметь отдельно от текста CTE.
+_REZ_JOIN = "LEFT JOIN rez ON rez.req = zaya.req AND rez.nom = zaya.nom"
+
 _B3 = """
 WITH kor AS (
     SELECT kt.Заявка AS req, kt.Номенклатура AS nom,
@@ -68,27 +106,16 @@ zaya AS (
     WHERE zt.AdmDeleted IS NULL{cut_zaya}
     GROUP BY zt.Ссылка, zt.Номенклатура
 ),
-rez AS (
-    -- Только ПРОВЕДЁННЫЕ резервирования (INNER JOIN к шапке), пре-агрегация по документу-резерву —
-    -- чтобы НЕ считать непроведённые/удалённые и НЕ размножать заявку построчно (ВыборкаЭталон.sel rez).
-    SELECT rt.Заявка AS req, rt.Номенклатура AS nom, rt.Ссылка AS res_doc,
-           rh.КонтрагентСклад AS cw,
-           SUM(rt.КоличествоШт) AS rqty, SUM(rt.Количество) AS rmass
-    FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] rt
-    JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] rh
-         ON rh.Ссылка = rt.Ссылка AND rh.Проведен = 0x01 AND rh.Дата > ?
-    WHERE rt.AdmDeleted IS NULL{cut_rez}
-    GROUP BY rt.Заявка, rt.Номенклатура, rt.Ссылка, rh.КонтрагентСклад
-)
+{rez_cte}
 SELECT
     dc.ВидДоговора AS contract_type_ref,
     ng.АналитическаяГруппа AS analytic_group_ref,
-    CAST(SUM(CASE WHEN z.Авторезервирование = 0x01 THEN rez.rqty
-                  ELSE CASE WHEN zaya.zqty > COALESCE(kor.kqty, 0) THEN zaya.zqty - COALESCE(kor.kqty, 0) ELSE 0 END
-             END) AS numeric(38,3)) AS qty_pcs,
-    CAST(SUM(CASE WHEN z.Авторезервирование = 0x01 THEN rez.rmass
-                  ELSE CASE WHEN zaya.zmass > COALESCE(kor.kmass, 0) THEN zaya.zmass - COALESCE(kor.kmass, 0) ELSE 0 END
-             END) AS numeric(38,3)) AS qty_mass,
+    CAST(CASE WHEN z.Авторезервирование = 0x01 THEN SUM(rez.rqty)
+              ELSE CASE WHEN zaya.zqty > COALESCE(kor.kqty, 0) THEN zaya.zqty - COALESCE(kor.kqty, 0) ELSE 0 END
+         END AS numeric(38,3)) AS qty_pcs,
+    CAST(CASE WHEN z.Авторезервирование = 0x01 THEN SUM(rez.rmass)
+              ELSE CASE WHEN zaya.zmass > COALESCE(kor.kmass, 0) THEN zaya.zmass - COALESCE(kor.kmass, 0) ELSE 0 END
+         END AS numeric(38,3)) AS qty_mass,
     CAST(SUM(rez.rmass) AS numeric(38,3)) AS reserve,
     z.Авторазмещение AS auto_placement,
     z.Авторезервирование AS auto_reservation,
@@ -104,7 +131,7 @@ JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылк
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = zaya.nom
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
-LEFT JOIN rez ON rez.req = zaya.req AND rez.nom = zaya.nom
+{rez_join}
 LEFT JOIN kor ON kor.req = zaya.req AND kor.nom = zaya.nom
 GROUP BY dc.ВидДоговора, ng.АналитическаяГруппа, z.Авторазмещение, z.Авторезервирование,
          zaya.req, z.СкладОтправитель, zaya.nom, z.КонтрагентСклад, rez.cw,
@@ -140,16 +167,30 @@ def _bucket_params(period: PeriodParams) -> tuple[object, ...]:
     return (period.date3, period.date3, period.date2, period.date2, period.date1)
 
 
-def fetch_zaya_utv(
-    conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
-) -> list[TabRow]:
-    sql = _B3.format(
+def build_zaya_utv_sql(as_of: datetime | None = None) -> str:
+    """Собрать текст запроса B3 `ЗаяУтв`.
+
+    Отдельной функцией, чтобы структурный гейт гранулярности проверял ТОТ САМЫЙ текст, который
+    исполнится в прогоне, а не его приближение с другой отсечкой (`granularity_gate.copies_with_terms`).
+    """
+    return _B3.format(
         cut_kor=as_of_clause(as_of, "kt", "kd", "z"),
         cut_zaya=as_of_clause(as_of, "zt", "z"),
-        cut_rez=as_of_clause(as_of, "rt", "rh"),
         cut_out=as_of_clause(as_of, "z"),
+        rez_cte=_REZ.format(cut_rez=as_of_clause(as_of, "rt", "rh")),
+        rez_join=_REZ_JOIN,
     )
-    params = (
+
+
+def zaya_utv_params(period: PeriodParams) -> tuple[object, ...]:
+    """Значения, связываемые с `?` запроса B3 — В ТОМ ЖЕ ПОРЯДКЕ, в каком `?` идут в тексте.
+
+    Отдельной функцией, чтобы порядок связывания можно было УТВЕРЖДАТЬ тестом
+    (`tests/unit/test_b3_granularity.py::test_binding_of_the_run_parameter`). Ошибка порядка здесь
+    не падает, а молча меняет числа отчёта, а гейт гранулярности значения параметров прогона
+    не проверяет по объявленному пределу (`DeclaredParam` / `RUN_PARAM`).
+    """
+    return (
         # kor CTE
         STATUS_APPROVED, period.date0, period.date1, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY,
         _EMPTY_SERIES, period.date1,
@@ -160,7 +201,12 @@ def fetch_zaya_utv(
         # period bucket (ДатаУтверждения) in SELECT
         *_bucket_params(period),
     )
-    rows = fetch_all(conn, sql, params)
+
+
+def fetch_zaya_utv(
+    conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
+) -> list[TabRow]:
+    rows = fetch_all(conn, build_zaya_utv_sql(as_of), zaya_utv_params(period))
     result = [
         TabRow(
             source="ЗаяУтв",

@@ -31,6 +31,7 @@ import pytest
 from src.extract.sources import balances_src
 from src.reconcile import balance_terms
 from src.reconcile.granularity_gate import (
+    DECLARED_TERMS_B6,
     DeclaredTerm,
     GranularityViolation,
     assert_granularity,
@@ -71,6 +72,8 @@ def test_gate_reads_every_copy_of_the_logic() -> None:
         "balance_terms._REZ_SUM (член резерва)",
         "balance_terms._PUBLISHED_SUM (публикуемое население)",
         "balance_terms._ROW_TERMS (построчная диагностика)",
+        # Задача Ш10: блок B3 `ЗаяУтв` — своя логика сопоставления, своя единственная копия.
+        "requests_src (B3 ЗаяУтв)",
     }, f"состав копий под гейтом изменился: {sorted(copies)}"
     assert all(sql.strip() for sql in copies.values())
 
@@ -85,7 +88,7 @@ def test_mg1_dropped_group_by_column_reddens_gate() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G1"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_mg1_prime_extra_group_by_column_reddens_gate() -> None:
@@ -96,7 +99,7 @@ def test_mg1_prime_extra_group_by_column_reddens_gate() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G1"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_mg1_join_key_change_reddens_gate() -> None:
@@ -107,7 +110,7 @@ def test_mg1_join_key_change_reddens_gate() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G1"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 # --- M-G2: отсечка по знаку не на ключе свёртки -----------------------------------------------------
@@ -123,7 +126,7 @@ def test_mg2_having_before_group_by_reddens_gate() -> None:
     )
     assert mutated != sql, "мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G2"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 # --- M-G3: возврат произвольного представителя ------------------------------------------------------
@@ -137,7 +140,7 @@ def test_mg3_min_in_matching_path_reddens_gate() -> None:
     )
     assert mutated != sql, "мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G3"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_mg3_bridge_mode_is_red_for_the_gate() -> None:
@@ -150,7 +153,7 @@ def test_mg3_bridge_mode_is_red_for_the_gate() -> None:
         None, placement_from_docs=False, request_source="itogi", reserve_match="bridge"
     )
     with pytest.raises(GranularityViolation):
-        assert_granularity(bridge)
+        assert_granularity(bridge, terms=DECLARED_TERMS_B6)
 
 
 # --- M-G4: нераспознанная форма = КРАСНЫЙ (fail-closed) ---------------------------------------------
@@ -160,7 +163,7 @@ def test_mg4_renamed_cte_reddens_gate() -> None:
     mutated = _productive_sql().replace("rez AS (", "reserve_cte AS (")
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G4"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_mg4_unparsable_group_by_reddens_gate() -> None:
@@ -171,7 +174,7 @@ def test_mg4_unparsable_group_by_reddens_gate() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G4"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_mg4_unparsable_join_condition_reddens_gate() -> None:
@@ -182,7 +185,7 @@ def test_mg4_unparsable_join_condition_reddens_gate() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G4"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_mg4_missing_join_reddens_gate() -> None:
@@ -192,7 +195,7 @@ def test_mg4_missing_join_reddens_gate() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G4"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 # --- Симметричная мутация: главный класс (а) --------------------------------------------------------
@@ -310,7 +313,7 @@ def test_no_false_positive_on_any_source_configuration(
     sql = balances_src.build_balances_sql(
         as_of, placement_from_docs=placement_from_docs, request_source=request_source
     )
-    assert_granularity(sql, as_of=as_of)
+    assert_granularity(sql, as_of=as_of, terms=DECLARED_TERMS_B6)
 
 
 def test_legitimate_max_outside_matching_path_is_ignored() -> None:
@@ -319,7 +322,7 @@ def test_legitimate_max_outside_matching_path_is_ignored() -> None:
         None, placement_from_docs=False, request_source="itogi_plus_delta"
     )
     assert "MAX(AdmInserted)" in sql, "проверяем именно тот запрос, где такой MAX есть"
-    assert_granularity(sql)
+    assert_granularity(sql, terms=DECLARED_TERMS_B6)
 
 
 def test_g3_sees_min_in_an_intermediary_cte_reached_through_the_join() -> None:
@@ -477,7 +480,7 @@ def test_mg2_prime_having_tampering_reddens_gate(label: str, replacement: str | 
     )
     assert mutated != sql, f"{label}: мутация не применилась — тест ничего не проверяет"
     with pytest.raises(GranularityViolation, match="G2"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 # --- G1: правая часть равенства (найдено на /speckit-review) ----------------------------------------
@@ -491,7 +494,7 @@ def test_g1_checks_the_population_side_of_the_join() -> None:
     mutated = _productive_sql().replace("rez.ka = o.ka", "rez.ka = o.nom")
     assert mutated != _productive_sql(), "мутация не применилась"
     with pytest.raises(GranularityViolation, match="G1"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_g1_rejects_join_against_another_cte() -> None:
@@ -499,7 +502,7 @@ def test_g1_rejects_join_against_another_cte() -> None:
     mutated = _productive_sql().replace("AND rez.ka = o.ka", "AND rez.ka = rzm.ka")
     assert mutated != _productive_sql(), "мутация не применилась"
     with pytest.raises(GranularityViolation, match="G1"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_g1_rejects_join_against_the_wrong_source() -> None:
@@ -517,7 +520,7 @@ def test_g1_rejects_join_against_the_wrong_source() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась"
     with pytest.raises(GranularityViolation, match="G1"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_g1_rejects_population_alias_pointing_at_another_source() -> None:
@@ -530,7 +533,7 @@ def test_g1_rejects_population_alias_pointing_at_another_source() -> None:
     mutated = _productive_sql().replace("FROM ost o", "FROM rzm o")
     assert mutated != _productive_sql(), "мутация не применилась"
     with pytest.raises(GranularityViolation, match="G1"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_symmetric_join_against_another_source_reddens_gate(
@@ -559,7 +562,7 @@ def test_symmetric_join_against_another_source_reddens_gate(
         ),
     )
     with pytest.raises(GranularityViolation, match="G1"):
-        assert_granularity(_productive_sql())
+        assert_granularity(_productive_sql(), terms=DECLARED_TERMS_B6)
     with pytest.raises(GranularityViolation, match="G[14]"):
         assert_granularity_all_copies()
 
@@ -612,7 +615,7 @@ def test_symmetric_duplicated_join_reddens_gate(monkeypatch: pytest.MonkeyPatch)
         ),
     )
     with pytest.raises(GranularityViolation, match="G4"):
-        assert_granularity(_productive_sql())
+        assert_granularity(_productive_sql(), terms=DECLARED_TERMS_B6)
     with pytest.raises(GranularityViolation, match="G4"):
         assert_granularity_all_copies()
 
@@ -647,14 +650,29 @@ def test_every_placeholder_of_the_declared_shape_is_accounted_for() -> None:
     """
     from src.reconcile.granularity_gate import DECLARED_TERMS
 
+    from src.reconcile.granularity_gate import RUN_PARAM
+
     for term in DECLARED_TERMS:
         assert (term.required_shape or "").count("?") == len(term.bound_params), (
             f"{term.unit}: число `?` в объявленной форме разошлось с числом объявленных значений"
         )
         for param in term.bound_params:
-            assert len(param.constants) >= 2, (
-                f"{term.unit}/{param.predicate}: значение объявлено менее чем в двух копиях — "
-                "симметричную подмену тогда нечем внести, и проверка недоказуема"
+            if param.expected is RUN_PARAM:
+                # Объявленный ПРЕДЕЛ (задача Ш10): значение приходит из параметров прогона, а не из
+                # константы модуля, — сверять его здесь не с чем. Молчаливым такой предел быть не
+                # может: `DeclaredParam.__post_init__` требует назвать, чем значение проверяется.
+                assert param.covered_by, (
+                    f"{term.unit}/{param.predicate}: параметр прогона не назвал, чем он проверяется"
+                )
+                continue
+            # Прежняя редакция требовала «не меньше двух копий». Двойка была ЧИСЛОМ КОПИЙ у
+            # единственного тогда члена, то есть тенью нужного свойства. Свойство — «значение
+            # объявлено для КАЖДОЙ копии текста»: у члена с одной копией двойка требовала бы
+            # выдумать вторую, а у члена с тремя — пропустила бы забытую третью (задача Ш10).
+            assert len(param.constants) == len(term.cte_constants), (
+                f"{term.unit}/{param.predicate}: значение объявлено для {len(param.constants)} "
+                f"копий, а текст CTE живёт в {len(term.cte_constants)} — симметричная подмена "
+                "не затронет забытую копию, и проверка недоказуема"
             )
 
 
@@ -772,7 +790,7 @@ def test_mg4_two_group_by_in_cte_reddens_gate() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась"
     with pytest.raises(GranularityViolation, match="G4"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_mg4_aliased_cte_in_join_reddens_gate() -> None:
@@ -783,7 +801,7 @@ def test_mg4_aliased_cte_in_join_reddens_gate() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась"
     with pytest.raises(GranularityViolation, match="G4"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_reversed_equality_order_is_accepted() -> None:
@@ -797,7 +815,7 @@ def test_reversed_equality_order_is_accepted() -> None:
         "o.req = rez.req AND o.nom = rez.nom AND o.ka = rez.ka",
     )
     assert mutated != _productive_sql(), "мутация не применилась"
-    assert_granularity(mutated)
+    assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_symmetric_cutoff_removal_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -920,7 +938,7 @@ def test_comment_elsewhere_in_the_query_is_not_a_false_positive() -> None:
     comment = "/* многострочный\n   комментарий\n   вне CTE резерва */\n"
     with_comment = sql.replace("netto AS (", comment + "netto AS (", 1)
     assert with_comment != sql, "мутация не применилась"
-    assert_granularity(with_comment, as_of=as_of)
+    assert_granularity(with_comment, as_of=as_of, terms=DECLARED_TERMS_B6)
 
 
 def test_duplicate_cte_declaration_reddens_gate() -> None:
@@ -930,7 +948,7 @@ def test_duplicate_cte_declaration_reddens_gate() -> None:
     )
     assert mutated != _productive_sql(), "мутация не применилась"
     with pytest.raises(GranularityViolation, match="G4"):
-        assert_granularity(mutated)
+        assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 # --- Объявление члена обязано быть fail-closed (замечание ревью) ------------------------------------

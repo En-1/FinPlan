@@ -83,7 +83,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime  # noqa: TC003 — используется в аннотациях публичных функций
 
-from src.config.source_registry import TABLE_RESERVE_MOVES
+from src.config.source_registry import TABLE_RESERVE_DOC_ITEMS, TABLE_RESERVE_MOVES
 from src.models.errors import FinplanRunError
 
 # --- Грамматика разбора (объявленная и узкая; всё за её пределами → отказ, G4) ----------------------
@@ -172,6 +172,20 @@ class GranularityViolation(FinplanRunError):
     exit_code = 21
 
 
+#: Объявленный ПРЕДЕЛ для `DeclaredParam.expected`: значение приходит из параметров прогона, а не из
+#: константы модуля, поэтому сравнить его здесь не с чем.
+#:
+#: Введён задачей Ш10 (B3 `ЗаяУтв`): в CTE резерва заявок стоит `rh.Дата > ?`, и связывается туда
+#: `PeriodParams.date0` — граница периода, которую задаёт оператор ключом CLI. Объявить её константой
+#: значило бы соврать, а промолчать нельзя: `__post_init__` требует объявления на КАЖДЫЙ `?` именно
+#: затем, чтобы новый параметр не проехал молча под дословно совпадающим текстом.
+#:
+#: Поэтому предел объявляется явно и обязан быть НАЗВАН (`covered_by`): гейт признаёт, что значения
+#: не проверяет, и указывает, что его проверяет. Молчаливого способа получить тот же эффект нет —
+#: пустой `constants` без этого сентинела по-прежнему отвергается.
+RUN_PARAM = object()
+
+
 @dataclass(frozen=True)
 class DeclaredParam:
     """Объявление СВЯЗЫВАЕМОГО ПАРАМЕТРА члена: где живёт его значение и каким оно обязано быть.
@@ -195,9 +209,30 @@ class DeclaredParam:
     """Где живёт значение: `(модуль, имя атрибута)` для КАЖДОЙ копии. Неполный список — дефект."""
 
     expected: object
-    """Объявленное значение. Сравнивается и по типу, и по равенству."""
+    """Объявленное значение. Сравнивается и по типу, и по равенству.
+
+    `RUN_PARAM` означает: значение приходит из параметров прогона, константы нет, гейт его не
+    проверяет — и обязан сказать это вслух через `covered_by`.
+    """
+
+    covered_by: str = ""
+    """Чем проверяется значение, если гейт его не проверяет (обязательно при `expected is RUN_PARAM`)."""
 
     def __post_init__(self) -> None:
+        if self.expected is RUN_PARAM:
+            if self.constants:
+                raise ValueError(
+                    f"{self.predicate!r}: объявлен как параметр прогона (`RUN_PARAM`), но при нём "
+                    "перечислены константы. Одно из двух неверно — либо значение константа и его "
+                    "надо сверять, либо не константа и сверять нечего."
+                )
+            if not self.covered_by:
+                raise ValueError(
+                    f"{self.predicate!r}: параметр прогона обязан назвать, ЧЕМ его значение "
+                    "проверяется (`covered_by`). Без этого сентинел был бы способом молча "
+                    "выключить проверку значения — fail-open в fail-closed гейте."
+                )
+            return
         if not self.constants:
             raise ValueError(
                 f"{self.predicate!r}: не объявлено ни одной константы значения. Пустой список "
@@ -305,6 +340,18 @@ class DeclaredTerm:
 
     Нормализация (`_normalize_cte`) снимает только то, что законно меняется от прогона к прогону:
     пробелы и литерал отсечки `AdmInserted <= '…'`.
+    """
+
+    cutoff_aliases: tuple[str, ...] = field(default=("",))
+    """Алиасы таблиц, к которым CTE применяет отсечку — РОВНО в том порядке, в каком их получает
+    `as_of_clause` в продуктивном пути.
+
+    Нужно потому, что нормализация заменяет маркером `<CUT>` **точный** текст отсечки, а этот текст
+    зависит от алиасов: у одностабличного CTE резерва B6 это `as_of_clause(as_of, "")`, у
+    двухстабличного CTE резерва B3 — `as_of_clause(as_of, "rt", "rh")`. Прежняя редакция знала только
+    беcалиасную форму, и для B3 маркер не совпал бы ни при каком корректном тексте: гейт давал бы
+    ЛОЖНЫЙ красный на легальном прогоне с отсечкой. Точность сравнения при этом не теряется — с
+    другими алиасами или другим порядком текст с объявленным не совпадёт (задача Ш10).
     """
 
     required_predicates: tuple[str, ...] = field(default=())
@@ -452,6 +499,79 @@ DECLARED_TERMS: tuple[DeclaredTerm, ...] = (
             ),
         ),
     ),
+    # Задача Ш10. Сопоставление резерва с заявкой в B3 `ЗаяУтв` — форма (в) того же класса:
+    # свёртка шла по ключу УЖЕ ключа соединения, и `LEFT JOIN` физически размножал строку населения.
+    # Копия ОДНА (независимого пересчёта для B3 не существует), см. `rationale`.
+    DeclaredTerm(
+        unit="zaya-reserve-match",
+        cte_alias="rez",
+        join_pairs=(("req", "req"), ("nom", "nom")),
+        # Единственное законное население члена — CTE заявок `zaya`. Уход на `kor` дал бы fan-out.
+        population_sources=("zaya",),
+        # Ключ свёртки = ключ соединения ПЛЮС проецируемая наружу `КонтрагентСклад`, по которой
+        # группирует внешний запрос: это и есть грануляция ПОТРЕБЛЕНИЯ члена. `rt.Ссылка` (документ
+        # резервирования) из ключа удалена — наружу она не проецировалась и работала только как
+        # источник размножения (замер: ЗС00377286 давала 79 шт при документе в 70 шт).
+        group_key=("rt.Заявка", "rt.Номенклатура", "rh.КонтрагентСклад"),
+        cutoff_table=TABLE_RESERVE_DOC_ITEMS,
+        # Отсечка ложится на ДВЕ таблицы CTE, поэтому её точный текст зависит от алиасов.
+        cutoff_aliases=("rt", "rh"),
+        cte_constants=(("src.extract.sources.requests_src", "_REZ"),),
+        rationale=(
+            "Нетто ветки `Авторезервирование = 0x00` равно «заявка − коррект» и от резерва не "
+            "зависит вовсе, поэтому размножение строки населения по документам резервирования "
+            "публиковало число БОЛЬШЕ документа-источника. Копия логики одна: единственный другой "
+            "читатель `Документы.РезервированиеТоваровСоСклада.Товары` — `extract/reservations.py`, "
+            "и это другая единица (`SELECT DISTINCT` для булева признака, без количеств и без "
+            "`КонтрагентСклад`); независимого пересчёта инварианта для B3 не существует."
+        ),
+        required_predicates=(
+            "rh.Проведен = 0x01",
+            "rt.AdmDeleted IS NULL",
+        ),
+        required_shape=(
+            "SELECT rt.Заявка AS req, rt.Номенклатура AS nom, rh.КонтрагентСклад AS cw,"
+            " SUM(rt.КоличествоШт) AS rqty, SUM(rt.Количество) AS rmass"
+            " FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] rt"
+            " JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] rh"
+            " ON rh.Ссылка = rt.Ссылка AND rh.Проведен = 0x01 AND rh.Дата > ?"
+            " WHERE rt.AdmDeleted IS NULL <CUT>"
+            " GROUP BY rt.Заявка, rt.Номенклатура, rh.КонтрагентСклад"
+        ),
+        bound_params=(
+            DeclaredParam(
+                predicate="rh.Дата > ?",
+                constants=(),
+                expected=RUN_PARAM,
+                covered_by=(
+                    "`PeriodParams.date0` — граница периода из ключа CLI `--date0`, не константа "
+                    "модуля. Порядок и состав связывания проверяет "
+                    "`tests/unit/test_b3_granularity.py::test_binding_of_the_run_parameter`."
+                ),
+            ),
+        ),
+    ),
+)
+
+
+#: Члены, объявленные для каждой копии логики: имя копии → члены, проверяемые именно в ней.
+#:
+#: Привязка нужна потому, что `DECLARED_TERMS` перестал быть списком членов ОДНОГО запроса. Алиас
+#: `rez` есть и в запросе остатков B6, и в запросе заявок B3, но это РАЗНЫЕ члены с разным текстом и
+#: разным населением. Прогон всех членов по каждой копии дал бы ложный красный: член B3 не найден в
+#: тексте B6 (G4), а его allow-list не совпал бы с текстом CTE B6 (G5). Ложный красный вреден так
+#: же, как пропуск.
+#:
+#: Fail-closed и здесь: копия без объявленных членов отвергается в `copies_with_terms`, иначе
+#: добавленный запрос молча оказался бы вне гейта (задача Ш10).
+#:
+#: Привязка строится в `copies_with_terms()` вместе с текстами: текст копии зависит от параметров
+#: прогона, и список членов обязан ехать вместе с ним, а не рядом.
+DECLARED_TERMS_B6: tuple[DeclaredTerm, ...] = tuple(
+    t for t in DECLARED_TERMS if t.unit != "zaya-reserve-match"
+)
+DECLARED_TERMS_B3: tuple[DeclaredTerm, ...] = tuple(
+    t for t in DECLARED_TERMS if t.unit == "zaya-reserve-match"
 )
 
 
@@ -478,17 +598,19 @@ DECLARED_TERMS: tuple[DeclaredTerm, ...] = (
 #: сдвинутая остаётся в тексте и не совпадает с объявленной формой.
 
 
-def _normalize_cte(sql: str, as_of: "datetime | None" = None) -> str:
+def _normalize_cte(
+    sql: str, as_of: "datetime | None" = None, aliases: tuple[str, ...] = ("",)
+) -> str:
     """Нормализовать текст CTE для сравнения с объявленным (`required_shape`).
 
     Снимаются ровно две вещи: (1) любые пробелы и переводы строк; (2) **точное** условие отсечки для
-    переданного `as_of` — оно заменяется маркером `<CUT>`. Всё остальное — предикаты, выражения,
-    ключи — сравнивается дословно.
+    переданного `as_of` и объявленных `aliases` — оно заменяется маркером `<CUT>`. Всё остальное —
+    предикаты, выражения, ключи — сравнивается дословно.
     """
     from src.db.cutoff import as_of_clause
 
     text = sql
-    exact_cut = as_of_clause(as_of, "") if as_of is not None else ""
+    exact_cut = as_of_clause(as_of, *aliases) if as_of is not None else ""
     if exact_cut:
         text = text.replace(exact_cut, f" {_CUT_MARK} ")
     return " ".join(text.split())
@@ -505,11 +627,19 @@ def _split_columns(raw: str) -> tuple[str, ...]:
     for p in parts:
         # Выражения (функции, CASE, конкатенация) в ключе свёртки грамматикой не покрыты: их
         # эквивалентность ключу соединения нельзя установить сравнением имён.
-        if not re.fullmatch(r"[A-Za-zА-Яа-яЁё_][\w]*", p):
+        # Допускается и КВАЛИФИЦИРОВАННОЕ имя (`rt.Заявка`): у многотабличного CTE колонка ключа
+        # иначе не записывается вовсе (CTE резерва B3 читает две таблицы, задача Ш10). Это не
+        # ослабление: ключ сравнивается с объявленным ДОСЛОВНО, поэтому квалификация — часть
+        # предмета сверки, и подмена `rt.Заявка` → `rh.Заявка` даёт несовпадение ключа, а не проход.
+        # Выражения (функции, CASE, конкатенация) по-прежнему вне грамматики: их эквивалентность
+        # ключу соединения сравнением имён не устанавливается.
+        if not re.fullmatch(
+            r"[A-Za-zА-Яа-яЁё_][\w]*(?:\.[A-Za-zА-Яа-яЁё_][\w]*)?", p
+        ):
             raise GranularityViolation(
-                f"G4: колонка GROUP BY {p!r} не является простым именем. "
-                "Гейт падает, а не пропускает: эквивалентность выражения ключу соединения "
-                "сравнением имён не устанавливается."
+                f"G4: колонка GROUP BY {p!r} не является простым именем (возможно с алиасом "
+                "таблицы). Гейт падает, а не пропускает: эквивалентность выражения ключу "
+                "соединения сравнением имён не устанавливается."
             )
     return tuple(parts)
 
@@ -781,7 +911,7 @@ def _check_term(
     # `END) * 2 AS kolost`, внесённые СИММЕТРИЧНО, меняли публикуемые числа и оставались зелёными
     # и у инварианта, и у гейта, и у всего юнит-набора.
     if term.required_shape is not None:
-        actual = _normalize_cte(cte_sql, as_of)
+        actual = _normalize_cte(cte_sql, as_of, term.cutoff_aliases)
         expected = _normalize_cte(term.required_shape)
         # Обязана ли отсечка присутствовать — решает ТОТ ЖЕ реестр источников, что и продуктивный
         # путь. Прежняя редакция принимала обе формы («с отсечкой» и «без»), и симметричное УДАЛЕНИЕ
@@ -790,7 +920,9 @@ def _check_term(
         if term.cutoff_table is not None and as_of is not None:
             from src.db.cutoff import as_of_clause, cutoff_as_of
 
-            cut_required = bool(as_of_clause(cutoff_as_of(term.cutoff_table, as_of), ""))
+            cut_required = bool(
+                as_of_clause(cutoff_as_of(term.cutoff_table, as_of), *term.cutoff_aliases)
+            )
             allowed: tuple[str, ...] = (expected,) if cut_required else (without_cut,)
         else:
             allowed = (expected, without_cut)
@@ -809,14 +941,20 @@ def _check_term(
 def assert_granularity(
     sql: str,
     *,
-    terms: tuple[DeclaredTerm, ...] = DECLARED_TERMS,
+    terms: tuple[DeclaredTerm, ...],
     as_of: "datetime | None" = None,
 ) -> None:
-    """Блокирующая проверка G1–G5 для всех объявленных членов в тексте `sql`.
+    """Блокирующая проверка G1–G5 для объявленных членов `terms` в тексте `sql`.
 
     `sql` — полный текст запроса блока (с CTE и соединениями). Проверяются ТОЛЬКО объявленные члены:
     незаявленный член не проверяется, поэтому полнота `DECLARED_TERMS` — часть контракта, а не
     деталь реализации.
+
+    `terms` — БЕЗ значения по умолчанию (задача Ш10). Раньше по умолчанию брались все объявленные
+    члены, и это было верно, пока все они жили в одном запросе. Теперь члены есть у двух блоков, и
+    молчаливое «все» означало бы прогон члена B3 по тексту B6 — ложный красный. Значение по
+    умолчанию скрыло бы выбор, который обязан быть явным; какие члены к какой копии относятся,
+    отвечает `copies_with_terms()`.
     """
     # Комментарии снимаются ДО любого разбора: иначе копия объявленного текста в комментарии
     # перехватывает `_extract_cte`, и гейт проверяет комментарий вместо исполняемого CTE.
@@ -858,25 +996,59 @@ def sql_of_copies(
 
     Импорты локальные: модуль гейта не должен тянуть драйвер БД при простом импорте.
     """
+    return {name: sql for name, (sql, _) in copies_with_terms(
+        as_of, placement_from_docs=placement_from_docs, request_source=request_source
+    ).items()}
+
+
+def copies_with_terms(
+    as_of: "datetime | None" = None,
+    *,
+    placement_from_docs: bool = False,
+    request_source: str = "itogi",
+) -> dict[str, tuple[str, tuple[DeclaredTerm, ...]]]:
+    """Копии проверяемой логики вместе с членами, объявленными именно в них: имя → (SQL, члены).
+
+    Члены едут вместе с текстом, а не сверяются с ним по совпадению имён. Причина — в
+    `_TERMS_OF_COPY`: алиас `rez` есть и в запросе остатков B6, и в запросе заявок B3, но это разные
+    члены с разным текстом и разным населением, и прогон всех членов по каждой копии дал бы ложный
+    красный.
+    """
     from src.db.cutoff import as_of_clause
-    from src.extract.sources import balances_src
+    from src.extract.sources import balances_src, requests_src
     from src.reconcile import balance_terms
 
     cte = balance_terms._cte(as_of, as_of, as_of)
-    return {
-        "balances_src (продуктивный путь)": balances_src.build_balances_sql(
+    copies: dict[str, tuple[str, tuple[DeclaredTerm, ...]]] = {
+        "balances_src (продуктивный путь)": (balances_src.build_balances_sql(
             as_of, placement_from_docs=placement_from_docs, request_source=request_source
-        ),
+        ), DECLARED_TERMS_B6),
         # Все ТРИ запроса независимого пересчёта, а не только член резерва. Сегодня они делят
         # константы `_REZ`/`_REZ_JOIN`, поэтому проверка одного покрывала бы и остальные — но это
         # свойство сегодняшнего кода, а не гарантия: инлайн-джойн, написанный завтра прямо в
         # `_PUBLISHED_SUM`, гейт бы не увидел (найдено на гейте verifier).
-        "balance_terms._REZ_SUM (член резерва)": balance_terms._REZ_SUM.format(**cte),
-        "balance_terms._PUBLISHED_SUM (публикуемое население)": balance_terms._PUBLISHED_SUM.format(
-            **cte, cut_z=as_of_clause(as_of, "z")
+        "balance_terms._REZ_SUM (член резерва)": (
+            balance_terms._REZ_SUM.format(**cte), DECLARED_TERMS_B6
         ),
-        "balance_terms._ROW_TERMS (построчная диагностика)": balance_terms._ROW_TERMS.format(**cte),
+        "balance_terms._PUBLISHED_SUM (публикуемое население)": (
+            balance_terms._PUBLISHED_SUM.format(**cte, cut_z=as_of_clause(as_of, "z")),
+            DECLARED_TERMS_B6,
+        ),
+        "balance_terms._ROW_TERMS (построчная диагностика)": (
+            balance_terms._ROW_TERMS.format(**cte), DECLARED_TERMS_B6
+        ),
+        # Задача Ш10: блок B3 `ЗаяУтв` — единственная копия своей логики сопоставления.
+        "requests_src (B3 ЗаяУтв)": (
+            requests_src.build_zaya_utv_sql(as_of), DECLARED_TERMS_B3
+        ),
     }
+    empty = [name for name, (_, terms) in copies.items() if not terms]
+    if empty:
+        raise GranularityViolation(
+            f"G4: у копий {sorted(empty)} не объявлено ни одного члена — запрос оказался бы вне "
+            "гейта молча. Объявите член или уберите копию из списка осознанно."
+        )
+    return copies
 
 
 def assert_granularity_all_copies(
@@ -890,12 +1062,12 @@ def assert_granularity_all_copies(
     Это и есть форма, в которой гейт закрывает FR-006: он читает текст обеих копий и не считает
     сумм, поэтому симметричная ошибка, сокращающаяся в тождестве, здесь не сокращается.
     """
-    copies = sql_of_copies(
+    copies = copies_with_terms(
         as_of, placement_from_docs=placement_from_docs, request_source=request_source
     )
-    for name, sql in copies.items():
+    for name, (sql, terms) in copies.items():
         try:
-            assert_granularity(sql, as_of=as_of)
+            assert_granularity(sql, terms=terms, as_of=as_of)
         except GranularityViolation as exc:
             raise GranularityViolation(f"{name}: {exc}") from None
 
@@ -917,7 +1089,9 @@ def _check_declared_shape(term: DeclaredTerm, as_of: "datetime | None") -> None:
     if term.cutoff_table is not None and as_of is not None:
         from src.db.cutoff import as_of_clause, cutoff_as_of
 
-        cut_required = bool(as_of_clause(cutoff_as_of(term.cutoff_table, as_of), ""))
+        cut_required = bool(
+            as_of_clause(cutoff_as_of(term.cutoff_table, as_of), *term.cutoff_aliases)
+        )
         allowed: tuple[str, ...] = (expected,) if cut_required else (without_cut,)
     else:
         allowed = (expected, without_cut)
@@ -940,12 +1114,14 @@ def _check_declared_shape(term: DeclaredTerm, as_of: "datetime | None") -> None:
 
                     filled = filled.replace(
                         placeholder,
-                        as_of_clause(cutoff_as_of(term.cutoff_table, as_of), ""),
+                        as_of_clause(
+                            cutoff_as_of(term.cutoff_table, as_of), *term.cutoff_aliases
+                        ),
                     )
                 else:
                     filled = filled.replace(placeholder, "")
         body = filled[filled.index("(") + 1 : filled.rindex(")")]
-        actual = _normalize_cte(body, as_of)
+        actual = _normalize_cte(body, as_of, term.cutoff_aliases)
         if actual not in allowed:
             raise GranularityViolation(
                 f"G5 [{term.unit}]: константа {module_path}.{attr} не совпадает с объявленной "
