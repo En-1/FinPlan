@@ -21,12 +21,15 @@
 - [agent-workflow](../templates/agent-workflow.template.md) — памятка: оркестрация агентов, окна и пороги контекста, точки фиксации, закрытый мандат, гигиена контекста.
 - [gate-verdict](../templates/gate-verdict-template.md) — формат вердикта гейта → `docs/gates/<NNN>-<gate>.md`.
 - [handoff](../templates/handoff-template.md) — заморозка и передача состояния окна → `docs/handoff/<NNN>-freeze.md`.
+- [planning-chat-prompt](../templates/planning-chat-prompt.md) — стартовый промпт планирующего чата и правила его ротации.
+- [planning-handoff-template](../templates/planning-handoff-template.md) — канон структуры записки передачи.
 
 ## Артефакты процесса
 
 - `gates/` — вердикты гейтов по фичам: [005-verify.md](gates/005-verify.md), [005-review.md](gates/005-review.md). Вердикт = закоммиченный файл; отчёт в чате не считается.
 - `handoff/` — заморозка состояния **окна**: [005-freeze.md](handoff/005-freeze.md). Вход гейт-прогона.
 - [backlog.md](backlog.md) — отложенные находки; планирующий чат читает при декомпозиции.
+- [process/planning-handoff.md](process/planning-handoff.md) — записка передачи планирующего контура; **ведётся непрерывно**, читается при ротации. Архив — [handover-2026-08-14.md](handover-2026-08-14.md) (устарел).
 - `issues/` — черновики GitLab issue для чужих зон: [draft-zayanesogl-inv9-period.md](issues/draft-zayanesogl-inv9-period.md).
 
 ## Процесс (стандарт)
