@@ -74,6 +74,9 @@ def test_gate_reads_every_copy_of_the_logic() -> None:
         "balance_terms._ROW_TERMS (построчная диагностика)",
         # Задача Ш10: блок B3 `ЗаяУтв` — своя логика сопоставления, своя единственная копия.
         "requests_src (B3 ЗаяУтв)",
+        # Задача Ш9: блок B9a `ОстатокПланов`. Копия одна, но её ТЕКСТ зависит от ключа
+        # `--placement-source`, и члены выбираются по варианту — см. `copies_with_terms`.
+        "plan_balances_src (B9a ОстатокПланов)",
     }, f"состав копий под гейтом изменился: {sorted(copies)}"
     assert all(sql.strip() for sql in copies.values())
 
