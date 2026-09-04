@@ -144,6 +144,17 @@
   отказ этого рода — это незамеченный пропуск целого прогона отчёта, а не тихая неточность одной
   строки.
 
+- **Транзиентный deadlock на живом BI, а не зависимость от данных** (найдено окном разметки
+  `data_dependent`, 2026-09-04) · при полном прогоне `pytest -m "data_dependent"`
+  `tests/integration/test_zaya_utv_fanout.py::test_published_does_not_exceed_the_source_document` и
+  `::test_the_multi_document_line_is_not_multiplied` упали с
+  `pyodbc.Error: [40001] ... Transaction ... was deadlocked on lock resources ... chosen as the
+  deadlock victim` — тот же класс, что ранее наблюдался в `test_freshness_live.py` на Ш14. Причина —
+  устойчивость к параллелизму/блокировкам на стороне BI, не содержимое данных и не код теста; маркер
+  `data_dependent` здесь уже стоит по другой причине (живой приёмочный случай Ш10), пересматривать не
+  нужно. Требует разбора отдельно от разметки: либо retry на `40001` в `src/db/connection.py`, либо
+  документированный известный риск прогона набора данных.
+
 ## КОСМЕТИКА
 
 ### Находки гейта `/speckit-review` Ш10 (2026-09-03) — ЦИКЛ ЗАКРЫТ НА `PASS`, НЕ ПРАВИЛОСЬ

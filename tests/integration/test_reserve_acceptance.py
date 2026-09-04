@@ -49,6 +49,15 @@ from src.db.freshness import decide_as_of, snapshot
 from src.extract.sources.balances_src import fetch_balances
 from src.models.run_metadata import PeriodParams
 
+pytestmark = pytest.mark.data_dependent
+# Приёмочные случаи — фиксированные номера заявок (CASE_PRIMARY, CASES_SECONDARY), которые, по
+# собственному докстрингу модуля, вырождаются за считанные дни (ЗС00376627: 7→4 строки 26.08, 6→6
+# 30.08) и требуют громкого skip при недоступности/вырождении. Это ровно определение data_dependent
+# из tests/conftest.py: срабатывает по качеству/составу данных живой BI на сегодня, не по коду.
+# Включает test_misattributed_case_has_no_reserve_at_all — тоже завязан на текущее состояние
+# конкретной пары заявка/номенклатура в BI (докстринг: "если однажды по этой паре появятся движения
+# резерва"), а не на схему или код.
+
 #: Основной случай (FR-009.1): мост приклеивает чужой резерв и обнуляет строки.
 CASE_PRIMARY = "ЗС00372537"
 
