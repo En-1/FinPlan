@@ -20,7 +20,19 @@ B9b: по `ОстаткиПланов.Итоги@3999` — qty = Количес�
    `plc` (документы, «сейчас») − `sob` (регистр, «утро»), и ошибка росла вместе со свежестью `plc`.
    Он остаётся доступным только в политике `latest` (диагностика).
 
-Line-level (агрегация — #таб3). Все таблицы — `AdmDeleted IS NULL`; отсечка `AdmInserted <= as_of`
+## Что изменила задача Ш9
+
+**B9a свёрнут до ключа ПОТРЕБЛЕНИЯ (`Заявка`, `Номенклатура`, `План`) ДО вычитания собранного.**
+`Период` — измерение регистра `РазмещениеВПланы.Обороты`, поэтому у одного ключа лежит несколько
+исторических строк. Построчное нетто их не гасило: `transform/aggregate.py` фильтрует
+`КоличествоШт > 0` ДО агрегации `#таб3`, то есть строка «собрали» (отрицательная) выбрасывалась, а
+«разместили» публиковалась целиком. Эталон (`Выборка.sql`, стр. 487–505) сворачивает своим
+`GROUP BY` внутри блока и лишь затем попадает под тот же фильтр — у него пара гасится.
+Замер A/B в одном прогоне (`as_of` 2026-09-04 09:01:43): 93 851 → **80 355 шт**,
+140 139,970 → **123 502,590 г**; строк `#таб` 15 164 → 8 107. Тем же ключом свёрнут и путь
+план-документов (−21 шт: `КлючиАналитики` наружу не проецируются).
+
+Остальные блоки остаются line-level (агрегация — #таб3). Все таблицы — `AdmDeleted IS NULL`; отсечка `AdmInserted <= as_of`
 применяется ко всем инкрементальным фактовым таблицам, но НЕ к снимку `ОстаткиПланов.Итоги`
 (обнулила бы его целиком — см. `src/config/source_registry.py::SourceTable.cutoff`).
 Источник 'ОстатокПланов' → Биром=1 всегда → сверяется напрямую.
@@ -65,11 +77,10 @@ _FDP = """fdp AS (
     WHERE tp.СвойствоОснования = ? AND tp.AdmDeleted IS NULL{cut_fdp}
 )"""
 
-# B9a — размещение из ПЛАН-ДОКУМЕНТОВ (КолШт − Брак), собрано из регистра. Только для latest.
-_B9A_DOCS = """
-WITH """ + _FDP + """,
-plc AS (
-    SELECT pt.Заявка AS req, pt.Номенклатура AS nom, pt.КлючиАналитики AS ka, pt.Ссылка AS plan_ref,
+# Размещение из ПЛАН-ДОКУМЕНТОВ. Ключ свёртки — ключ ПОТРЕБЛЕНИЯ (Заявка, Номенклатура, План);
+# `КлючиАналитики` наружу не проецируется и из ключа убран задачей Ш9 (см. `_RZM_NETTO`).
+_B9A_PLC = """plc AS (
+    SELECT pt.Заявка AS req, pt.Номенклатура AS nom, pt.Ссылка AS plan_ref,
            SUM(pt.КоличествоШт - pt.КоличествоШтБрак) AS kol
     FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] pt
     JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = pt.Ссылка
@@ -77,15 +88,23 @@ plc AS (
          AND pl.ДатаОкончанияОтгрузки >= DATEADD(day, -1, ?) AND pl.Номер > 10000
          AND pl.Организация IN (?, ?) AND pl.ВидПлана <> ?
     WHERE pt.AdmDeleted IS NULL{cut_plc}
-    GROUP BY pt.Заявка, pt.Номенклатура, pt.КлючиАналитики, pt.Ссылка
-),
-sob AS (
-    SELECT Заявка AS req, Номенклатура AS nom, КлючиАналитики AS ka, План AS plan_ref,
+    GROUP BY pt.Заявка, pt.Номенклатура, pt.Ссылка
+)"""
+
+# Собрано из регистра — вычитаемый член пути план-документов. Тот же ключ потребления, что у `plc`.
+_B9A_SOB = """sob AS (
+    SELECT Заявка AS req, Номенклатура AS nom, План AS plan_ref,
            SUM(КоличествоШтСобрано) AS sob
     FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты]
     WHERE AdmDeleted IS NULL{cut_sob}
-    GROUP BY Заявка, Номенклатура, КлючиАналитики, План
-)
+    GROUP BY Заявка, Номенклатура, План
+)"""
+
+# B9a — размещение из ПЛАН-ДОКУМЕНТОВ (КолШт − Брак), собрано из регистра. Только для latest.
+_B9A_DOCS = """
+WITH """ + _FDP + """,
+""" + _B9A_PLC + """,
+""" + _B9A_SOB + """
 SELECT
     dc.ВидДоговора AS contract_type_ref,
     ng.АналитическаяГруппа AS analytic_group_ref,
@@ -105,35 +124,66 @@ LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатур
 LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = plc.req{cut_z}
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
 LEFT JOIN fdp ON fdp.plan_ref = plc.plan_ref
-LEFT JOIN sob ON sob.req = plc.req AND sob.nom = plc.nom AND sob.ka = plc.ka AND sob.plan_ref = plc.plan_ref
+LEFT JOIN sob ON sob.req = plc.req AND sob.nom = plc.nom AND sob.plan_ref = plc.plan_ref
 """
 
+# Свёртка регистра размещений в НЕТТО по ключу ПОТРЕБЛЕНИЯ — предмет задачи Ш9.
+#
+# `Период` — измерение регистра, поэтому у одного ключа потребления лежит несколько исторических
+# строк: «разместили» в августе, «собрали» в сентябре. До Ш9 нетто считалось ПОСТРОЧНО, и пара друг
+# друга не гасила: `transform/aggregate.py` фильтрует `КоличествоШт > 0` ДО агрегации `#таб3`, то
+# есть отрицательная строка «собрали» выбрасывалась, а положительная «разместили» публиковалась
+# целиком. Замер 2026-09-04 (`as_of` 09:01:43): 12 371 построчная строка давала 93 851 шт против
+# 80 355 шт на 6 508 ключах после свёртки; на одном ключе — 978 против 4 (заявка СЛ00056207,
+# план 436802). Эталон (`Выборка.sql`, B9a) сворачивает своим `GROUP BY` внутри блока и лишь затем
+# попадает под фильтр `> 0` — у него пара гасится.
+#
+# Ключ — ровно ключ ПОТРЕБЛЕНИЯ: наружу проецируются `Заявка`, `Номенклатура`, `План`, а все прочие
+# колонки вывода функционально от них зависят (атрибуты заявки, номенклатуры, периода плана).
+# `КлючиАналитики` в ключ НЕ входит: наружу она не проецируется, а свёртка по ней оставила бы
+# остаточные отрицательные строки в том же фильтре `> 0` (замер: +21 шт, 10 775 строк против 6 508).
+# `Период` регистра не входит по той же причине — гашение пары и есть предмет правки.
+#
+# Отсечка к регистру не применяется (upsert-агрегат, решает реестр источников) — плейсхолдер оставлен
+# затем, чтобы решение реестра было видно в тексте, а не додумывалось.
+_RZM_NETTO = """rzm AS (
+    SELECT Заявка AS req, Номенклатура AS nom, План AS plan_ref,
+           SUM(КоличествоШт - КоличествоШтСобрано) AS kol
+    FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты]
+    WHERE AdmDeleted IS NULL{cut_rzm}
+    GROUP BY Заявка, Номенклатура, План
+)"""
+
 # B9a — размещение из регистра РазмещениеВПланы.Обороты (ЭТАЛОННОЕ поведение, strict).
+#
+# `LEFT JOIN fdp` оставлен ВНЕ свёртки: размножения он не даёт — замер 2026-09-04 даёт 6 899 строк
+# `fdp` на 6 899 планов, планов с более чем одной строкой 0, с более чем одним различным
+# `period_field` 0. Однозначность зафиксирована утверждением приёмочного теста, а не предположением.
 _B9A_REG = """
-WITH """ + _FDP + """
+WITH """ + _FDP + """,
+""" + _RZM_NETTO + """
 SELECT
     dc.ВидДоговора AS contract_type_ref,
     ng.АналитическаяГруппа AS analytic_group_ref,
-    CAST(ob.КоличествоШт - ob.КоличествоШтСобрано AS numeric(38,3)) AS qty_pcs,
-    CAST((ob.КоличествоШт - ob.КоличествоШтСобрано) * nom.СредняяМасса AS numeric(38,3)) AS qty_mass,
+    CAST(ob.kol AS numeric(38,3)) AS qty_pcs,
+    CAST(ob.kol * nom.СредняяМасса AS numeric(38,3)) AS qty_mass,
     z.Авторазмещение AS auto_placement,
     z.Авторезервирование AS auto_reservation,
-    ob.Заявка AS request_ref,
-    ob.План AS plan_ref,
+    ob.req AS request_ref,
+    ob.plan_ref AS plan_ref,
     z.КонтрагентСклад AS cw_ref,
     z.ДатаАктуальности AS actuality_date,
-    ob.Номенклатура AS nomenclature_ref,
+    ob.nom AS nomenclature_ref,
     fdp.period_field AS period
-FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты] ob
-JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = ob.План
-LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = ob.Номенклатура
+FROM rzm ob
+JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = ob.plan_ref
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = ob.nom
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка = nom.НоменклатурнаяГруппа
-LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = ob.Заявка{cut_z}
+LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = ob.req{cut_z}
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON dc.Ссылка = z.ДоговорКонтрагента
-LEFT JOIN fdp ON fdp.plan_ref = ob.План
+LEFT JOIN fdp ON fdp.plan_ref = ob.plan_ref
 WHERE pl.ДатаОкончанияОтгрузки >= DATEADD(day, -1, ?)
-  AND pl.Номер > 10000 AND pl.Организация IN (?, ?) AND pl.ВидПлана <> ?
-  AND ob.AdmDeleted IS NULL{cut_reg}
+  AND pl.Номер > 10000 AND pl.Организация IN (?, ?) AND pl.ВидПлана <> ?{cut_pl}
 """
 
 # B9b — снимок ОстаткиПланов.Итоги@3999. Отсечка к снимку НЕ применяется (обнулила бы его).
@@ -169,8 +219,32 @@ def build_b9a_sql(as_of: datetime | None, *, from_docs: bool) -> str:
         )
     return _B9A_REG.format(
         cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
-        cut_reg=as_of_clause(placement_cut, "ob") + as_of_clause(as_of, "pl"),
+        # Отсечка регистра — ВНУТРИ свёртки, отсечка шапки плана — во внешнем `WHERE`: одна строка
+        # `cut_reg` на оба места сложила бы условия двух разных таблиц в один плейсхолдер.
+        cut_rzm=as_of_clause(placement_cut, ""),
+        cut_pl=as_of_clause(as_of, "pl"),
         cut_z=as_of_clause(as_of, "z"),
+    )
+
+
+def b9a_params(period: PeriodParams, *, from_docs: bool) -> tuple[object, ...]:
+    """Значения, связываемые с `?` блока B9a, — РОВНО в порядке появления в тексте.
+
+    Вынесено задачей Ш9: структурный гейт сверяет ЗНАЧЕНИЯ объявленных параметров, но порядок
+    связывания не читает (объявленный предел, принцип V). Значит порядок обязан проверяться тестом,
+    а для этого он должен быть доступен отдельно от исполнения запроса
+    (`tests/unit/test_b9a_granularity.py::test_binding_of_the_run_parameters`).
+    """
+    if from_docs:
+        return (
+            period.date1, PROP_PLAN_DATE_MARK,                 # fdp
+            period.shipping_end1, PLAN_STATE_CLOSED,           # plc: Дата>@ДОО1, СостояниеПлана<>Закрыт
+            period.today,                                      # plc: ДатаОкончанияОтгрузки>=ТД-1
+            ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, PLAN_TYPE_WAREHOUSE_14,  # plc: Организация, ВидПлана<>14
+        )
+    return (
+        period.date1, PROP_PLAN_DATE_MARK,                 # fdp
+        period.today, ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, PLAN_TYPE_WAREHOUSE_14,  # WHERE
     )
 
 
@@ -184,20 +258,7 @@ def fetch_plan_balances(
     result: list[TabRow] = []
 
     b9a_sql = build_b9a_sql(as_of, from_docs=placement_from_docs)
-    if placement_from_docs:
-        b9a_params: tuple[object, ...] = (
-            period.date1, PROP_PLAN_DATE_MARK,                 # fdp
-            period.shipping_end1, PLAN_STATE_CLOSED,           # plc: Дата>@ДОО1, СостояниеПлана<>Закрыт
-            period.today,                                      # plc: ДатаОкончанияОтгрузки>=ТД-1
-            ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, PLAN_TYPE_WAREHOUSE_14,  # plc: Организация, ВидПлана<>14
-        )
-    else:
-        b9a_params = (
-            period.date1, PROP_PLAN_DATE_MARK,                 # fdp
-            period.today, ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, PLAN_TYPE_WAREHOUSE_14,  # WHERE
-        )
-
-    b9a = fetch_all(conn, b9a_sql, b9a_params)
+    b9a = fetch_all(conn, b9a_sql, b9a_params(period, from_docs=placement_from_docs))
     for r in b9a:
         result.append(TabRow(
             source="ОстатокПланов",

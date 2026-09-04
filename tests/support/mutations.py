@@ -34,7 +34,8 @@ from __future__ import annotations
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from src.extract.sources import balances_src, requests_src
+from src.config import resolved_params
+from src.extract.sources import balances_src, plan_balances_src, requests_src
 from src.reconcile import balance_terms
 
 if TYPE_CHECKING:  # pragma: no cover — только для аннотаций
@@ -106,8 +107,53 @@ LOGIC_COPIES: dict[str, tuple[tuple[ModuleType, str], ...]] = {
     "zaya-netto-branch": (
         (requests_src, "_B3"),
     ),
+    # Задача Ш9. B9a `ОстатокПланов`, путь РЕГИСТРА — форма (б), свёртки не было вовсе.
+    #
+    # **Две копии, и это не дублирование объявления.** Текст CTE физически существует дважды: как
+    # исходная константа `_RZM_NETTO` (её читает G5 на константах) и как часть СОБРАННОГО запроса
+    # `_B9A_REG` (его разбирают G1–G3). Конкатенация выполняется на импорте, поэтому подстановка
+    # только в константу оставила бы исполняемый запрос чистым — мутация вышла бы асимметричной, а
+    # «красный» доказывал бы лишь то, что копии разошлись. Симметричная правка обязана лечь в обе.
+    "b9a-placement-netto": (
+        (plan_balances_src, "_RZM_NETTO"),
+        (plan_balances_src, "_B9A_REG"),
+    ),
+    # Соединения пути регистра: `fdp` и шапка плана. Единица отдельная — это не ключ свёртки, а
+    # условия соединения СОБРАННОГО запроса, и живут они только в `_B9A_REG`.
+    "b9a-reg-join": (
+        (plan_balances_src, "_B9A_REG"),
+    ),
+    # Тот же класс для пути план-документов (`--placement-source docs`, политика `latest`).
+    "b9a-docs-placement": (
+        (plan_balances_src, "_B9A_PLC"),
+        (plan_balances_src, "_B9A_DOCS"),
+    ),
+    "b9a-docs-collected": (
+        (plan_balances_src, "_B9A_SOB"),
+        (plan_balances_src, "_B9A_DOCS"),
+    ),
+    # Условие соединения `sob` с населением `plc` — живёт только в собранном запросе.
+    "b9a-docs-join": (
+        (plan_balances_src, "_B9A_DOCS"),
+    ),
+    # ЗНАЧЕНИЯ связываемых параметров населения B9a — копии логики в том же смысле, что и текст:
+    # предикат `pl.ВидПлана <> ?` читается как «кроме склада 14» только вместе со значением, а
+    # хранится оно отдельно от SQL. Каждое живёт в ОДНОЙ копии (`resolved_params`), поэтому
+    # «симметричная» и «асимметричная» мутации для них совпадают — как и у единиц B3 (Ш10).
+    "b9a-plan-state-param": (
+        (resolved_params, "PLAN_STATE_CLOSED"),
+    ),
+    "b9a-org-zis-param": (
+        (resolved_params, "ORG_ZOLOTO_I_STIL"),
+    ),
+    "b9a-org-silverlight-param": (
+        (resolved_params, "ORG_SILVERLIGHT"),
+    ),
+    "b9a-plan-type-param": (
+        (resolved_params, "PLAN_TYPE_WAREHOUSE_14"),
+    ),
     # Следующие фичи класса «нарушение гранулярности» добавляют свои единицы ЗДЕСЬ, не трогая
-    # механизм ниже: B9a (`plan_balances_src`, форма (б) — свёртки нет вовсе).
+    # механизм ниже.
 }
 
 

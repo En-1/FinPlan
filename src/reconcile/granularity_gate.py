@@ -83,7 +83,12 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime  # noqa: TC003 — используется в аннотациях публичных функций
 
-from src.config.source_registry import TABLE_RESERVE_DOC_ITEMS, TABLE_RESERVE_MOVES
+from src.config.source_registry import (
+    TABLE_PLACEMENT_TURNOVERS,
+    TABLE_PLAN_ITEMS,
+    TABLE_RESERVE_DOC_ITEMS,
+    TABLE_RESERVE_MOVES,
+)
 from src.models.errors import FinplanRunError
 
 # --- Грамматика разбора (объявленная и узкая; всё за её пределами → отказ, G4) ----------------------
@@ -119,6 +124,20 @@ _CUT_MARK = "<CUT>"
 
 #: «Атрибута нет» — отдельно от «атрибут есть и равен None»: второе тоже подлежит сверке.
 _MISSING = object()
+
+
+#: Роли объявленного члена (см. `DeclaredTerm.role`). Перечисление закрытое: неизвестная роль
+#: роняет объявление, а не трактуется «как-нибудь».
+_ROLES = frozenset({"member", "population"})
+
+
+#: Плейсхолдеры отсечки, встречающиеся в константах CTE проекта. Заполняются перед сравнением с
+#: объявленной формой (`_check_declared_shape`).
+#:
+#: Список именно перечисляется, а не угадывается по шаблону `{...}`: незаполненный плейсхолдер
+#: обязан быть ОШИБКОЙ, а не «неизвестным текстом, который сравнится как есть». Поэтому после
+#: заполнения гейт требует, чтобы фигурных скобок в тексте не осталось вовсе.
+_CUT_PLACEHOLDERS = ("{cut}", "{cut_rez}", "{cut_rzm}", "{cut_plc}", "{cut_sob}")
 
 
 def _blank_out(match: "re.Match[str]") -> str:
@@ -250,6 +269,7 @@ class DeclaredTerm:
     cte_alias: str
     """Алиас CTE в запросе (`rez`, `rzm`, …) — по нему ищется условие соединения."""
 
+
     join_pairs: tuple[tuple[str, str], ...]
     """ПАРЫ равенств условия соединения: `(колонка члена, колонка населения)`.
 
@@ -269,6 +289,26 @@ class DeclaredTerm:
 
     rationale: str
     """Зачем член существует. Читается человеком на ревью — не декоративное поле."""
+
+    role: str = "member"
+    """Чем член является в запросе: `"member"` (вычитаемый, присоединён к населению) или
+    `"population"` (сам является населением блока, читается через `FROM`).
+
+    Введено задачей Ш9. Реестр был написан под форму «вычитаемый член, присоединённый к населению»:
+    `join_pairs` и `population_sources` обязательны, а G1 сверяет условие соединения. Член B9a
+    `rzm` — сама популяция блока (`FROM rzm ob`), соединения с более широким населением у него нет
+    вовсе, поэтому в прежней форме объявить его было НЕЧЕМ — то есть блок оставался вне гейта
+    целиком, а «нарушение гранулярности формы (б)» (свёртки нет вовсе) не проверялось ничем.
+
+    Роль **не является** способом обойти G1. Для `"population"` гейт требует, чтобы CTE:
+
+    * не соединялся вовсе (`JOIN <alias>` в запросе отсутствует) — иначе объявленная как популяция
+      логика могла бы работать присоединённым членом и размножать население;
+    * читался ровно одним `FROM <alias>` — два чтения означали бы, что проверен один, а исполняются
+      оба.
+
+    Ключ свёртки (G1-часть про `group_key`), G2, G3 и G5 применяются к обеим ролям одинаково.
+    """
 
     cte_constants: tuple[tuple[str, str], ...] = field(default=())
     """Где живёт ИСХОДНАЯ константа текста CTE: `(модуль, имя атрибута)` для каждой копии.
@@ -403,17 +443,37 @@ class DeclaredTerm:
                 "Без него гейт принял бы и форму С отсечкой, и БЕЗ неё — то есть симметричное "
                 "удаление отсечки прошло бы зелёным."
             )
-        if not self.join_pairs:
+        if self.role not in _ROLES:
             raise ValueError(
-                f"{self.unit}: `join_pairs` не объявлены. Без них G1 нечего сверять с фактическим "
-                "условием соединения."
+                f"{self.unit}: неизвестная роль {self.role!r}, известны {sorted(_ROLES)}. "
+                "Гейт fail-closed и в собственном объявлении: непонятная роль означала бы, что "
+                "неизвестно, ЧТО именно проверяется."
             )
-        if not self.population_sources:
-            raise ValueError(
-                f"{self.unit}: `population_sources` не объявлены. Без них G1 знает лишь, что правая "
-                "часть равенств указывает на ОДИН источник, но не на какой именно, и перевод всех "
-                "равенств на чужой CTE (`rez.ka = rzm.ka`) пройдёт зелёным."
-            )
+        if self.role == "population":
+            if self.join_pairs or self.population_sources:
+                raise ValueError(
+                    f"{self.unit}: роль `population` объявлена вместе с `join_pairs`/"
+                    "`population_sources`. Одно из двух неверно: либо член присоединяется к "
+                    "населению и роль `member`, либо он САМ население и соединения у него нет."
+                )
+            if not self.group_key:
+                raise ValueError(
+                    f"{self.unit}: у роли `population` не объявлен `group_key`. Ключ свёртки — "
+                    "единственное, что гейт вообще проверяет у населения по структуре запроса; "
+                    "без него объявление не проверяло бы ничего."
+                )
+        else:
+            if not self.join_pairs:
+                raise ValueError(
+                    f"{self.unit}: `join_pairs` не объявлены. Без них G1 нечего сверять с "
+                    "фактическим условием соединения."
+                )
+            if not self.population_sources:
+                raise ValueError(
+                    f"{self.unit}: `population_sources` не объявлены. Без них G1 знает лишь, что "
+                    "правая часть равенств указывает на ОДИН источник, но не на какой именно, и "
+                    "перевод всех равенств на чужой CTE (`rez.ka = rzm.ka`) пройдёт зелёным."
+                )
         placeholders = (self.required_shape or "").count("?")
         if placeholders != len(self.bound_params):
             raise ValueError(
@@ -428,7 +488,8 @@ class DeclaredTerm:
 #:
 #: ## ОБЪЯВЛЕННЫЙ ПРОБЕЛ ПОКРЫТИЯ (принцип V — неполноту не скрывать)
 #:
-#: Сегодня объявлен **один** член из трёх, участвующих в формуле B6. НЕ покрыты:
+#: В формуле **B6** объявлен по-прежнему **один** член из трёх (задача Ш9 добавила члены блока B9a,
+#: но B6 не трогала — фича 005 закрыта). НЕ покрыты:
 #:
 #: * **размещение** — `balances_src._RZM_REG` / `balance_terms._RZM`;
 #: * **население** — `balances_src._OST_ITOGI` / `balance_terms._POP`.
@@ -447,6 +508,12 @@ class DeclaredTerm:
 #: **Чем закрывается.** Отдельной задачей: объявить `rzm` и население членами, расширить грамматику
 #: под `_RZM_DOCS`, завести единицы в `LOGIC_COPIES`. До тех пор молчание НЕ означает «покрыто» —
 #: означает ровно то, что написано здесь.
+#:
+#: Уточнение задачи Ш9: **грамматика под два `GROUP BY` в одном запросе больше не нужна** — она
+#: понадобилась бы только при разборе всего текста запроса, а разбор идёт ПО CTE (`_extract_cte`),
+#: и у каждого CTE свёртка одна. Запрос B9a из план-документов содержит два CTE со свёртками
+#: (`plc`, `sob`) и проверяется двумя отдельными членами. Остаток работы по B6 — объявления и
+#: единицы реестра, а не механизм.
 DECLARED_TERMS: tuple[DeclaredTerm, ...] = (
     DeclaredTerm(
         unit="reserve-match",
@@ -551,6 +618,148 @@ DECLARED_TERMS: tuple[DeclaredTerm, ...] = (
             ),
         ),
     ),
+    # Задача Ш9. Блок B9a `ОстатокПланов`, путь РЕГИСТРА (дефолт `strict`) — форма (б) того же
+    # класса: свёртки не было ВОВСЕ. Член играет роль НАСЕЛЕНИЯ блока, поэтому объявлен
+    # `role="population"` — прежняя форма реестра (член, присоединённый к населению) выразить его не
+    # могла, и блок оставался вне гейта целиком.
+    DeclaredTerm(
+        unit="b9a-placement-netto",
+        cte_alias="rzm",
+        role="population",
+        join_pairs=(),
+        population_sources=(),
+        # Ключ ПОТРЕБЛЕНИЯ: наружу проецируются Заявка, Номенклатура, План; всё остальное в выводе
+        # функционально зависит от них. `КлючиАналитики` и `Период` наружу не проецируются, и
+        # именно поэтому их в ключе нет: `Период` — измерение регистра, из-за которого пара
+        # «разместили» → «собрали» лежала двумя строками и построчно не гасилась.
+        group_key=("Заявка", "Номенклатура", "План"),
+        cutoff_table=TABLE_PLACEMENT_TURNOVERS,
+        cte_constants=(("src.extract.sources.plan_balances_src", "_RZM_NETTO"),),
+        rationale=(
+            "Остаток размещений = размещено − собрано по ключу потребления (Заявка, Номенклатура, "
+            "План). До Ш9 нетто считалось построчно, а `transform/aggregate.py` фильтрует "
+            "`КоличествоШт > 0` ДО агрегации `#таб3`: отрицательная строка «собрали» "
+            "выбрасывалась, положительная «разместили» публиковалась целиком (замер 2026-09-04: "
+            "93 851 шт построчно против 80 355 шт после свёртки; на ключе СЛ00056207 / план 436802 "
+            "— 978 против 4). Копия одна: независимого пересчёта инварианта для B9a не существует."
+        ),
+        required_predicates=(
+            "SUM(КоличествоШт - КоличествоШтСобрано) AS kol",
+            "AdmDeleted IS NULL",
+        ),
+        required_shape=(
+            "SELECT Заявка AS req, Номенклатура AS nom, План AS plan_ref,"
+            " SUM(КоличествоШт - КоличествоШтСобрано) AS kol"
+            " FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты]"
+            " WHERE AdmDeleted IS NULL <CUT>"
+            " GROUP BY Заявка, Номенклатура, План"
+        ),
+    ),
+    # Задача Ш9, путь ПЛАН-ДОКУМЕНТОВ (`--placement-source docs`, только политика `latest`).
+    # Объявлен затем, что копия блока попадает под гейт в ЛЮБОМ варианте источника: иначе прогон с
+    # `docs` проверялся бы нулём членов, а `copies_with_terms` объявляет такую копию дефектом.
+    DeclaredTerm(
+        unit="b9a-docs-placement",
+        cte_alias="plc",
+        role="population",
+        join_pairs=(),
+        population_sources=(),
+        group_key=("pt.Заявка", "pt.Номенклатура", "pt.Ссылка"),
+        cutoff_table=TABLE_PLAN_ITEMS,
+        cutoff_aliases=("pt", "pl"),
+        cte_constants=(("src.extract.sources.plan_balances_src", "_B9A_PLC"),),
+        rationale=(
+            "Размещение из план-документов = КоличествоШт − Брак по тому же ключу потребления. "
+            "`КлючиАналитики` убраны из ключа задачей Ш9: наружу они не проецируются, а остаточные "
+            "по-`ka` отрицательные строки гибли в фильтре `КоличествоШт > 0` — тот же класс, что и "
+            "в пути регистра."
+        ),
+        required_predicates=(
+            "pl.Проведен = 0x01",
+            "pt.AdmDeleted IS NULL",
+        ),
+        required_shape=(
+            "SELECT pt.Заявка AS req, pt.Номенклатура AS nom, pt.Ссылка AS plan_ref,"
+            " SUM(pt.КоличествоШт - pt.КоличествоШтБрак) AS kol"
+            " FROM bigsoft5_bi_storage.dbo.[Документы.План.Товары] pt"
+            " JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = pt.Ссылка"
+            " AND pl.Проведен = 0x01 AND pl.Дата > ? AND pl.СостояниеПлана <> ?"
+            " AND pl.ДатаОкончанияОтгрузки >= DATEADD(day, -1, ?) AND pl.Номер > 10000"
+            " AND pl.Организация IN (?, ?) AND pl.ВидПлана <> ?"
+            " WHERE pt.AdmDeleted IS NULL <CUT>"
+            " GROUP BY pt.Заявка, pt.Номенклатура, pt.Ссылка"
+        ),
+        # По одному объявлению на каждый `?`: текст совпадает дословно при любом значении.
+        bound_params=(
+            DeclaredParam(
+                predicate="pl.Дата > ?",
+                constants=(),
+                expected=RUN_PARAM,
+                covered_by=(
+                    "`PeriodParams.shipping_end1` — граница периода из параметров прогона. Состав "
+                    "и порядок связывания проверяет "
+                    "`tests/unit/test_b9a_granularity.py::test_binding_of_the_run_parameters`."
+                ),
+            ),
+            DeclaredParam(
+                predicate="pl.СостояниеПлана <> ?",
+                constants=(("src.config.resolved_params", "PLAN_STATE_CLOSED"),),
+                expected=bytes.fromhex("b3fa892f3b1961654901b5e3e2a539ec"),
+            ),
+            DeclaredParam(
+                predicate="pl.ДатаОкончанияОтгрузки >= DATEADD(day, -1, ?)",
+                constants=(),
+                expected=RUN_PARAM,
+                covered_by=(
+                    "`PeriodParams.today` — дата прогона из ключа CLI `--today`. Состав и порядок "
+                    "связывания проверяет "
+                    "`tests/unit/test_b9a_granularity.py::test_binding_of_the_run_parameters`."
+                ),
+            ),
+            DeclaredParam(
+                predicate="pl.Организация IN (?, ?) — первая организация",
+                constants=(("src.config.resolved_params", "ORG_ZOLOTO_I_STIL"),),
+                expected=bytes.fromhex("b89c3cecef5d465311ed08f4d7719b7c"),
+            ),
+            DeclaredParam(
+                predicate="pl.Организация IN (?, ?) — вторая организация",
+                constants=(("src.config.resolved_params", "ORG_SILVERLIGHT"),),
+                expected=bytes.fromhex("93f70025904c71d711e34dd09e14a67e"),
+            ),
+            DeclaredParam(
+                predicate="pl.ВидПлана <> ?",
+                constants=(("src.config.resolved_params", "PLAN_TYPE_WAREHOUSE_14"),),
+                expected=bytes.fromhex("94150025904c71d711e42e75214c6b1d"),
+            ),
+        ),
+    ),
+    # Задача Ш9. Вычитаемый член пути план-документов — «собрано» из регистра. Роль обычная
+    # (`member`): он присоединяется к населению `plc`, и G1 сверяет пары и сторону соединения.
+    DeclaredTerm(
+        unit="b9a-docs-collected",
+        cte_alias="sob",
+        join_pairs=(("req", "req"), ("nom", "nom"), ("plan_ref", "plan_ref")),
+        # Единственное законное население члена — размещение из план-документов. Уход на `fdp` дал
+        # бы размножение по периоду плана.
+        population_sources=("plc",),
+        group_key=("Заявка", "Номенклатура", "План"),
+        cutoff_table=TABLE_PLACEMENT_TURNOVERS,
+        cte_constants=(("src.extract.sources.plan_balances_src", "_B9A_SOB"),),
+        rationale=(
+            "Собранное вычитается из размещения по ключу потребления (Заявка, Номенклатура, План). "
+            "`КлючиАналитики` убраны из ключа и из условия соединения задачей Ш9: свёртка по ключу "
+            "ШИРЕ ключа потребления оставляла отрицательные остатки отдельными строками, и они "
+            "гибли в фильтре `КоличествоШт > 0` вместо того, чтобы гасить положительные."
+        ),
+        required_predicates=("AdmDeleted IS NULL",),
+        required_shape=(
+            "SELECT Заявка AS req, Номенклатура AS nom, План AS plan_ref,"
+            " SUM(КоличествоШтСобрано) AS sob"
+            " FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.РазмещениеВПланы.Обороты]"
+            " WHERE AdmDeleted IS NULL <CUT>"
+            " GROUP BY Заявка, Номенклатура, План"
+        ),
+    ),
 )
 
 
@@ -567,12 +776,44 @@ DECLARED_TERMS: tuple[DeclaredTerm, ...] = (
 #:
 #: Привязка строится в `copies_with_terms()` вместе с текстами: текст копии зависит от параметров
 #: прогона, и список членов обязан ехать вместе с ним, а не рядом.
-DECLARED_TERMS_B6: tuple[DeclaredTerm, ...] = tuple(
-    t for t in DECLARED_TERMS if t.unit != "zaya-reserve-match"
+#: Какие члены относятся к какому запросу — ЯВНЫМ перечислением (задача Ш9).
+#:
+#: Прежняя редакция задавала группы вычитанием («все, кроме члена B3»), и это было верно, пока
+#: члены существовали у двух блоков. С появлением членов B9a такое правило молча зачислило бы их в
+#: B6 и дало бы ЛОЖНЫЙ красный: член B9a в тексте B6 не найден (G4). Ложный красный вреден так же,
+#: как пропуск, — он приучает обходить гейт.
+#:
+#: Fail-closed и здесь: каждый объявленный член обязан быть отнесён хотя бы к одному запросу
+#: (проверка ниже). Иначе объявление, не попавшее ни в одну группу, не проверялось бы НИКОГДА, а
+#: выглядело бы как покрытие.
+_TERMS_OF_QUERY: dict[str, tuple[str, ...]] = {
+    "B6": ("reserve-match",),
+    "B3": ("zaya-reserve-match",),
+    "B9a/register": ("b9a-placement-netto",),
+    "B9a/docs": ("b9a-docs-placement", "b9a-docs-collected"),
+}
+
+
+def _terms_of(query: str) -> tuple[DeclaredTerm, ...]:
+    """Члены, объявленные для запроса `query`. Незнакомый ключ — ошибка, а не пустой кортеж."""
+    units = _TERMS_OF_QUERY[query]
+    by_unit = {t.unit: t for t in DECLARED_TERMS}
+    return tuple(by_unit[u] for u in units)
+
+
+_unassigned = sorted(
+    {t.unit for t in DECLARED_TERMS} - {u for units in _TERMS_OF_QUERY.values() for u in units}
 )
-DECLARED_TERMS_B3: tuple[DeclaredTerm, ...] = tuple(
-    t for t in DECLARED_TERMS if t.unit == "zaya-reserve-match"
-)
+if _unassigned:
+    raise GranularityViolation(
+        f"G4: члены {_unassigned} объявлены, но не отнесены ни к одному запросу в "
+        "`_TERMS_OF_QUERY` — они не проверялись бы никогда, а объявление выглядело бы покрытием."
+    )
+
+DECLARED_TERMS_B6: tuple[DeclaredTerm, ...] = _terms_of("B6")
+DECLARED_TERMS_B3: tuple[DeclaredTerm, ...] = _terms_of("B3")
+DECLARED_TERMS_B9A_REG: tuple[DeclaredTerm, ...] = _terms_of("B9a/register")
+DECLARED_TERMS_B9A_DOCS: tuple[DeclaredTerm, ...] = _terms_of("B9a/docs")
 
 
 #: Условие отсечки целиком. Снимается при нормализации: оно законно то присутствует, то нет
@@ -781,6 +1022,39 @@ def _check_term(
         )
     group_cols = _split_columns(group_matches[0])
 
+    # Роль `population`: соединения с более широким населением у члена нет вовсе, поэтому вопросы
+    # G1 про сторону и парность к нему не относятся. Вместо них проверяется, что он ДЕЙСТВИТЕЛЬНО
+    # население: не присоединяется нигде и читается ровно одним `FROM`. Без этих двух проверок роль
+    # была бы способом вывести присоединённый член из-под G1 одним словом в объявлении.
+    if term.role == "population":
+        joined = re.findall(rf"JOIN\s+{re.escape(term.cte_alias)}\b", sql, re.IGNORECASE)
+        if joined:
+            raise GranularityViolation(
+                f"G1 [{term.unit}]: CTE {term.cte_alias!r} объявлен населением (`role="
+                "\"population\"`), но в запросе он ПРИСОЕДИНЯЕТСЯ "
+                f"(`JOIN {term.cte_alias}`, {len(joined)} раз). Присоединённый член размножает "
+                "строку населения — объявите его `role=\"member\"` вместе с `join_pairs` и "
+                "`population_sources`, чтобы G1 проверил условие соединения."
+            )
+        read_from = re.findall(rf"FROM\s+{re.escape(term.cte_alias)}\b", sql, re.IGNORECASE)
+        if len(read_from) != 1:
+            raise GranularityViolation(
+                f"G4 [{term.unit}]: население {term.cte_alias!r} читается "
+                f"{len(read_from)} раз(а) через `FROM`, ожидалось ровно один. Гейт падает, а не "
+                "пропускает: при нескольких чтениях проверен был бы один, а исполнялись бы все."
+            )
+        if set(group_cols) != set(term.group_key):
+            raise GranularityViolation(
+                f"G1 [{term.unit}]: ключ свёртки населения {sorted(group_cols)} не совпадает с "
+                f"объявленным {sorted(term.group_key)}. Ключ свёртки обязан быть ключом "
+                "ПОТРЕБЛЕНИЯ: шире — и строки, гасящие друг друга, останутся отдельными "
+                "(и погибнут в фильтре `КоличествоШт > 0` до агрегации); уже — и в одну строку "
+                "сложится то, что наружу проецируется порознь."
+            )
+        _check_sign_cutoff_and_pick(sql, cte_sql, term)
+        _check_shape(cte_sql, term, as_of)
+        return
+
     # G1 — соединение проверяется ПО СМЫСЛУ, а не по составу имён. Три вопроса, и все три обязаны
     # быть заданы по КАЖДОМУ равенству, иначе остаётся дыра того же класса:
     #   (1) на что ссылается правая часть — на объявленное население или на посторонний источник;
@@ -841,6 +1115,18 @@ def _check_term(
             "не являющемуся ключом единственности источника."
         )
 
+    _check_sign_cutoff_and_pick(sql, cte_sql, term)
+    _check_shape(cte_sql, term, as_of)
+
+
+def _check_sign_cutoff_and_pick(sql: str, cte_sql: str, term: DeclaredTerm) -> None:
+    """G2, объявленные предикаты (G5) и G3 — общая часть для обеих ролей члена.
+
+    Вынесено задачей Ш9 при появлении роли `population`: эти три проверки к роли не относятся вовсе
+    (они про текст CTE и путь сопоставления), и копировать их во вторую ветку значило бы получить
+    две редакции одной проверки — ровно тот класс, из-за которого в проекте четырежды сокращалась
+    симметричная мутация.
+    """
     # G2 — отсечка по знаку: (1) присутствует дословно как объявлена, (2) стоит на ключе свёртки.
     #
     # Пункт (1) обязателен и проверяется ПЕРВЫМ. Прежняя редакция проверяла только взаимное
@@ -903,13 +1189,16 @@ def _check_term(
             "выведен неоднозначной функцией. Обоснование члена: " + term.rationale
         )
 
-    # G5-shape — allow-list: текст CTE совпадает с объявленным ЦЕЛИКОМ.
-    #
-    # Проверки «объявленный предикат на месте» недостаточно: она ничего не говорит о ДОБАВЛЕННЫХ
-    # предикатах и о подменённом выражении ресурса. Найдено на гейте `formula-verifier`:
-    # `AdmDeleted IS NULL AND КоличествоШт > 1`, `Активность = 0x01 AND ВидДвижения = 0` и
-    # `END) * 2 AS kolost`, внесённые СИММЕТРИЧНО, меняли публикуемые числа и оставались зелёными
-    # и у инварианта, и у гейта, и у всего юнит-набора.
+
+def _check_shape(cte_sql: str, term: DeclaredTerm, as_of: "datetime | None") -> None:
+    """G5-shape — allow-list: текст CTE совпадает с объявленным ЦЕЛИКОМ.
+
+    Проверки «объявленный предикат на месте» недостаточно: она ничего не говорит о ДОБАВЛЕННЫХ
+    предикатах и о подменённом выражении ресурса. Найдено на гейте `formula-verifier`:
+    `AdmDeleted IS NULL AND КоличествоШт > 1`, `Активность = 0x01 AND ВидДвижения = 0` и
+    `END) * 2 AS kolost`, внесённые СИММЕТРИЧНО, меняли публикуемые числа и оставались зелёными
+    и у инварианта, и у гейта, и у всего юнит-набора.
+    """
     if term.required_shape is not None:
         actual = _normalize_cte(cte_sql, as_of, term.cutoff_aliases)
         expected = _normalize_cte(term.required_shape)
@@ -1015,7 +1304,7 @@ def copies_with_terms(
     красный.
     """
     from src.db.cutoff import as_of_clause
-    from src.extract.sources import balances_src, requests_src
+    from src.extract.sources import balances_src, plan_balances_src, requests_src
     from src.reconcile import balance_terms
 
     cte = balance_terms._cte(as_of, as_of, as_of)
@@ -1040,6 +1329,14 @@ def copies_with_terms(
         # Задача Ш10: блок B3 `ЗаяУтв` — единственная копия своей логики сопоставления.
         "requests_src (B3 ЗаяУтв)": (
             requests_src.build_zaya_utv_sql(as_of), DECLARED_TERMS_B3
+        ),
+        # Задача Ш9: блок B9a `ОстатокПланов`. Члены выбираются ПО ВАРИАНТУ источника размещения —
+        # текст вариантов разный (`rzm` против `plc`+`sob`), и прогон чужих членов дал бы ложный
+        # красный. Ветка `docs` объявлена наравне с `register` намеренно: копия обязана быть под
+        # гейтом при любом значении ключа, а не только при дефолтном.
+        "plan_balances_src (B9a ОстатокПланов)": (
+            plan_balances_src.build_b9a_sql(as_of, from_docs=placement_from_docs),
+            DECLARED_TERMS_B9A_DOCS if placement_from_docs else DECLARED_TERMS_B9A_REG,
         ),
     }
     empty = [name for name, (_, terms) in copies.items() if not terms]
@@ -1107,7 +1404,7 @@ def _check_declared_shape(term: DeclaredTerm, as_of: "datetime | None") -> None:
         # Плейсхолдер отсечки в константе заполняется при сборке; для сравнения подставляем ровно то,
         # что подставит продуктивный путь.
         filled = raw
-        for placeholder in ("{cut}", "{cut_rez}"):
+        for placeholder in _CUT_PLACEHOLDERS:
             if placeholder in filled:
                 if as_of is not None and term.cutoff_table is not None:
                     from src.db.cutoff import as_of_clause, cutoff_as_of
@@ -1120,6 +1417,16 @@ def _check_declared_shape(term: DeclaredTerm, as_of: "datetime | None") -> None:
                     )
                 else:
                     filled = filled.replace(placeholder, "")
+        # Незаполненный плейсхолдер — ОТКАЗ, а не «неизвестный текст, который сравнится как есть»
+        # (задача Ш9). Иначе новый плейсхолдер (`{cut_rzm}`) остался бы в тексте, не совпал бы с
+        # объявленной формой и дал бы ЛОЖНЫЙ красный — либо, при беспечно широком объявлении,
+        # наоборот прошёл бы. Оба исхода означают, что гейт сравнивает не то, что исполняется.
+        if "{" in filled:
+            raise GranularityViolation(
+                f"G4 [{term.unit}]: в константе {module_path}.{attr} остался незаполненный "
+                f"плейсхолдер (известны {list(_CUT_PLACEHOLDERS)}). Гейт падает, а не пропускает: "
+                "он сравнивал бы текст, который в прогоне выглядит иначе."
+            )
         body = filled[filled.index("(") + 1 : filled.rindex(")")]
         actual = _normalize_cte(body, as_of, term.cutoff_aliases)
         if actual not in allowed:
