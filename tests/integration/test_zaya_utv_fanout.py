@@ -38,6 +38,7 @@ from decimal import Decimal
 import pytest
 
 from src.config.resolved_params import (
+    STATUS_APPROVED,
     SUPPLIER_KOSTROMA_CHAIN_FACTORY,
     SUPPLIER_TOPAZ_KOYUZ,
 )
@@ -62,8 +63,18 @@ PERIOD = PeriodParams(
     today=date(2026, 9, 3), shipping_end1=date(2026, 1, 1), shipping_end2=date(2026, 12, 31),
 )
 
+def _hex(value: bytes) -> str:
+    """Байты GUID/ссылки → SQL-литерал `0x...`, чтобы запрос был исполним без связывания `?`."""
+    return "0x" + value.hex()
+
+
 #: Запрос поиска замены — печатается в `SKIP`, чтобы инструкция была под рукой, а не в переписке.
-REPLACEMENT_QUERY = """
+#: Население `rez`/`z` дословно повторяет фильтры производственного B3 (`requests_src._REZ`,
+#: `requests_src._B3` CTE `zaya`) — иначе кандидат может не воспроизводить случай Ш10 (например,
+#: попасть из непроведённой шапки резерва или номенклатуры чужого поставщика). `AdmDeleted` у ШАПОК
+#: документов (`rh`, `z`) НЕ ставится: колонки у них нет по факту схемы (`src/db/freshness.py`,
+#: «Фильтра `AdmDeleted IS NULL` здесь нет по факту схемы») — она есть только у `.Товары` (`rt`).
+REPLACEMENT_QUERY = f"""
 WITH rez AS (
     SELECT rt.Заявка req, rt.Номенклатура nom, COUNT(DISTINCT rt.Ссылка) docs
     FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] rt
@@ -75,7 +86,11 @@ WITH rez AS (
 SELECT z.Номер, rez.nom, rez.docs
 FROM rez
 JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка = rez.req
+JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] n ON n.Ссылка = rez.nom
+     AND n.ОсновнойПоставщик IN ({_hex(SUPPLIER_TOPAZ_KOYUZ)}, {_hex(SUPPLIER_KOSTROMA_CHAIN_FACTORY)})
 WHERE rez.docs > 1 AND z.Авторезервирование = 0x00 AND z.Проведен = 0x01
+  AND z.Статус = {_hex(STATUS_APPROVED)}
+  AND z.ДатаУтверждения >= '{PERIOD.date1.isoformat()}'
 ORDER BY rez.docs DESC
 """
 
@@ -102,6 +117,10 @@ def case(conn, as_of) -> dict[str, object]:  # type: ignore[no-untyped-def]
     Один `as_of` обязателен: BI переписывает значения фактовых строк на месте, не меняя `Adm*`,
     поэтому состав документа и публикуемые числа, снятые в разные моменты, сравнивали бы дрейф.
     """
+    # `Документы.Заявка` — шапка; `AdmDeleted` у шапок документов в BI НЕТ по факту схемы
+    # (`src/db/freshness.py`, «Фильтра `AdmDeleted IS NULL` здесь нет по факту схемы» — колонка есть
+    # только у `.Товары` и таблиц регистров). Риск «взять произвольную строку» здесь — не мягкое
+    # удаление, а сам факт, что `Номер` не гарантированно уникален; страховка — `assert len == 1`.
     header = fetch_all(
         conn,
         "SELECT Ссылка AS ref, Авторезервирование AS auto FROM "
@@ -110,6 +129,10 @@ def case(conn, as_of) -> dict[str, object]:  # type: ignore[no-untyped-def]
     )
     if not header:
         return {"ref": None}
+    assert len(header) == 1, (
+        f"{CASE}: найдено {len(header)} строк шапки с этим номером — ожидалась ровно одна, "
+        "иначе ref/auto берутся из произвольной строки"
+    )
     ref = header[0].ref
 
     # Состав документа-источника — по тем же правилам, что и население блока.
@@ -137,12 +160,26 @@ def case(conn, as_of) -> dict[str, object]:  # type: ignore[no-untyped-def]
         (PERIOD.date0, ref),
     )
 
+    # Сколько РАЗНЫХ КонтрагентСклад резервирования на номенклатуру — этим утверждение REQ-2
+    # проверяет именно «одна строка на КС», а не сумму (см. докстринг теста ниже).
+    cw_counts = fetch_all(
+        conn,
+        "SELECT rt.Номенклатура AS nom, COUNT(DISTINCT rh.КонтрагентСклад) AS cw_count "
+        "FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] rt "
+        "JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] rh "
+        "     ON rh.Ссылка = rt.Ссылка AND rh.Проведен = 0x01 AND rh.Дата > ? "
+        "WHERE rt.Заявка = ? AND rt.AdmDeleted IS NULL" + as_of_clause(as_of, "rt", "rh") + " "
+        "GROUP BY rt.Номенклатура",
+        (PERIOD.date0, ref),
+    )
+
     published = [r for r in fetch_zaya_utv(conn, PERIOD, as_of) if r.request_ref == ref]
     return {
         "ref": ref,
         "auto": header[0].auto,
         "doc": {bytes(r.nom): (Decimal(r.qty), Decimal(r.mass)) for r in doc},
         "reserve_docs": {bytes(r.nom): int(r.docs) for r in docs},
+        "cw_counts": {bytes(r.nom): int(r.cw_count) for r in cw_counts},
         "published": published,
     }
 
@@ -216,22 +253,49 @@ def test_published_does_not_exceed_the_source_document(case: dict[str, object]) 
 
 
 def test_the_multi_document_line_is_not_multiplied(case: dict[str, object]) -> None:
-    """REQ-2 на живых данных: строка с ДВУМЯ документами резерва публикуется один раз.
+    """REQ-2 на живых данных: строка с ДВУМЯ документами резерва публикуется один раз на КС.
 
-    Отдельно от суммарной проверки: сумма могла бы сойтись случайно (корректировка съела избыток).
-    Здесь адресно берётся та номенклатура, на которой дефект воспроизводился.
+    Отдельно от суммарной проверки REQ-1: та сравнивает суммы и могла бы сойтись случайно
+    (корректировка съела избыток), не поймав размножение как таковое. Здесь адресно утверждается
+    ЧИСЛО публикуемых строк по номенклатуре.
+
+    ## Почему число строк по КонтрагентСклад, а не равенство нетто
+
+    В ветке `Авторезервирование = 0x00` нетто (`заявка − коррект`) не читает `rez.rqty` вовсе —
+    от документов резервирования не зависит НИЧЕГО, кроме числа строк во внешнем `GROUP BY`, куда
+    входит `rez.cw` (после правки Ш10 CTE `rez` сворачивается по `(Заявка, Номенклатура,
+    КонтрагентСклад)`). Значит правильное утверждение REQ-2 — «одна строка на один КонтрагентСклад
+    резерва», а не сходимость сумм: до правки `rt.Ссылка` был в ключе свёртки `rez`, и одна и та же
+    пара (заявка, номенклатура, КС) давала по строке `rez` НА КАЖДЫЙ документ — вот что здесь ловится.
+    У сегодняшнего представителя оба документа резервирования номенклатуры делят один КС, поэтому
+    ожидаемое число строк — 1. Остаточная форма «строка на каждый РАЗНЫЙ КС» — не дефект Ш10, а
+    известное принятое ограничение (`docs/backlog.md`, сегодня 0 из 41 782 ключей); эта проверка его
+    не адресует.
     """
     _require_live_case(case)
     doc: dict[bytes, tuple[Decimal, Decimal]] = case["doc"]  # type: ignore[assignment]
     multi = [nom for nom, n in case["reserve_docs"].items() if n > 1]  # type: ignore[union-attr]
+    targets = [nom for nom in multi if nom in doc]
 
-    for nom in multi:
-        if nom not in doc:
-            continue
+    if not targets:
+        hint = (
+            "Это НЕ успех: проверка ничего не утверждает. Найдите нового представителя запросом "
+            f"REPLACEMENT_QUERY этого модуля и замените константу CASE:\n{REPLACEMENT_QUERY}"
+        )
+        pytest.skip(
+            f"ПРИЁМОЧНЫЙ СЛУЧАЙ ВЫРОДИЛСЯ: у заявки {CASE} многодокументная номенклатура резерва "
+            f"вышла из состава документа-источника ({[n.hex() for n in multi]} не в doc). {hint}"
+        )
+
+    for nom in targets:
         rows = [r for r in case["published"] if bytes(r.nomenclature_ref) == nom]  # type: ignore[union-attr]
-        qty = sum((r.qty_pcs for r in rows), Decimal(0))
+        distinct_cw = {bytes(r.cw_field3_ref) for r in rows}
+        cw_count = case["cw_counts"].get(nom, 0)  # type: ignore[union-attr]
         docs = case["reserve_docs"][nom]  # type: ignore[index]
-        assert qty <= doc[nom][0], (
-            f"{CASE} / {nom.hex()}: {qty} шт против {doc[nom][0]} шт в документе при {docs} "
-            "документах резервирования — ровно исходный дефект Ш10"
+        assert len(rows) == cw_count, (
+            f"{CASE} / {nom.hex()}: публикуется {len(rows)} строк(и) при {cw_count} различных "
+            f"КонтрагентСклад резерва ({docs} документов резервирования) — размножение по документу"
+        )
+        assert len(distinct_cw) == len(rows), (
+            f"{CASE} / {nom.hex()}: среди {len(rows)} публикуемых строк есть повтор КонтрагентСклад"
         )

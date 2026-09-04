@@ -73,6 +73,25 @@ def test_the_defect_is_gone_from_the_group_key() -> None:
     assert "rt.Ссылка AS res_doc" not in requests_src._REZ
 
 
+def _assert_case_outside_aggregate(sql: str) -> None:
+    """Форма проверки, общая для позитивного теста и мутации M-B3-2 — не звонить тест из теста.
+
+    Вынесена отдельной функцией (should_fix 4 ревью Ш10): раньше мутационный тест вызывал ДРУГОЙ
+    тест напрямую и ловил его `AssertionError` — приём работал, но `pytest.raises(AssertionError)`
+    без `match` поймал бы и падение не того `assert`, а связь «тест вызывает тест» рвётся при `-k`
+    и переименовании функции.
+    """
+    for column in ("rqty", "rmass"):
+        assert f"CASE WHEN z.Авторезервирование = 0x01 THEN SUM(rez.{column})" in sql, (
+            f"нетто-ветка {column} снова под агрегатом — размножение вернётся при любом "
+            "расширении ключа свёртки CTE"
+        )
+    assert "SUM(CASE WHEN z.Авторезервирование" not in sql, (
+        "нетто-ветка снова под агрегатом — размножение вернётся при любом расширении ключа "
+        "свёртки CTE"
+    )
+
+
 def test_netto_branch_lives_outside_the_aggregate() -> None:
     """Нетто-ветка — скаляр группы, а не слагаемое под `SUM`.
 
@@ -81,13 +100,7 @@ def test_netto_branch_lives_outside_the_aggregate() -> None:
     нетто-ветки от числа совпавших строк резерва — свойство выражения, а не следствие ключа CTE:
     следующее расширение ключа не вернёт дефект молча.
     """
-    sql = _sql()
-    for column in ("rqty", "rmass"):
-        assert f"CASE WHEN z.Авторезервирование = 0x01 THEN SUM(rez.{column})" in sql, (
-            f"нетто-ветка {column} снова под агрегатом — размножение вернётся при любом "
-            "расширении ключа свёртки CTE"
-        )
-    assert "SUM(CASE WHEN z.Авторезервирование" not in sql
+    _assert_case_outside_aggregate(_sql())
 
 
 # --- Мутации: возврат дефекта и его соседей ---------------------------------------------------------
@@ -116,8 +129,8 @@ def test_returning_the_case_into_the_aggregate_reddens_the_form_check(
         "CAST(CASE WHEN z.Авторезервирование = 0x01 THEN SUM(rez.rqty)",
         "CAST(SUM(CASE WHEN z.Авторезервирование = 0x01 THEN rez.rqty",
     )
-    with pytest.raises(AssertionError):
-        test_netto_branch_lives_outside_the_aggregate()
+    with pytest.raises(AssertionError, match="снова под агрегатом"):
+        _assert_case_outside_aggregate(_sql())
 
 
 def test_unposted_reserve_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> None:
