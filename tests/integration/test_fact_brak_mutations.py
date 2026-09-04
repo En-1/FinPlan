@@ -1,0 +1,152 @@
+"""Ш12, REQ-4: мутационное зондирование проверки населения B2 `ФактБрак`.
+
+## Класс мутаций — под НАЙДЕННЫЙ механизм, а не под удобный реестр
+
+Ш12 оказался не нарушением гранулярности: строка не удваивалась свёрткой, она **не доходила до
+публикации** (у неё был нулевой брак на момент прогона). Поэтому класс здесь другой — **«потеря или
+размножение строки фильтром либо соединением»**, и реестр `tests/support/mutations.py::LOGIC_COPIES`
+намеренно НЕ расширен: он объявляет копии одной логики для симметричных мутаций гейта
+гранулярности, а предмет проверки Ш12 — равенство продуктивного пути независимому пересчёту, где
+вторая «копия» есть оракул, а не вторая реализация. Втискивать одно в другое ради галочки мандат
+запрещает. От оснастки взято то, что к делу относится: тип `MutationNotApplied` и правило
+«мутация обязана примениться, иначе прогон ничего не доказывает».
+
+## Почему `match=` сужен до текста правила
+
+Находка ревью Ш9: мутация, краснеющая НЕ ТЕМ правилом, о целевом не доказывает ничего — там все
+мутации констант краснели на `G5`, и целевая сверка `G1` осталась недоказанной. Здесь `match`
+сужен до `POPULATION_MISMATCH` — текста именно того утверждения, которое проверяет REQ-2. Красный
+по любой другой причине (упавший запрос, пустое население, вырождение случая) этим `match` не
+пройдёт.
+
+## Асимметрия здесь — предмет, а не изъян
+
+Мутация в продуктивный путь ОДИН обязана краснеть: проверка на то и стоит, чтобы ловить
+разошедшееся с источником население. Мутация, внесённая **в оба** текста сразу (продуктивный путь и
+пересчёт), обязана остаться ЗЕЛЁНОЙ — и это объявленный предел проверки, а не её провал: одинаково
+неверное условие населения в продукте и в оракуле она не видит. Такой случай ловит операторская
+приёмка «экран == документ 1С», а не этот тест. Обе стороны предъявлены ниже.
+
+## Модуль помечен `data_dependent`
+
+Мутации замеряются на живой BI: их эффект зависит от того, есть ли в населении строки,
+чувствительные к снятому предикату. Правило разметки закрыто задачей Ш15.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from src.extract.sources import fact_plan
+from tests.integration import test_fact_brak_line_coverage as cov
+from tests.support.mutations import MutationNotApplied
+
+pytestmark = pytest.mark.data_dependent
+
+#: Мутации продуктивного пути: (атрибут модуля, пары подстановок).
+#: Замер 2026-09-04, `as_of = 09:01:43`, база 7 581 строка / 113 632 шт:
+#: A1 → 2 722 / 108 773 · A2 → 4 676 / 14 075 · A3 → 7 532 / 113 530 · A4 → 7 621 / 113 672.
+ASYMMETRIC = [
+    pytest.param(
+        "_FROM_WHERE",
+        (("  AND pt.AdmDeleted IS NULL{cut_main}",
+          "  AND pt.AdmDeleted IS NULL AND pt.КоличествоШтБрак <> 1{cut_main}"),),
+        id="A1-потеря-строки-фильтром",
+    ),
+    pytest.param(
+        "_FROM_WHERE",
+        (("LEFT JOIN ri ON ri.nom", "JOIN ri ON ri.nom"),),
+        id="A2-потеря-строки-соединением-ri",
+    ),
+    pytest.param(
+        "_FROM_WHERE",
+        (("LEFT JOIN fdp ON fdp.plan_ref", "JOIN fdp ON fdp.plan_ref"),),
+        id="A3-потеря-строки-соединением-fdp",
+    ),
+    pytest.param(
+        "_FROM_WHERE",
+        (("LEFT JOIN ri ON ri.nom = pt.Номенклатура AND ri.sz = pt.Размер",
+          "LEFT JOIN ri ON ri.nom = pt.Номенклатура"),),
+        id="A4-размножение-строки-неполным-ключом-соединения-ri",
+    ),
+]
+
+#: ВЫЖИВШАЯ мутация — записана, а не выброшена. Снятие свёртки в CTE `ri`
+#: (`AVG(СредняяМасса)` + `GROUP BY` → выбор значения без группировки) население НЕ сдвинуло:
+#: замер 2026-09-04 дал ровно источник, потому что среди публикуемого населения не нашлось пары
+#: (Номенклатура, Размер) более чем с одной строкой `РазмерыИзделия` при `СредняяМасса > 0`.
+#: Мутация, не меняющая результат, ничего не доказывает — ни в плюс, ни в минус, — и выдавать её за
+#: пройденное зондирование нельзя. Размножение через `ri` предъявлено иначе: неполным ключом
+#: соединения (A4), где эффект измерен.
+SURVIVED_NOTE = "снятие свёртки ri (AVG + GROUP BY) — эффект 0 на замере 2026-09-04"
+
+
+def _mutate(monkeypatch, module, attr: str, pairs) -> None:  # type: ignore[no-untyped-def]
+    """Внести подстановки в текст и УБЕДИТЬСЯ, что они применились (иначе прогон ложно-зелёный)."""
+    original = getattr(module, attr)
+    mutated = original
+    for old, new in pairs:
+        if old not in mutated:
+            raise MutationNotApplied(
+                f"{module.__name__}.{attr}: подстановка не найдена (искали {old!r}). "
+                "Текст блока изменился — мутация не применилась, и прогон не доказывает ничего."
+            )
+        mutated = mutated.replace(old, new)
+    if mutated == original:
+        raise MutationNotApplied(f"{module.__name__}.{attr}: текст не изменился")
+    monkeypatch.setattr(module, attr, mutated)
+
+
+@pytest.fixture(scope="module")
+def conn():  # type: ignore[no-untyped-def]
+    from src.config.settings import load_mssql_settings, load_retry_settings
+    from src.db.connection import get_connection
+
+    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
+        yield c
+
+
+@pytest.fixture(scope="module")
+def as_of(conn):  # type: ignore[no-untyped-def]
+    from src.config.settings import load_as_of_thresholds
+    from src.db.freshness import decide_as_of, snapshot
+
+    decision = decide_as_of(snapshot(conn), "strict", load_as_of_thresholds())
+    if decision.as_of is None:
+        pytest.skip("as_of не определён политикой strict — зондировать нечего на каком момент.")
+    return decision.as_of
+
+
+@pytest.mark.parametrize(("attr", "pairs"), ASYMMETRIC)
+def test_asymmetric_mutation_reddens_the_population_rule(
+    monkeypatch, conn, as_of, attr: str, pairs
+) -> None:  # type: ignore[no-untyped-def]
+    """REQ-4: мутация продуктивного пути краснеет ИМЕННО правилом REQ-2."""
+    _mutate(monkeypatch, fact_plan, attr, pairs)
+    with pytest.raises(AssertionError, match=cov.POPULATION_MISMATCH):
+        cov.assert_population_matches(conn, as_of)
+
+
+def test_symmetric_mutation_stays_green_and_that_is_the_declared_limit(
+    monkeypatch, conn, as_of
+) -> None:  # type: ignore[no-untyped-def]
+    """REQ-4, обратная сторона: одинаково неверное население в продукте и в оракуле не видно.
+
+    Это ОБЪЯВЛЕННЫЙ предел проверки. Записан тестом, а не словом в документе, чтобы попытка
+    выдать её за защиту от неверного населения натыкалась на явное «нет».
+    """
+    _mutate(
+        monkeypatch, fact_plan, "_FROM_WHERE",
+        (("  AND pt.AdmDeleted IS NULL{cut_main}",
+          "  AND pt.AdmDeleted IS NULL AND pt.КоличествоШтБрак <> 1{cut_main}"),),
+    )
+    _mutate(
+        monkeypatch, cov, "_RECOUNT",
+        (("  AND pt.КоличествоШтБрак > 0",
+          "  AND pt.КоличествоШтБрак > 0\n  AND pt.КоличествоШтБрак <> 1"),),
+    )
+    core = cov.assert_population_matches(conn, as_of)
+    assert core > 0, (
+        "симметричная мутация выродила население до нуля — прогон не показывает, что правило "
+        "осталось зелёным ПРИ НЕПУСТОМ населении"
+    )
