@@ -188,12 +188,24 @@ def test_network_failure_while_reading_is_a_run_error() -> None:
 
 
 def test_unparseable_body_while_reading_is_a_run_error() -> None:
+    """Чтение не меняет регистр — значит это ОТКАЗ, а не «исход неизвестен».
+
+    `pytest.raises(PublishError)` само по себе класс НЕ доказывает: `PublishUnknownOutcomeError` —
+    его подкласс, и тест остался бы зелёным, начни путь чтения поднимать «исход неизвестен».
+    После задачи П1 класс задаётся значением по умолчанию параметра `_json_body(..., error=…)` —
+    место, где регрессия наименее заметна на ревью. Поэтому утверждение строгое (найдено гейтом
+    `review` окна 101).
+    """
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="<html>прокси</html>")
 
     with publisher_over(handler) as publisher:
-        with pytest.raises(PublishError, match="не разбирается как JSON"):
+        with pytest.raises(PublishError, match="не разбирается как JSON") as raised:
             publisher.read_rows(42)
+    assert not isinstance(raised.value, PublishUnknownOutcomeError), (
+        "чтение не меняет регистр — «исход неизвестен» здесь вводит в заблуждение и заставил бы "
+        "повторить публикацию"
+    )
 
 
 def test_error_status_while_reading_is_a_run_error() -> None:
@@ -220,8 +232,13 @@ def test_unparseable_login_body_is_a_run_error() -> None:
         base_url=settings.base_url, transport=httpx.MockTransport(handler), timeout=5.0
     )
     with CapturePublisher(settings, client=client) as publisher:
-        with pytest.raises(PublishError, match="вход в сервис"):
+        with pytest.raises(PublishError, match="вход в сервис") as raised:
             publisher.publish(meta_for("summary"), [summary_row()])
+    # Строго: `PublishUnknownOutcomeError` — подкласс `PublishError`, и без этой строки тест
+    # прошёл бы и при неверном классе. Вход в сервис регистр не меняет — версия не создавалась.
+    assert not isinstance(raised.value, PublishUnknownOutcomeError), (
+        "вход в сервис регистр не меняет — «исход неизвестен» заставил бы повторить публикацию"
+    )
 
 
 def test_login_without_a_token_is_a_run_error() -> None:
@@ -286,7 +303,7 @@ def test_persistent_401_reports_authorisation_not_an_unknown_outcome() -> None:
 #
 # До П1 копий было три: `_authorize`, `_interpret`, `read_rows`. Различались они только классом
 # ошибки и текстом сообщения, и мутации закрывали их ПО ОДНОЙ — то есть каждая мутация была
-# асимметричной и краснела по построению (конституция 1.7.0, принцип X). Сводить копии здесь
+# асимметричной и краснела по построению (конституция 1.6.0, принцип X). Сводить копии здесь
 # законно именно потому, что независимого пересчёта не было: три копии не сверяли друг друга.
 #
 # Что обязано сохраниться после сведения — РАЗЛИЧИЕ ИСХОДОВ. Успешный код с не-JSON телом означает,
@@ -337,7 +354,7 @@ def test_all_three_call_sites_go_through_one_copy(monkeypatch: pytest.MonkeyPatc
         publisher.read_rows(42)
 
     assert seen[0] == "вход в сервис", "вход разбирает тело не через общую копию"
-    assert any(what.startswith("сервис ответил HTTP 201") for what in seen), (
+    assert any(what.startswith("публикация (HTTP 201)") for what in seen), (
         "ответ на публикацию разбирает тело не через общую копию"
     )
     assert any(what.startswith("чтение строк версии 42") for what in seen), (

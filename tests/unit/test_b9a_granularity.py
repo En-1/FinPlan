@@ -45,6 +45,7 @@
 
 from __future__ import annotations
 
+import textwrap
 from dataclasses import replace
 from datetime import date, datetime
 
@@ -138,7 +139,7 @@ def test_dropping_the_collapse_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> 
         "\n    GROUP BY Заявка, Номенклатура, План",
         "",
     )
-    with pytest.raises(GranularityViolation, match="G4|G5"):
+    with pytest.raises(GranularityViolation, match=r"^G5 \[b9a-placement-netto\]: константа"):
         _gate()
 
 
@@ -154,7 +155,7 @@ def test_a_wider_collapse_key_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> N
         "GROUP BY Заявка, Номенклатура, План",
         "GROUP BY Заявка, Номенклатура, КлючиАналитики, План",
     )
-    with pytest.raises(GranularityViolation, match="G1|G5"):
+    with pytest.raises(GranularityViolation, match=r"^G5 \[b9a-placement-netto\]: константа"):
         _gate()
 
 
@@ -166,7 +167,7 @@ def test_a_narrower_collapse_key_reddens_gate(monkeypatch: pytest.MonkeyPatch) -
         "GROUP BY Заявка, Номенклатура, План",
         "GROUP BY Заявка, Номенклатура",
     )
-    with pytest.raises(GranularityViolation, match="G1|G5"):
+    with pytest.raises(GranularityViolation, match=r"^G5 \[b9a-placement-netto\]: константа"):
         _gate()
 
 
@@ -240,7 +241,7 @@ def test_dropping_the_docs_collapse_reddens_gate(monkeypatch: pytest.MonkeyPatch
         "\n    GROUP BY pt.Заявка, pt.Номенклатура, pt.Ссылка",
         "",
     )
-    with pytest.raises(GranularityViolation, match="G4|G5"):
+    with pytest.raises(GranularityViolation, match=r"^G5 \[b9a-docs-placement\]: константа"):
         _gate(from_docs=True)
 
 
@@ -252,7 +253,7 @@ def test_returning_ka_to_the_docs_key_reddens_gate(monkeypatch: pytest.MonkeyPat
         "GROUP BY Заявка, Номенклатура, План",
         "GROUP BY Заявка, Номенклатура, КлючиАналитики, План",
     )
-    with pytest.raises(GranularityViolation, match="G1|G5"):
+    with pytest.raises(GranularityViolation, match=r"^G5 \[b9a-docs-collected\]: константа"):
         _gate(from_docs=True)
 
 
@@ -290,7 +291,7 @@ def test_docs_join_to_a_foreign_cte_reddens_gate(monkeypatch: pytest.MonkeyPatch
         "sob.req = fdp.plan_ref AND sob.nom = fdp.period_field "
         "AND sob.plan_ref = fdp.plan_ref",
     )
-    with pytest.raises(GranularityViolation, match="G1|G4"):
+    with pytest.raises(GranularityViolation, match=r"^G1 \[b9a-docs-collected\]: член присоединён к"):
         _gate(from_docs=True)
 
 
@@ -445,10 +446,10 @@ _G6 = r"^G6 \[plan_balances_src \(B9a ОстатокПланов\)/(register|doc
 
 
 @pytest.mark.parametrize("from_docs", [False, True])
-def test_added_predicate_in_the_outer_where_reddens_g6(
+def test_added_predicate_in_an_outer_join_reddens_g6(
     monkeypatch: pytest.MonkeyPatch, from_docs: bool
 ) -> None:
-    """M-П1-1: во внешний `WHERE` добавлен фильтр — членов он не касается, числа меняет.
+    """M-П1-1: во внешнее соединение добавлен фильтр — членов он не касается, числа меняет.
 
     Это ровно тот класс, что дал +1 895 шт на фиче 005: предикат стоит ВНЕ CTE, поэтому ни один
     член его не видит, а тождество сумм не видит симметричную правку по построению.
@@ -634,6 +635,35 @@ def test_a_copy_without_a_declared_outer_shape_is_rejected(
         granularity_gate.copies_with_terms(None)
 
 
+def test_the_productive_call_never_omits_the_outer_shape() -> None:
+    """Продуктивный вызов гейта ВСЕГДА передаёт `query` — G6 нельзя выключить умолчанием.
+
+    `assert_granularity(..., query=None)` существует ради тестов, проверяющих одно правило на
+    синтетическом тексте. Умолчание — это ровно тот «молчаливый способ остаться вне allow-list»,
+    против которого написан fail-closed `_QUERY_SHAPES`, только на уровне ВЫЗОВА (найдено гейтом
+    `review` окна 101). Продуктивный вызов один — `assert_granularity_all_copies`, — и он обязан
+    передавать форму; проверяем это по исходному тексту, а не «мы же помним».
+    """
+    import ast
+    import inspect
+
+    source = inspect.getsource(granularity_gate.assert_granularity_all_copies)
+    tree = ast.parse(textwrap.dedent(source))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "assert_granularity"
+    ]
+    assert calls, "продуктивный вызов `assert_granularity` исчез — тест смотрит не туда"
+    for call in calls:
+        assert any(kw.arg == "query" for kw in call.keywords), (
+            "продуктивный вызов `assert_granularity` не передаёт `query` — правило G6 выключено "
+            "умолчанием, и внешний текст запроса снова вне allow-list"
+        )
+
+
 def test_an_undeclared_gap_must_name_what_covers_it() -> None:
     """Сентинел `OUTER_NOT_DECLARED` без `covered_by` — отказ, а не тихое выключение allow-list."""
     with pytest.raises(ValueError, match="ЧЕМ копия покрыта"):
@@ -677,6 +707,8 @@ def test_all_declared_gaps_are_named_and_justified() -> None:
     }
     assert gaps, "объявленных пробелов нет — обновите тест вместе с реестром"
     for name, query in gaps.items():
+        # Порог длины — грубый прокси против отписки в два слова, а не мера качества: содержание
+        # проверяет ревьюер. Задача порога — сделать «covered_by='—'» невозможным молча.
         assert len(query.covered_by) > 100, f"{name}: пробел объявлен, но не объяснён"
     assert not any(name.startswith("plan_balances_src") for name in gaps), (
         "B9a — предмет задачи П1: его внешний текст обязан быть объявлен, а не оставлен пробелом"

@@ -60,9 +60,9 @@ from tenacity import (
     wait_exponential,
 )
 
+from src.capture import model
 from src.capture.fingerprint import _FIELDS, normalize
 from src.capture.grains import sort_canonically
-from src.capture import model
 from src.capture.model import EMPTY_GROUP_CODE, CaptureMeta, CaptureRow, Grain
 from src.config.settings import PublisherSettings
 from src.models.errors import FinplanRunError
@@ -423,7 +423,7 @@ class CapturePublisher:
             # могла быть создана, поэтому исход НЕИЗВЕСТЕН, а не «отказ».
             body = _json_body(
                 response,
-                what=f"сервис ответил HTTP {response.status_code}, но",
+                what=f"публикация (HTTP {response.status_code})",
                 error=PublishUnknownOutcomeError,
             )
             capture_id = body.get("capture_id")

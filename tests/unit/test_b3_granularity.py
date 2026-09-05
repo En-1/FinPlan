@@ -115,7 +115,7 @@ def test_returning_the_document_to_the_group_key_reddens_gate(
         "GROUP BY rt.Заявка, rt.Номенклатура, rh.КонтрагентСклад",
         "GROUP BY rt.Заявка, rt.Номенклатура, rt.Ссылка, rh.КонтрагентСклад",
     )
-    with pytest.raises(GranularityViolation, match="G5|G1"):
+    with pytest.raises(GranularityViolation, match=r"^G5 \[zaya-reserve-match\]: константа"):
         _gate()
 
 
@@ -178,7 +178,7 @@ def test_join_to_a_foreign_cte_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> 
         "rez.req = zaya.req AND rez.nom = zaya.nom",
         "rez.req = kor.req AND rez.nom = kor.nom",
     )
-    with pytest.raises(GranularityViolation, match="G1|G4"):
+    with pytest.raises(GranularityViolation, match=r"^G1 \[zaya-reserve-match\]: член присоединён к"):
         _gate()
 
 

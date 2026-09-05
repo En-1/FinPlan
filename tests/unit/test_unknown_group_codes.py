@@ -144,7 +144,7 @@ def test_mutating_the_single_copy_changes_both_destinations(
 
     Это и есть доказательство, что копия одна. До сведения такая мутация была невыразима: пришлось
     бы править два места, и «красный» доказывал бы расхождение копий, а не работу проверки
-    (конституция 1.7.0, принцип X).
+    (конституция 1.6.0, принцип X).
     """
     from src.capture import model
     from src.capture.publisher import meta_payload
@@ -180,5 +180,11 @@ def test_the_two_destinations_still_use_their_own_field_names() -> None:
     from tests.contract.test_publish_payload import meta_for
 
     meta = replace(meta_for("detail"), unknown_group_codes=_SHUFFLED)
-    assert "unknown_group_codes" in _meta_to_json(meta)
-    assert "unresolved_group_codes" in meta_payload(meta)["source_diagnostics"]
+    local = _meta_to_json(meta)
+    service = meta_payload(meta)["source_diagnostics"]
+    assert "unknown_group_codes" in local
+    assert "unresolved_group_codes" in service
+    # Строго в ОБЕ стороны: утверждение о присутствии не покраснело бы, начни мы слать оба имени
+    # сразу — а это уже третий контракт, о котором никто не договаривался (найдено гейтом `review`).
+    assert "unresolved_group_codes" not in local
+    assert "unknown_group_codes" not in service
