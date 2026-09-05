@@ -37,9 +37,8 @@ TABLES_WITH_ADMDELETED: frozenset[str] = frozenset(
 
 def production_queries() -> dict[str, str]:
     """Тексты продуктивных запросов блоков `#таб` — то, что реально уходит в БД."""
-    from src.db.cutoff import as_of_clause
     from src.extract.sources.balances_src import build_balances_sql
-    from src.extract.sources.plan_balances_src import _B9B, build_b9a_sql
+    from src.extract.sources.plan_balances_src import build_b9a_sql, build_b9b_sql
 
     return {
         "B6/itogi": build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi"),
@@ -47,7 +46,10 @@ def production_queries() -> dict[str, str]:
         "B6/docs": build_balances_sql(AS_OF, placement_from_docs=True, request_source="itogi"),
         "B9a/reg": build_b9a_sql(AS_OF, from_docs=False),
         "B9a/docs": build_b9a_sql(AS_OF, from_docs=True),
-        "B9b": _B9B.format(cut_b9b=as_of_clause(AS_OF, "pl")),
+        # Через сборщик, а не `.format()` по месту: текст B9b собирается из константы плюс
+        # литерал границы «нулевой даты» (задача П1), и вторая редакция сборки разошлась бы с
+        # продуктивной молча — этот тест перестал бы проверять то, что уходит в БД.
+        "B9b": build_b9b_sql(AS_OF),
     }
 
 

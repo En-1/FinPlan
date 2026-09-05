@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 import pytest
 
+from src.capture import publisher as publisher_module
 from src.capture.publisher import (
     CapturePublisher,
     PublishError,
@@ -279,3 +280,138 @@ def test_persistent_401_reports_authorisation_not_an_unknown_outcome() -> None:
     assert "Регистр не изменён" in message
     assert "НЕИЗВЕСТЕН" not in message
     assert len(calls) == settings.attempts, "перелогин не должен уходить в бесконечный цикл"
+
+
+# --- Задача П1, долг T081: разбор JSON-ответа существует в ОДНОЙ копии ------------------------------
+#
+# До П1 копий было три: `_authorize`, `_interpret`, `read_rows`. Различались они только классом
+# ошибки и текстом сообщения, и мутации закрывали их ПО ОДНОЙ — то есть каждая мутация была
+# асимметричной и краснела по построению (конституция 1.7.0, принцип X). Сводить копии здесь
+# законно именно потому, что независимого пересчёта не было: три копии не сверяли друг друга.
+#
+# Что обязано сохраниться после сведения — РАЗЛИЧИЕ ИСХОДОВ. Успешный код с не-JSON телом означает,
+# что версия МОГЛА быть создана (так отвечает промежуточный прокси, а не сервис), и это
+# `PublishUnknownOutcomeError`; вход и чтение — обычный отказ. Слить и это было бы дефектом громче
+# дублирования: повтор публикации при неизвестном исходе даёт вторую версию.
+
+def _publisher_with(handler: Any) -> CapturePublisher:
+    settings = PublisherSettings(
+        base_url="https://service.invalid", user="кто-то", password="y" * 8, backoff_seconds=0.0
+    )
+    client = httpx.Client(
+        base_url=settings.base_url, transport=httpx.MockTransport(handler), timeout=5.0
+    )
+    return CapturePublisher(settings, client=client)
+
+
+def _ok_handler(request: httpx.Request) -> httpx.Response:
+    if request.url.path.endswith("/login"):
+        return httpx.Response(200, json={"access_token": "t"})
+    if "rows" in request.url.path:
+        return httpx.Response(200, json={"items": []})
+    return httpx.Response(201, json={"capture_id": 1, "status": "ready"})
+
+
+def test_all_three_call_sites_go_through_one_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Все три пути разбора идут через ОДНУ копию — доказано перечнем её вызовов.
+
+    До сведения такого утверждения нельзя было сформулировать вовсе: копий было три, и «прошли
+    через общую» было бы неправдой по построению.
+    """
+    from tests.contract.test_publish_payload import meta_for, summary_row
+    from tests.support.mutations import apply_symmetric
+
+    original = publisher_module._json_body
+    seen: list[str] = []
+
+    def recording(
+        response: httpx.Response, *, what: str, error: type[PublishError] = PublishError
+    ) -> Any:
+        seen.append(what)
+        return original(response, what=what, error=error)
+
+    apply_symmetric(monkeypatch, "capture-json-body", original, recording)
+
+    with _publisher_with(_ok_handler) as publisher:
+        publisher.publish(meta_for("summary"), [summary_row()])
+        publisher.read_rows(42)
+
+    assert seen[0] == "вход в сервис", "вход разбирает тело не через общую копию"
+    assert any(what.startswith("сервис ответил HTTP 201") for what in seen), (
+        "ответ на публикацию разбирает тело не через общую копию"
+    )
+    assert any(what.startswith("чтение строк версии 42") for what in seen), (
+        "чтение строк разбирает тело не через общую копию"
+    )
+
+
+@pytest.mark.parametrize(
+    ("path_name", "handler_text"),
+    [("вход в сервис", "login"), ("чтение строк версии 42", "rows")],
+)
+def test_mutating_the_single_copy_reddens_every_path(
+    monkeypatch: pytest.MonkeyPatch, path_name: str, handler_text: str
+) -> None:
+    """M-П1-10: мутация ЕДИНСТВЕННОЙ копии краснит каждый путь.
+
+    Мутация вносится ЧЕРЕЗ реестр (`capture-json-body`): так «копия не изменилась» ловится
+    оснасткой, а не выясняется по зелёному прогону. Копия здесь — значение (функция), поэтому
+    подстановка заменяет её целиком; род копии добавлен задачей П1.
+    """
+    from tests.contract.test_publish_payload import meta_for, summary_row
+    from tests.support.mutations import apply_symmetric
+
+    def broken(
+        response: httpx.Response, *, what: str, error: type[PublishError] = PublishError
+    ) -> Any:
+        raise error(f"{what}: подменённый разбор JSON")
+
+    apply_symmetric(monkeypatch, "capture-json-body", publisher_module._json_body, broken)
+
+    with _publisher_with(_ok_handler) as publisher:
+        with pytest.raises(PublishError, match="подменённый разбор JSON"):
+            if handler_text == "login":
+                publisher.publish(meta_for("summary"), [summary_row()])
+            else:
+                publisher._token = "t"  # вход уже выполнен: предмет проверки — путь чтения
+                publisher.read_rows(42)
+
+
+def test_the_unknown_outcome_survives_the_deduplication() -> None:
+    """Различие «отказ» и «исход неизвестен» сохранено: сведение копий его не съело.
+
+    Слить исходы было бы дефектом громче дублирования: повтор публикации при неизвестном исходе
+    создаёт вторую версию, а серверная идемпотентность спасает только при известном ключе.
+    """
+    from tests.contract.test_publish_payload import meta_for, summary_row
+
+    settings = PublisherSettings(
+        base_url="https://service.invalid", user="кто-то", password="y" * 8, backoff_seconds=0.0
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/login"):
+            return httpx.Response(200, json={"access_token": "t"})
+        return httpx.Response(201, text="<html>прокси проглотил ответ</html>")
+
+    client = httpx.Client(
+        base_url=settings.base_url, transport=httpx.MockTransport(handler), timeout=5.0
+    )
+    with CapturePublisher(settings, client=client) as publisher:
+        with pytest.raises(PublishUnknownOutcomeError, match="не разбирается как JSON"):
+            publisher.publish(meta_for("summary"), [summary_row()])
+
+
+def test_the_diagnostics_path_deliberately_keeps_its_own_parse() -> None:
+    """`_diagnostics` не использует общую копию — и это не забытая четвёртая копия.
+
+    Контракт другой: диагностика отказа вызывается уже внутри обработки ошибки и падать сама не
+    вправе — исключение отсюда затёрло бы исходную причину своим стеком. Поэтому неразбираемое тело
+    здесь не ошибка, а ответ `("unparseable", …)`. Утверждение записано тестом, чтобы «почему
+    иначе» не приходилось выяснять на ревью заново.
+    """
+    code, message, body = publisher_module._diagnostics(
+        httpx.Response(422, text="<html>не json</html>")
+    )
+    assert (code, body) == ("unparseable", {})
+    assert "не json" in message

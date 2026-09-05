@@ -26,6 +26,7 @@ from src.config.resolved_params import (
     PLAN_TYPE_EXCLUDED_RECUT,
     PROP_PLAN_DATE_MARK,
 )
+from src.config.onec_conventions import min_real_date_sql
 from src.db.connection import fetch_all
 from src.db.cutoff import as_of_clause
 from src.models.run_metadata import PeriodParams
@@ -34,10 +35,22 @@ from src.models.tab_row import SourceKind, TabRow
 logger = logging.getLogger("finplan")
 
 # Общие CTE: #ФаактДатаПлан (fdp) и средняя масса по размеру (ri). Параметры: @Дата1, @СвойствоДМ.
+#
+# `CASE WHEN tp.ЗначениеОснования_T >= {min_real_date}` — та же граница «нулевой даты» 1С, что и в
+# правиле `period` захвата (`src/config/onec_conventions.py`). До задачи П1 её в SQL не было вовсе:
+# заглушка `1753-01-01` давала формально валидный `period_field`, и `COALESCE` блока B1 брал ЕГО,
+# то есть третий уровень правила (период из плана) не срабатывал никогда — не потому что не нужен, а
+# потому что мусор занимал его место. Сегодня таких строк 46, и до блоков они не доходят: их
+# отсекает окно `pl0.Дата > @Дата1 − 2 мес` (все такие планы старше 2023-08-01). Защита была
+# случайной — окно, а не проверка даты; сдвиг окна вернул бы дефект молча.
+#
+# ЭТОТ ЖЕ текст живёт второй копией в `plan_balances_src._FDP` (единица `period-plan-date-attribute`
+# реестра `tests/support/mutations.py`) — правка обязана ложиться в обе.
 _CTE = """
 WITH fdp AS (
     SELECT dr.ДокументОснование AS plan_ref,
-           CAST(DATEADD(month, DATEDIFF(month, 0, tp.ЗначениеОснования_T), 0) AS date) AS period_field
+           CASE WHEN tp.ЗначениеОснования_T >= {min_real_date}
+                THEN CAST(DATEADD(month, DATEDIFF(month, 0, tp.ЗначениеОснования_T), 0) AS date) END AS period_field
     FROM bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов_ДополнительныеРеквизиты] tp
     JOIN bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов] dr ON dr.Ссылка = tp.Ссылка
     JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl0 ON pl0.Ссылка = dr.ДокументОснование
@@ -86,7 +99,12 @@ SELECT
     z.Авторезервирование AS auto_reservation,
     pt.Заявка AS request_ref,
     pt.Номенклатура AS nomenclature_ref,
-    COALESCE(fdp.period_field, CAST(DATEADD(month, DATEDIFF(month, 0, pl.ДатаОкончанияОтгрузки), 0) AS date)) AS period,
+    -- Третий уровень правила `period` (контракт §4.1): период из плана, когда своего нет.
+    -- Вторая запись того же правила — `src/capture/grains.py::resolve_period`; граница
+    -- «нулевой даты» у обеих одна (`src/config/onec_conventions.py`).
+    COALESCE(fdp.period_field,
+             CASE WHEN pl.ДатаОкончанияОтгрузки >= {min_real_date}
+                  THEN CAST(DATEADD(month, DATEDIFF(month, 0, pl.ДатаОкончанияОтгрузки), 0) AS date) END) AS period,
     pt.Ссылка AS plan_ref,
     z.КонтрагентСклад AS cw_ref,
     z.ДатаАктуальности AS actuality_date
@@ -145,8 +163,11 @@ def _to_tab(row: pyodbc.Row, source: SourceKind) -> TabRow:
 def _sql(select: str, as_of: datetime | None, tail: str = "") -> str:
     """Собрать запрос блока с отсечкой согласованности (as_of=None → без отсечки, политика latest)."""
     return (
-        _CTE.format(cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"))
-        + select
+        _CTE.format(
+            cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
+            min_real_date=min_real_date_sql(),
+        )
+        + select.format(min_real_date=min_real_date_sql())
         + _FROM_WHERE.format(
             cut_main=as_of_clause(as_of, "pt", "pl"), cut_z=as_of_clause(as_of, "z")
         )

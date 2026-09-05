@@ -13,7 +13,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
+
+import pytest
 
 from src.capture.analytic_groups import unresolved_group_codes
 from src.capture.model import CAPTURE_SOURCES
@@ -95,3 +98,87 @@ def test_empty_code_is_not_an_unresolved_code() -> None:
     # утверждала обратное и тем закрепляла поведение, отменённое решением владельца.
     rows = [summary_row(analytic_group_code="", analytic_group_name="", qty_pcs=Decimal("1.000"))]
     assert "INV-10" in [v.code for v in check_rows(rows, "summary")]
+
+
+# --- Задача П1, долг W23: порядок ключей существует в ОДНОЙ копии -----------------------------------
+#
+# До П1 `dict(sorted(...))` стоял дословно дважды: в `store.meta_json` и в `publisher.meta_payload`
+# (там под именем `unresolved_group_codes`). Решение «отдельный тест не нужен, порядок очевиден»
+# принималось, глядя ТОЛЬКО на первую копию, — то есть было верным ровно про половину кода.
+#
+# Почему это не косметика. Карта уезжает в две разные стороны — в файл прогона и в сервис, — и
+# сравнение «что записали» с «что отправили» возможно только при детерминированном порядке. Двум
+# копиям достаточно разойтись однажды, чтобы `meta.json` и тело публикации перестали описывать одну
+# версию, а отпечаток этого не поймает: он считается не по этой карте.
+
+_SHUFFLED = {"00099": "missing", "00001": "inactive", "00050": "missing"}
+
+
+def test_the_key_order_is_declared_once() -> None:
+    """Копия ОДНА, и реестр фиксирует это данными."""
+    from src.capture import model
+    from tests.support.mutations import LOGIC_COPIES
+
+    assert LOGIC_COPIES["capture-key-order"] == ((model, "sorted_group_codes"),)
+
+
+def test_both_destinations_get_the_same_deterministic_order() -> None:
+    """`meta.json` и тело публикации выдают ОДИН порядок ключей — по возрастанию кода."""
+    from src.capture.publisher import meta_payload
+    from src.capture.store import _meta_to_json
+    from tests.contract.test_publish_payload import meta_for
+
+    meta = replace(meta_for("detail"), unknown_group_codes=_SHUFFLED)
+    expected = ["00001", "00050", "00099"]
+
+    local = _meta_to_json(meta)
+    assert list(local["unknown_group_codes"]) == expected
+    payload = meta_payload(meta)
+    assert list(payload["source_diagnostics"]["unresolved_group_codes"]) == expected
+
+
+def test_mutating_the_single_copy_changes_both_destinations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-П1-11: одна подмена меняет ОБА направления сразу.
+
+    Это и есть доказательство, что копия одна. До сведения такая мутация была невыразима: пришлось
+    бы править два места, и «красный» доказывал бы расхождение копий, а не работу проверки
+    (конституция 1.7.0, принцип X).
+    """
+    from src.capture import model
+    from src.capture.publisher import meta_payload
+    from src.capture.store import _meta_to_json
+    from tests.contract.test_publish_payload import meta_for
+    from tests.support.mutations import apply_symmetric
+
+    def reversed_order(codes: dict[str, str]) -> dict[str, str]:
+        return dict(sorted(codes.items(), reverse=True))
+
+    apply_symmetric(
+        monkeypatch, "capture-key-order", model.sorted_group_codes, reversed_order
+    )
+
+    meta = replace(meta_for("detail"), unknown_group_codes=_SHUFFLED)
+    mutated = ["00099", "00050", "00001"]
+    assert list(_meta_to_json(meta)["unknown_group_codes"]) == mutated, (
+        "`meta.json` не прошёл через общую копию — она не общая"
+    )
+    assert list(
+        meta_payload(meta)["source_diagnostics"]["unresolved_group_codes"]
+    ) == mutated, "тело публикации не прошло через общую копию — она не общая"
+
+
+def test_the_two_destinations_still_use_their_own_field_names() -> None:
+    """Сведение логики не свело НАЗВАНИЯ полей: `unknown_group_codes` против `unresolved_…`.
+
+    Имена задают два разных контракта — локального файла и сервиса, — и совпадать не обязаны.
+    Утверждение записано затем, чтобы «привести к одному» не выглядело безобидным упрощением.
+    """
+    from src.capture.publisher import meta_payload
+    from src.capture.store import _meta_to_json
+    from tests.contract.test_publish_payload import meta_for
+
+    meta = replace(meta_for("detail"), unknown_group_codes=_SHUFFLED)
+    assert "unknown_group_codes" in _meta_to_json(meta)
+    assert "unresolved_group_codes" in meta_payload(meta)["source_diagnostics"]

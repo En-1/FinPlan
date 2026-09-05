@@ -56,6 +56,7 @@ from src.config.resolved_params import (
     PLAN_TYPE_WAREHOUSE_14,
     PROP_PLAN_DATE_MARK,
 )
+from src.config.onec_conventions import min_real_date_sql
 from src.db.connection import fetch_all
 from src.db.cutoff import as_of_clause, cutoff_as_of
 from src.models.run_metadata import PeriodParams
@@ -67,9 +68,18 @@ _SENTINEL = "3999-11-01"
 
 
 # Общая CTE периода (#ФаактДатаПлан) — одинакова для обоих вариантов B9a.
+#
+# `CASE WHEN tp.ЗначениеОснования_T >= {min_real_date}` — граница «нулевой даты» 1С
+# (`src/config/onec_conventions.py`), та же, что у правила `period` захвата. До задачи П1 в SQL её не
+# было: заглушка `1753-01-01` давала формально валидный `period_field` (46 строк по свойству «дата
+# плана», замер 2026-09-05), и до блоков они не доходили только из-за окна `pl0.Дата > @Дата1 − 2 мес`.
+#
+# Текст СОВПАДАЕТ с `fact_plan._CTE` дословно — это единица `period-plan-date-attribute` реестра
+# копий (`tests/support/mutations.py`), и правка обязана ложиться в обе копии сразу.
 _FDP = """fdp AS (
     SELECT dr.ДокументОснование AS plan_ref,
-           CAST(DATEADD(month, DATEDIFF(month, 0, tp.ЗначениеОснования_T), 0) AS date) AS period_field
+           CASE WHEN tp.ЗначениеОснования_T >= {min_real_date}
+                THEN CAST(DATEADD(month, DATEDIFF(month, 0, tp.ЗначениеОснования_T), 0) AS date) END AS period_field
     FROM bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов_ДополнительныеРеквизиты] tp
     JOIN bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов] dr ON dr.Ссылка = tp.Ссылка
     JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl0 ON pl0.Ссылка = dr.ДокументОснование
@@ -193,7 +203,10 @@ SELECT
     CAST(op.КоличествоШтКПоступлению AS numeric(38,3)) AS qty_pcs,
     CAST(op.КоличествоШтКПоступлению * nom.СредняяМасса AS numeric(38,3)) AS qty_mass,
     op.Номенклатура AS nomenclature_ref,
-    CAST(DATEADD(month, DATEDIFF(month, 0, pl.ДатаОкончанияОтгрузки), 0) AS date) AS period
+    -- Период B9b целиком из плана — это тот же третий уровень правила `period`, что и в
+    -- `fact_plan._B1_SELECT` и в `grains.resolve_period`. Граница «нулевой даты» у всех одна.
+    CASE WHEN pl.ДатаОкончанияОтгрузки >= {min_real_date}
+         THEN CAST(DATEADD(month, DATEDIFF(month, 0, pl.ДатаОкончанияОтгрузки), 0) AS date) END AS period
 FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиПланов.Итоги] op
 JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = op.План
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = op.Номенклатура
@@ -212,18 +225,33 @@ def build_b9a_sql(as_of: datetime | None, *, from_docs: bool) -> str:
     placement_cut = cutoff_as_of(TABLE_PLACEMENT_TURNOVERS, as_of)
     if from_docs:
         return _B9A_DOCS.format(
+            min_real_date=min_real_date_sql(),
             cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
             cut_plc=as_of_clause(as_of, "pt", "pl"),
             cut_sob=as_of_clause(placement_cut, ""),
             cut_z=as_of_clause(as_of, "z"),
         )
     return _B9A_REG.format(
+        min_real_date=min_real_date_sql(),
         cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
         # Отсечка регистра — ВНУТРИ свёртки, отсечка шапки плана — во внешнем `WHERE`: одна строка
         # `cut_reg` на оба места сложила бы условия двух разных таблиц в один плейсхолдер.
         cut_rzm=as_of_clause(placement_cut, ""),
         cut_pl=as_of_clause(as_of, "pl"),
         cut_z=as_of_clause(as_of, "z"),
+    )
+
+
+def build_b9b_sql(as_of: datetime | None) -> str:
+    """Собрать SQL блока B9b под отсечку.
+
+    Вынесено задачей П1 по той же причине, что и `build_b9a_sql`: текст обязан быть доступен тесту
+    отдельно от исполнения запроса. Иначе выражение периода — вторая запись правила `period` — было
+    бы проверяемо только прогоном к живой БД, то есть не проверяемо в наборе кода вовсе.
+    """
+    return _B9B.format(
+        min_real_date=min_real_date_sql(),
+        cut_b9b=as_of_clause(as_of, "pl"),
     )
 
 
@@ -269,7 +297,7 @@ def fetch_plan_balances(
             cw_channel_ref=r.cw_ref, cw_field3_ref=r.cw_ref, actuality_date=r.actuality_date,
         ))
 
-    b9b = fetch_all(conn, _B9B.format(cut_b9b=as_of_clause(as_of, "pl")), (
+    b9b = fetch_all(conn, build_b9b_sql(as_of), (
         _SENTINEL, period.today, PLAN_TYPE_WAREHOUSE_14, ANALYTIC_GROUP_CHAINS,
         ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT, ANALYTIC_GROUP_SILVER_CHAINS,
     ))

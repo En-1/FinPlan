@@ -62,6 +62,7 @@ from tenacity import (
 
 from src.capture.fingerprint import _FIELDS, normalize
 from src.capture.grains import sort_canonically
+from src.capture import model
 from src.capture.model import EMPTY_GROUP_CODE, CaptureMeta, CaptureRow, Grain
 from src.config.settings import PublisherSettings
 from src.models.errors import FinplanRunError
@@ -200,7 +201,7 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
             "as_of_source": meta.as_of_source,
             # Наша сторона проверки кодов: сервис вернёт свой список незнакомых, но наш снят на
             # момент захвата и против нашего зеркала, и эти два списка могут не совпасть.
-            "unresolved_group_codes": dict(sorted(meta.unknown_group_codes.items())),
+            "unresolved_group_codes": model.sorted_group_codes(meta.unknown_group_codes),
             "empty_group_rows": meta.empty_group_rows,
             "period_from_plan_rows": meta.period_from_plan_rows,
             "unresolved_period_rows": meta.unresolved_period_rows,
@@ -238,8 +239,38 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
     }
 
 
+def _json_body(
+    response: httpx.Response, *, what: str, error: type[PublishError] = PublishError
+) -> Any:
+    """Тело ответа как JSON. **Единственная копия** этого разбора (задача П1, долг T081).
+
+    До П1 копий было ТРИ — `_authorize`, `_interpret`, `read_rows` — и различались они только тем,
+    что писали в сообщение и какой класс ошибки поднимали. Мутации закрывали их по одной: правка,
+    внесённая в одну копию, краснела по построению и ничего не доказывала (конституция 1.6.0,
+    принцип X). Свести их в одну — законно именно потому, что независимого пересчёта здесь не было:
+    три копии не сверяли друг друга, они просто повторялись.
+
+    `error` — параметр, а не ветвление внутри: разница между «отказ» и «исход неизвестен» реальна и
+    обязана остаться. Успешный код с не-JSON телом означает, что версия МОГЛА быть создана
+    (так отвечает промежуточный прокси, а не сервис), и повторять публикацию слепо нельзя.
+    """
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise error(
+            f"{what}: тело ответа не разбирается как JSON ({exc}); "
+            f"первые 200 байт: {response.text[:200]!r}"
+        ) from exc
+
+
 def _diagnostics(response: httpx.Response) -> tuple[str, str, dict[str, Any]]:
-    """Ответ об отказе → (код ошибки, сообщение, тело). Форма: `{"detail": {"error", "message"}}`."""
+    """Ответ об отказе → (код ошибки, сообщение, тело). Форма: `{"detail": {"error", "message"}}`.
+
+    `_json_body` здесь СОЗНАТЕЛЬНО не используется, и это не забытая четвёртая копия. Контракт
+    другой: диагностика отказа не имеет права падать сама — она вызывается уже внутри обработки
+    ошибки, и исключение отсюда затёрло бы исходную причину своим стеком. Поэтому неразбираемое
+    тело здесь не ошибка, а ответ `("unparseable", <первые 500 байт>, {})`.
+    """
     try:
         body = response.json()
     except ValueError:
@@ -307,13 +338,7 @@ class CapturePublisher:
                 raise PublishError(
                     f"вход в сервис не выполнен (HTTP {response.status_code}, {code}): {message}"
                 )
-            try:
-                token = response.json().get("access_token")
-            except ValueError as exc:
-                raise PublishError(
-                    f"вход в сервис: тело ответа не разбирается как JSON ({exc}); первые 200 байт: "
-                    f"{response.text[:200]!r}"
-                ) from exc
+            token = _json_body(response, what="вход в сервис").get("access_token")
             if not token:
                 raise PublishError("сервис не вернул access_token — публиковать нечем")
             self._token = str(token)
@@ -394,15 +419,13 @@ class CapturePublisher:
 
     def _interpret(self, response: httpx.Response, meta: CaptureMeta) -> PublishResult:
         if response.status_code in (200, 201):
-            try:
-                body = response.json()
-            except ValueError as exc:
-                # Успешный код с не-JSON телом: так отвечает промежуточный прокси, а не сервис. Версия
-                # могла быть создана, поэтому исход неизвестен.
-                raise PublishUnknownOutcomeError(
-                    f"сервис ответил HTTP {response.status_code}, но тело не разбирается как JSON "
-                    f"({exc}); первые 200 байт: {response.text[:200]!r}"
-                ) from exc
+            # Успешный код с не-JSON телом: так отвечает промежуточный прокси, а не сервис. Версия
+            # могла быть создана, поэтому исход НЕИЗВЕСТЕН, а не «отказ».
+            body = _json_body(
+                response,
+                what=f"сервис ответил HTTP {response.status_code}, но",
+                error=PublishUnknownOutcomeError,
+            )
             capture_id = body.get("capture_id")
             if capture_id is None:
                 raise PublishError(
@@ -488,13 +511,7 @@ class CapturePublisher:
                     f"чтение строк версии {capture_id} не удалось: HTTP {response.status_code} "
                     f"{response.text[:200]!r}"
                 )
-            try:
-                body = response.json()
-            except ValueError as exc:
-                raise PublishError(
-                    f"чтение строк версии {capture_id}: тело ответа не разбирается как JSON ({exc}); "
-                    f"первые 200 байт: {response.text[:200]!r}"
-                ) from exc
+            body = _json_body(response, what=f"чтение строк версии {capture_id}")
             page = body.get("items") or []
             collected.extend(page)
             if len(page) < page_size:

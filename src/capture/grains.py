@@ -37,6 +37,7 @@ from src.capture.model import (
     Grain,
     as_ref,
 )
+from src.config import onec_conventions
 from src.config.resolved_params import CONTRACT_TYPE_WITH_TOLLER
 from src.models.tab_row import TabRow
 from src.transform.aggregate import as_date, month_start
@@ -46,26 +47,18 @@ from src.transform.launch import compute_birom
 
 logger = logging.getLogger("finplan")
 
-#: Год, ниже которого дата 1С — не дата, а её отсутствие.
+#: Граница «нулевой даты» 1С живёт в ОДНОМ месте на два языка — `src/config/onec_conventions.py`.
 #:
-#: 1С пишет в незаполненный реквизит «нулевую» дату, а не `NULL`. Для правила `period` это
-#: принципиально: `НачалоМесяца(0001-01-01)` даёт формально валидный `date`, который прошёл бы и
-#: `NOT NULL` регистра, и INV-9, и осел бы в сводной фантомным периодом «январь 1 года». Хуже того, он
-#: **перекрыл бы** переход к следующему уровню правила — строка навсегда осталась бы с мусорной датой
-#: вместо периода из плана. Замер контракта §4.1: нулевая дата у 2 заявок из 66 264 — мало, но это
-#: молча неверное число, а не отказ (найдено гейтом `verifier`).
-#:
-#: **Граница, а не перечень значений** (контракт §4.1, уточнено 2026-08-19). Прежняя редакция контракта
-#: знала только `0001-01-01`; замер T106 дал `1753-01-01` — минимум `datetime` MS SQL, — и следующая
-#: заглушка может оказаться `1899-12-31`. Перечень пришлось бы дописывать после каждой новой находки,
-#: то есть узнавать о ней уже из неверного числа в отчёте; год вне разумного диапазона ловит весь класс.
-_MIN_REAL_YEAR = 1900
+#: Здесь она НЕ связывается импортом имени (`from ... import MIN_REAL_YEAR`), а читается по имени
+#: модуля. Разница принципиальная: связанное имя стало бы второй копией значения, и симметричная
+#: мутация границы перестала бы затрагивать Python-правило и текст SQL одновременно — то есть
+#: краснела бы по построению и гейтом быть перестала (конституция 1.6.0, принцип X; задача П1).
 
 
 def is_real_date(value: date | datetime | None) -> bool:
     """Значение — настоящая дата, а не «нулевая» заглушка 1С."""
     as_day = as_date(value)
-    return as_day is not None and as_day.year >= _MIN_REAL_YEAR
+    return as_day is not None and as_day.year >= onec_conventions.MIN_REAL_YEAR
 
 
 def real_month_start(value: date | datetime | None) -> date | None:

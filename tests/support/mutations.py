@@ -34,24 +34,33 @@ from __future__ import annotations
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from src.config import resolved_params
-from src.extract.sources import balances_src, plan_balances_src, requests_src
+from src.capture import model, publisher
+from src.config import onec_conventions, resolved_params
+from src.extract.sources import balances_src, fact_plan, plan_balances_src, requests_src
 from src.reconcile import balance_terms
 
 if TYPE_CHECKING:  # pragma: no cover — только для аннотаций
     import pytest
 
 
-#: Что вообще может быть копией логики: текст SQL (`str`) или ЗНАЧЕНИЕ связываемого параметра
-#: (`bytes`).
-#:
-#: Прежняя редакция знала только `str`, и `apply_symmetric` падал `TypeError` на `bytes`-копии
-#: (`bytes.replace(str, str)`). Следствие было не косметическим: значение, подставляемое в
-#: `СерияНоменклатуры = ?`, живёт в двух копиях (`balances_src._EMPTY_SERIES`,
-#: `balance_terms._EMPTY_SERIES`), его симметричная подмена меняет публикуемые числа
-#: (+1 825 шт / +1 528 строк, замер `formula-verifier` 2026-09-01) — и ВЫРАЗИТЬ такую мутацию было
-#: нечем. Дыру в гейте нечем было покрыть тестом: механизм FR-015 её не поддерживал.
-_Text = str | bytes
+# Что вообще может быть копией логики. Два рода, и разница только в том, ЧЕМ вносится подстановка:
+#
+# * **текст** (`str` / `bytes`) — подстановка подстрокой: `old → new` внутри текста;
+# * **значение** (любой другой тип) — замена ЦЕЛИКОМ: копия равна `old`, становится `new`.
+#
+# Прежняя редакция знала только `str`, и `apply_symmetric` падал `TypeError` на `bytes`-копии
+# (`bytes.replace(str, str)`). Следствие было не косметическим: значение, подставляемое в
+# `СерияНоменклатуры = ?`, живёт в двух копиях (`balances_src._EMPTY_SERIES`,
+# `balance_terms._EMPTY_SERIES`), его симметричная подмена меняет публикуемые числа
+# (+1 825 шт / +1 528 строк, замер `formula-verifier` 2026-09-01) — и ВЫРАЗИТЬ такую мутацию было
+# нечем. Дыру в гейте нечем было покрыть тестом: механизм FR-015 её не поддерживал.
+#
+# Род «значение» добавлен задачей П1 по той же причине и с тем же следствием. Граница «нулевой
+# даты» 1С (`src/config/onec_conventions.MIN_REAL_YEAR`) — `int`, и подстановкой подстроки её не
+# тронуть. При этом она — ЕДИНСТВЕННАЯ копия правила, общая Python-правилу `period` и тексту SQL:
+# её подмена обязана краснить обе записи правила сразу. Пока такой род копии был невыразим,
+# симметричная мутация границы не существовала, а «покрытие» правила `period` держалось на тесте,
+# который проверял только Python-путь — тот самый, что в проде почти не исполняется.
 
 
 #: Реестр копий одной логики: имя единицы → список `(модуль, имя атрибута с текстом SQL)`.
@@ -152,6 +161,78 @@ LOGIC_COPIES: dict[str, tuple[tuple[ModuleType, str], ...]] = {
     "b9a-plan-type-param": (
         (resolved_params, "PLAN_TYPE_WAREHOUSE_14"),
     ),
+    # --- Задача П1, предмет 1: долг симметрии правила `period` и оснастки захвата ---------------
+    #
+    # Граница «нулевой даты» 1С. **Копия ОДНА, и это условие, а не наблюдение**: значение читается
+    # по имени модуля из Python-правила (`grains.is_real_date`) и подставляется в текст SQL при
+    # сборке запроса (`min_real_date_sql()`). Поэтому одна подмена меняет ОБЕ записи правила — то,
+    # чего до П1 не существовало вовсе: в SQL границы не было, и «покрытие» правила `period`
+    # держалось на тесте Python-пути, который для `ФактПлан`/`ОстатокПланов` в проде почти не
+    # исполняется (T095 #1).
+    #
+    # Копия — **значение** (`int`), не текст: подстановкой подстроки её не тронуть. Ради этого рода
+    # копии механизм расширен (см. `_substitute`).
+    "zero-date-boundary": (
+        (onec_conventions, "MIN_REAL_YEAR"),
+    ),
+    # CTE `fdp` (#ФаактДатаПлан) — выражение периода из доп.реквизита плана. **ЧЕТЫРЕ копии**, и ни
+    # одна не лишняя: текст физически существует как `fact_plan._CTE` и `plan_balances_src._FDP`
+    # (два модуля пишут его дословно одинаково) и ВНУТРИ собранных запросов `_B9A_REG` / `_B9A_DOCS`
+    # — конкатенация выполняется на импорте, поэтому подстановка только в `_FDP` оставила бы
+    # исполняемые запросы B9a чистыми, и мутация вышла бы асимметричной (тот же довод, что у
+    # `b9a-placement-netto`).
+    "period-plan-date-attribute": (
+        (fact_plan, "_CTE"),
+        (plan_balances_src, "_FDP"),
+        (plan_balances_src, "_B9A_REG"),
+        (plan_balances_src, "_B9A_DOCS"),
+    ),
+    # Третий уровень правила `period` — «период из `План.ДатаОкончанияОтгрузки`», записанный в SQL.
+    #
+    # **Копий текста две** (`fact_plan._B1_SELECT` — уровень 3 блока B1 внутри `COALESCE`;
+    # `plan_balances_src._B9B` — период B9b целиком). Третья запись того же правила — Python
+    # (`grains.resolve_period`), и подстановкой текста она недостижима: это код, а не строка.
+    # Поэтому равенство трёх записей держится не этой единицей, а двумя другими проверками, и это
+    # ОБЪЯВЛЕННЫЙ предел, а не умолчание:
+    #   * общая граница нулевой даты — единица `zero-date-boundary` выше (одна копия на оба языка);
+    #   * равенство семантики на живых данных — `tests/integration/test_zero_date_in_sql.py`
+    #     (исполняет оба выражения на известных строках-заглушках и требует `NULL`).
+    "period-third-level-sql": (
+        (fact_plan, "_B1_SELECT"),
+        (plan_balances_src, "_B9B"),
+    ),
+    # T081. Разбор JSON-ответа сервиса захвата. **Копия ОДНА** — и это результат задачи П1: до неё
+    # копий было ТРИ (`_authorize`, `_interpret`, `read_rows`), различались они только классом
+    # ошибки и текстом сообщения, и мутации закрывали их по одной. Три копии одной обработки — это
+    # не независимый пересчёт и не инвариант, поэтому они сведены в одну, а не объявлены единицей с
+    # тремя копиями: инвариант от сведения не пострадал, потому что его тут и не было.
+    "capture-json-body": (
+        (publisher, "_json_body"),
+    ),
+    # W23. Детерминированный порядок ключей `unknown_group_codes`. **Копия ОДНА** — тоже результат
+    # П1: `dict(sorted(...))` жил в `store` и в `publisher` (там под именем
+    # `unresolved_group_codes`), и решение «тест не нужен» принималось, глядя только на первую копию.
+    "capture-key-order": (
+        (model, "sorted_group_codes"),
+    ),
+    # --- Задача П1, предмет 2: внешний текст собранных запросов B9a ------------------------------
+    #
+    # Единица отдельная от `*-join` намеренно: соединения — это условия, а здесь предмет шире —
+    # выражения `SELECT`, внешний `WHERE` и литералы в них. До П1 вся эта область не сверялась ни с
+    # чем (правило `G6` появилось только сейчас), и «копия одна» тут значит ровно то, что говорит:
+    # собранный запрос существует в одном экземпляре на вариант источника.
+    "b9a-reg-outer": (
+        (plan_balances_src, "_B9A_REG"),
+    ),
+    "b9a-docs-outer": (
+        (plan_balances_src, "_B9A_DOCS"),
+    ),
+    # ЗНАЧЕНИЕ свойства «дата плана», связываемое с `tp.СвойствоОснования = ?` в CTE `fdp`. До П1 не
+    # было объявлено НИ У ОДНОЙ ветки B9a: параметр живёт во внешнем тексте, а `bound_params` были
+    # только у членов. Подмена меняет `period` всего блока и текста не меняет вовсе.
+    "b9a-plan-date-property-param": (
+        (resolved_params, "PROP_PLAN_DATE_MARK"),
+    ),
     # Следующие фичи класса «нарушение гранулярности» добавляют свои единицы ЗДЕСЬ, не трогая
     # механизм ниже.
 }
@@ -178,7 +259,7 @@ def copies_of(unit: str) -> tuple[tuple[ModuleType, str], ...]:
         ) from None
 
 
-def _substitute(name: str, original: object, old: _Text, new: _Text) -> object:
+def _substitute(name: str, original: object, old: object, new: object) -> object:
     """Подставить `old → new` в одну копию, чем бы копия ни была: текстом SQL или значением.
 
     Копия логики — это не обязательно строка. Значение, которое связывается с `?`, — такая же
@@ -190,11 +271,18 @@ def _substitute(name: str, original: object, old: _Text, new: _Text) -> object:
     `TypeError` из середины оснастки читается как поломка теста, а не как дефект объявления.
     """
     if not isinstance(original, str | bytes):
-        raise MutationNotApplied(
-            f"{name}: копия имеет тип {type(original).__name__}, а подстановка определена только "
-            "для текста (`str`) и значения (`bytes`). Расширьте механизм осознанно — молча "
-            "пропустить копию нельзя: симметричная мутация стала бы частичной."
-        )
+        # Копия-ЗНАЧЕНИЕ: подстановки подстрокой у неё нет, заменяется целиком. Типы обязаны
+        # совпасть по той же причине, что и у текста: подмена `int` на `str` — это не мутация
+        # логики, а поломка теста, и различать их обязан механизм, а не читатель трассы.
+        if type(old) is not type(original) or type(new) is not type(original):
+            raise MutationNotApplied(
+                f"{name}: копия-значение имеет тип {type(original).__name__}, а подстановка задана "
+                f"как {type(old).__name__} → {type(new).__name__}. Это дефект объявления мутации: "
+                "типы обязаны совпасть, иначе замена не может произойти."
+            )
+        # Несовпадение с `old` — НЕ ошибка здесь: вызывающий отличает «не применилось» от «применилось»
+        # сравнением с исходным значением и сообщает об этом с перечнем копий (S2).
+        return new if original == old else original
     if not isinstance(old, type(original)) or not isinstance(new, type(original)):
         raise MutationNotApplied(
             f"{name}: копия имеет тип {type(original).__name__}, а подстановка задана как "
@@ -207,8 +295,8 @@ def _substitute(name: str, original: object, old: _Text, new: _Text) -> object:
 def apply_symmetric(
     monkeypatch: "pytest.MonkeyPatch",
     unit: str,
-    old: _Text | tuple[_Text, ...],
-    new: _Text | tuple[_Text, ...],
+    old: object,
+    new: object,
 ) -> tuple[tuple[ModuleType, str], ...]:
     """Внести подстановку `old → new` ОДИНАКОВО во все копии единицы `unit` (S1–S4).
 
@@ -231,8 +319,13 @@ def apply_symmetric(
     результат такого прогона ничего не доказывает.
     """
     targets = copies_of(unit)
-    olds = (old,) * len(targets) if isinstance(old, str | bytes) else old
-    news = (new,) * len(targets) if isinstance(new, str | bytes) else new
+    # ПОКОПИЙНАЯ подстановка задаётся `tuple`, всё остальное раздаётся на все копии. Прежняя
+    # редакция опознавала «одну подстановку на все копии» по `isinstance(old, str | bytes)` — и
+    # копия-значение любого другого типа (граница года — `int`) молча уезжала в ветку покопийной
+    # подстановки, где падала на `len(int)`. То есть род копии, ради которого механизм расширяли,
+    # был невыразим и после расширения `_substitute`.
+    olds = old if isinstance(old, tuple) else (old,) * len(targets)
+    news = new if isinstance(new, tuple) else (new,) * len(targets)
     if len(olds) != len(targets) or len(news) != len(targets):
         raise MutationNotApplied(
             f"{unit}: покопийная подстановка задана на {len(olds)}/{len(news)} копий, "

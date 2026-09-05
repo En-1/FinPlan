@@ -45,20 +45,25 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime
 
 import pytest
 
 from src.extract.sources import plan_balances_src
 from src.models.run_metadata import PeriodParams
+from src.reconcile import granularity_gate
 from src.reconcile.granularity_gate import (
     DECLARED_TERMS_B9A_DOCS,
     DECLARED_TERMS_B9A_REG,
+    OUTER_NOT_DECLARED,
     RUN_PARAM,
+    DeclaredQuery,
     DeclaredTerm,
     GranularityViolation,
     assert_granularity,
 )
+from src.reconcile.granularity_gate import _QUERY_SHAPES
 from tests.support.mutations import LOGIC_COPIES, apply_symmetric
 
 AS_OF = datetime(2026, 9, 4, 9, 1, 43)
@@ -68,9 +73,26 @@ def _sql(*, from_docs: bool = False, as_of: datetime | None = None) -> str:
     return plan_balances_src.build_b9a_sql(as_of, from_docs=from_docs)
 
 
+def _query(*, from_docs: bool = False) -> DeclaredQuery:
+    branch = "docs" if from_docs else "register"
+    return _QUERY_SHAPES[f"plan_balances_src (B9a ОстатокПланов)/{branch}"]
+
+
 def _gate(*, from_docs: bool = False, as_of: datetime | None = None) -> None:
+    """Прогон гейта РОВНО в той форме, в какой он идёт в проде.
+
+    `query=` передаётся всегда (задача П1): без него хелпер проверял бы меньше, чем
+    `assert_granularity_all_copies`, и мутация внешнего текста осталась бы зелёной в тесте, будучи
+    красной в проде. Расхождение теста с продуктивным вызовом — тот же класс, что и сам пробел
+    покрытия: «проверено» означало бы «проверено не то».
+    """
     terms = DECLARED_TERMS_B9A_DOCS if from_docs else DECLARED_TERMS_B9A_REG
-    assert_granularity(_sql(from_docs=from_docs, as_of=as_of), terms=terms, as_of=as_of)
+    assert_granularity(
+        _sql(from_docs=from_docs, as_of=as_of),
+        terms=terms,
+        as_of=as_of,
+        query=_query(from_docs=from_docs),
+    )
 
 
 # --- M-B9A-0: baseline ------------------------------------------------------------------------------
@@ -363,8 +385,8 @@ def test_symmetry_verdict_is_recorded_as_data() -> None:
     перестанет быть верным, а мутация обязана будет стать симметричной.
     """
     text_units = (
-        "b9a-placement-netto", "b9a-reg-join",
-        "b9a-docs-placement", "b9a-docs-collected", "b9a-docs-join",
+        "b9a-placement-netto", "b9a-reg-join", "b9a-reg-outer",
+        "b9a-docs-placement", "b9a-docs-collected", "b9a-docs-join", "b9a-docs-outer",
     )
     for unit in text_units:
         modules = {module for module, _ in LOGIC_COPIES[unit]}
@@ -372,8 +394,8 @@ def test_symmetry_verdict_is_recorded_as_data() -> None:
             f"{unit}: копии разъехались по модулям {sorted(m.__name__ for m in modules)} — "
             "вердикт «копия логики одна» больше не действует"
         )
-    for unit in ("b9a-plan-state-param", "b9a-org-zis-param",
-                 "b9a-org-silverlight-param", "b9a-plan-type-param"):
+    for unit in ("b9a-plan-state-param", "b9a-org-zis-param", "b9a-org-silverlight-param",
+                 "b9a-plan-type-param", "b9a-plan-date-property-param"):
         assert len(LOGIC_COPIES[unit]) == 1, (
             f"{unit}: у значения появилась вторая копия — мутация обязана стать симметричной"
         )
@@ -405,3 +427,257 @@ def test_binding_of_the_run_parameters() -> None:
     for param in term.bound_params:
         if param.expected is RUN_PARAM:
             assert param.covered_by, f"{param.predicate}: предел объявлен, но не назван"
+
+
+# --- Задача П1: G6 — allow-list ВНЕШНЕГО текста собранного запроса ----------------------------------
+#
+# До П1 гейт разбирал запрос ПО CTE, а всё вне CTE не сверялось ни с чем: внешние соединения,
+# `WHERE`, выражения `SELECT` и литералы в них. Литерал в собранном тексте неотличим от кода, и
+# проверка проходила мимо. Замеренная цена: фича 005 — +1 895 шт при зелёных гейте и обоих
+# инвариантах; Ш9 — внешний запрос B9a целиком вне allow-list, мутанты `verify` по нему зелёные
+# (`deferred` в обоих вердиктах Ш9).
+#
+# Каждая мутация ниже краснеет ИМЕННО `G6` — узкий `match=`. Это требование, а не стиль: находка
+# ревью Ш9 состояла в том, что все мутации констант краснели на `G5`, и правило, ради которого
+# тест писался, красным доказано не было.
+
+_G6 = r"^G6 \[plan_balances_src \(B9a ОстатокПланов\)/(register|docs)\]: внешний текст запроса"
+
+
+@pytest.mark.parametrize("from_docs", [False, True])
+def test_added_predicate_in_the_outer_where_reddens_g6(
+    monkeypatch: pytest.MonkeyPatch, from_docs: bool
+) -> None:
+    """M-П1-1: во внешний `WHERE` добавлен фильтр — членов он не касается, числа меняет.
+
+    Это ровно тот класс, что дал +1 895 шт на фиче 005: предикат стоит ВНЕ CTE, поэтому ни один
+    член его не видит, а тождество сумм не видит симметричную правку по построению.
+    """
+    unit = "b9a-docs-outer" if from_docs else "b9a-reg-outer"
+    apply_symmetric(
+        monkeypatch,
+        unit,
+        "LEFT JOIN fdp ON fdp.plan_ref =",
+        "LEFT JOIN fdp ON fdp.period_field IS NOT NULL AND fdp.plan_ref =",
+    )
+    with pytest.raises(GranularityViolation, match=_G6):
+        _gate(from_docs=from_docs)
+
+
+def test_dropping_the_outer_join_to_fdp_reddens_g6(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M-П1-2: соединение с `fdp` снято — `period` стал бы `NULL` у всех строк блока.
+
+    Ни один член про это соединение не знает: `fdp` не объявлен членом (свёртки у него нет), а
+    внешние соединения до G6 не сверялись. INV-9 поймал бы пустой период уже в захвате, но в отчёте
+    `period` — часть ключа агрегации, и там пустое значение стало бы отдельной группой.
+    """
+    apply_symmetric(
+        monkeypatch,
+        "b9a-reg-outer",
+        "\nLEFT JOIN fdp ON fdp.plan_ref = ob.plan_ref",
+        "",
+    )
+    with pytest.raises(GranularityViolation, match=_G6):
+        _gate()
+
+
+def test_a_literal_substituted_for_a_bound_parameter_reddens_g6(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-П1-3: `?` заменён ЛИТЕРАЛОМ — предмет класса в чистом виде.
+
+    Литерал в собранном тексте неотличим от кода: `pl.ВидПлана <> 0x94…` читается как обычный
+    предикат. Значение при этом больше не приходит из `resolved_params`, то есть `G5-param`
+    сверяет константу, которая ни на что не влияет, и остаётся зелёным.
+    """
+    apply_symmetric(
+        monkeypatch,
+        "b9a-reg-outer",
+        "AND pl.ВидПлана <> ?",
+        "AND pl.ВидПлана <> 0x94150025904c71d711e42e75214c6b1d",
+    )
+    with pytest.raises(GranularityViolation, match=_G6):
+        _gate()
+
+
+def test_a_changed_mass_expression_in_the_outer_select_reddens_g6(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-П1-4: подменено выражение массы во внешнем `SELECT` — числа меняет, члены молчат."""
+    apply_symmetric(
+        monkeypatch,
+        "b9a-reg-outer",
+        "CAST(ob.kol * nom.СредняяМасса AS numeric(38,3)) AS qty_mass",
+        "CAST(ob.kol * nom.СредняяМасса * 2 AS numeric(38,3)) AS qty_mass",
+    )
+    with pytest.raises(GranularityViolation, match=_G6):
+        _gate()
+
+
+def test_the_zero_date_guard_of_fdp_is_inside_the_allow_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-П1-5: снятие фильтра нулевой даты 1С из CTE `fdp` краснеет на G6.
+
+    `fdp` членом не объявлен — свёртки у него нет, и объявлять его членом было бы неправдой.
+    Поэтому его текст держит именно allow-list внешнего запроса: до G6 выражение периода блока
+    можно было переписать целиком, не тронув ни одного члена.
+    """
+    apply_symmetric(
+        monkeypatch,
+        "period-plan-date-attribute",
+        "CASE WHEN tp.ЗначениеОснования_T >= {min_real_date}\n"
+        "                THEN CAST(DATEADD(month, DATEDIFF(month, 0,"
+        " tp.ЗначениеОснования_T), 0) AS date) END AS period_field",
+        "CAST(DATEADD(month, DATEDIFF(month, 0, tp.ЗначениеОснования_T), 0) AS date)"
+        " AS period_field",
+    )
+    with pytest.raises(GranularityViolation, match=_G6):
+        _gate()
+    with pytest.raises(GranularityViolation, match=_G6):
+        _gate(from_docs=True)
+
+
+# --- Задача П1: значения параметров ВНЕШНЕГО текста (G5-param) --------------------------------------
+
+def test_substituted_plan_date_property_reddens_g5_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-П1-6: подменено значение `tp.СвойствоОснования = ?` — свойство «дата плана».
+
+    До П1 эти два `?` CTE `fdp` не были объявлены НИ У ОДНОЙ ветки B9a: они живут во внешнем тексте,
+    а `bound_params` были только у членов. Подмена свойства меняет `period` всего блока и текст не
+    меняет вовсе.
+
+    `match=` узкий и по правилу, и по имени копии: мутация обязана доказывать `G5-param`, а не
+    соседнюю проверку.
+    """
+    apply_symmetric(
+        monkeypatch,
+        "b9a-plan-date-property-param",
+        bytes.fromhex("a2d70cc47a4d832911ea0089fa36e184"),
+        bytes.fromhex("a2d70cc47a4d832911ea0089fa36e185"),
+    )
+    with pytest.raises(
+        GranularityViolation,
+        match=r"^G5-param \[plan_balances_src \(B9a ОстатокПланов\)/register\]: значение",
+    ):
+        _gate()
+    with pytest.raises(
+        GranularityViolation,
+        match=r"^G5-param \[plan_balances_src \(B9a ОстатокПланов\)/docs\]: значение",
+    ):
+        _gate(from_docs=True)
+
+
+def test_every_bound_parameter_of_the_outer_text_is_declared() -> None:
+    """У КАЖДОГО `?` внешнего текста есть объявление, и параметров прогона названо, чем покрыты.
+
+    Правило fail-closed проверяет `DeclaredQuery.__post_init__`; здесь фиксируется РЕЗУЛЬТАТ — то,
+    что пробел Ш9 (шесть необъявленных `?` у ветки регистра, два у ветки план-документов) закрыт, а
+    не переехал.
+    """
+    for from_docs, expected in ((False, 6), (True, 2)):
+        query = _query(from_docs=from_docs)
+        assert isinstance(query.outer_shape, str)
+        assert query.outer_shape.count("?") == expected
+        assert len(query.bound_params) == expected
+        for param in query.bound_params:
+            if param.expected is RUN_PARAM:
+                assert param.covered_by, f"{query.name}: {param.predicate} — предел не назван"
+            else:
+                assert param.constants, f"{query.name}: {param.predicate} — константы не названы"
+
+
+# --- Задача П1: G1 доказан красным ИМЕННО им -------------------------------------------------------
+
+def test_the_population_key_is_proven_red_by_g1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ревью Ш9: все мутации констант краснели на `G5`, поэтому сверка ключа населения правилом
+    `G1` красным НЕ была доказана.
+
+    Причина в порядке: `_check_declared_shape` (G5 на исходных константах) стоит ПЕРВЫМ, и любая
+    правка константы упирается в него. Чтобы доказать `G1`, мутация вносится ВМЕСТЕ с обновлением
+    объявленной формы — тогда G5 проходит, и красный обязан прийти именно от `G1`.
+
+    Это не ослабление гейта: `required_shape` подменяется в ТЕСТЕ, а не в объявлении. В проде
+    обе проверки стоят на месте, и порядок ровно тот же.
+    """
+    old, new = "GROUP BY Заявка, Номенклатура, План", "GROUP BY Заявка, Номенклатура"
+    apply_symmetric(monkeypatch, "b9a-placement-netto", old, new)
+
+    term = DECLARED_TERMS_B9A_REG[0]
+    assert term.unit == "b9a-placement-netto"
+    assert isinstance(term.required_shape, str)
+    patched = replace(term, required_shape=term.required_shape.replace(old, new))
+
+    with pytest.raises(
+        GranularityViolation,
+        match=r"^G1 \[b9a-placement-netto\]: ключ свёртки населения",
+    ):
+        assert_granularity(_sql(), terms=(patched,), as_of=None)
+
+
+# --- Задача П1: объявление внешней формы обязано быть fail-closed -----------------------------------
+
+def test_a_copy_without_a_declared_outer_shape_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Копия без записи в `_QUERY_SHAPES` отвергается, а не проверяется нулём правил.
+
+    Иначе добавленный завтра запрос молча остался бы вне allow-list — ровно так внешний текст B9a
+    и просуществовал вне гейта всю задачу Ш9.
+    """
+    shapes = dict(_QUERY_SHAPES)
+    shapes.pop("plan_balances_src (B9a ОстатокПланов)/register")
+    monkeypatch.setattr(granularity_gate, "_QUERY_SHAPES", shapes)
+    with pytest.raises(GranularityViolation, match=r"^G4: у копии .* не объявлена внешняя форма"):
+        granularity_gate.copies_with_terms(None)
+
+
+def test_an_undeclared_gap_must_name_what_covers_it() -> None:
+    """Сентинел `OUTER_NOT_DECLARED` без `covered_by` — отказ, а не тихое выключение allow-list."""
+    with pytest.raises(ValueError, match="ЧЕМ копия покрыта"):
+        DeclaredQuery(name="x", outer_shape=OUTER_NOT_DECLARED)
+
+
+def test_an_undeclared_gap_cannot_carry_declarations() -> None:
+    """Пробел с параметрами — противоречивое объявление: сверять их не с чем."""
+    with pytest.raises(ValueError, match="перечислены отсечки или"):
+        DeclaredQuery(
+            name="x",
+            outer_shape=OUTER_NOT_DECLARED,
+            covered_by="что-то",
+            cut_slots=((None, ("z",)),),
+        )
+
+
+def test_a_cut_marker_without_a_description_is_rejected() -> None:
+    """Маркер отсечки без описания подставить нечем — отказ на объявлении, а не в прогоне."""
+    with pytest.raises(ValueError, match="маркеры отсечки в форме"):
+        DeclaredQuery(name="x", outer_shape="SELECT 1 <CUT:1>")
+
+
+def test_an_undeclared_placeholder_in_the_outer_shape_is_rejected() -> None:
+    """`?` во внешней форме без объявленного значения — отказ (тот же fail-closed, что у члена)."""
+    with pytest.raises(ValueError, match="связываемых параметров"):
+        DeclaredQuery(name="x", outer_shape="SELECT 1 WHERE a = ?")
+
+
+def test_all_declared_gaps_are_named_and_justified() -> None:
+    """Каждый объявленный пробел allow-list называет, чем копия покрыта (принцип V).
+
+    Пробелы B6 (фича 005) и B3 (Ш10) остаются — их закрытие в мандат П1 не входит. Но они обязаны
+    быть ВИДИМЫ и обязаны сослаться на то, чем копия покрыта вместо allow-list. Молчание здесь
+    читалось бы как «покрыто».
+    """
+    gaps = {
+        name: query
+        for name, query in _QUERY_SHAPES.items()
+        if query.outer_shape is OUTER_NOT_DECLARED
+    }
+    assert gaps, "объявленных пробелов нет — обновите тест вместе с реестром"
+    for name, query in gaps.items():
+        assert len(query.covered_by) > 100, f"{name}: пробел объявлен, но не объяснён"
+    assert not any(name.startswith("plan_balances_src") for name in gaps), (
+        "B9a — предмет задачи П1: его внешний текст обязан быть объявлен, а не оставлен пробелом"
+    )

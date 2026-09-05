@@ -42,6 +42,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
 
+from src.capture import model
 from src.capture.fingerprint import _FIELDS, normalize
 from src.capture.grains import sort_canonically
 from src.capture.model import (
@@ -86,7 +87,7 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
         "created_at": meta.created_at.isoformat(),
         "created_by": meta.created_by,
         "tool_version": meta.tool_version,
-        "unknown_group_codes": dict(sorted(meta.unknown_group_codes.items())),
+        "unknown_group_codes": model.sorted_group_codes(meta.unknown_group_codes),
         "empty_group_rows": meta.empty_group_rows,
         "period_from_plan_rows": meta.period_from_plan_rows,
         "unresolved_period_rows": meta.unresolved_period_rows,

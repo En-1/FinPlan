@@ -319,7 +319,7 @@ def test_no_sql_builder_cuts_a_non_rollbackable_table() -> None:
     """
     from src.config.source_registry import BY_NAME
     from src.extract.balances import PLAN_BALANCES_QUERY, REQUEST_BALANCES_QUERY
-    from src.extract.sources.plan_balances_src import _B9B
+    from src.extract.sources.plan_balances_src import build_b9b_sql
     from src.extract.turnovers import PLAN_TURNOVERS_QUERY
 
     non_rollbackable = [t.name for t in BY_NAME.values() if not t.rollbackable]
@@ -334,7 +334,9 @@ def test_no_sql_builder_cuts_a_non_rollbackable_table() -> None:
         "B6/docs": build_balances_sql(AS_OF, placement_from_docs=True, request_source="itogi"),
         "B9a/reg": build_b9a_sql(AS_OF, from_docs=False),
         "B9a/docs": build_b9a_sql(AS_OF, from_docs=True),
-        "B9b": _B9B.format(cut_b9b=as_of_clause(AS_OF, "pl")),
+        # Через сборщик (задача П1): текст B9b собирается из константы плюс литерал
+        # границы «нулевой даты», и вторая редакция сборки разошлась бы с продуктивной.
+        "B9b": build_b9b_sql(AS_OF),
         "turnovers": PLAN_TURNOVERS_QUERY.format(cut=""),
         "extract/balances plan": PLAN_BALANCES_QUERY,
         "extract/balances request": REQUEST_BALANCES_QUERY.format(cut=as_of_clause(AS_OF, "з")),

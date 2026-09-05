@@ -24,7 +24,14 @@
   предикаты на месте, но и **ничего не добавлено**. Сравнивается **исходная константа**, а не
   вырезанный из собранного запроса фрагмент — см. `DeclaredTerm.cte_constants`;
 * **G5-param** — ЗНАЧЕНИЯ связываемых параметров совпадают с объявленными: текст содержит `?`, и
-  сравнение текста о смысле предиката не говорит ничего (`DeclaredTerm.bound_params`).
+  сравнение текста о смысле предиката не говорит ничего (`DeclaredTerm.bound_params`);
+* **G6** — текст СОБРАННОГО запроса ВНЕ объявленных CTE совпадает с объявленным целиком: внешние
+  соединения, `WHERE`, выражения `SELECT` и литералы в них (`DeclaredQuery`, задача П1). До G6 эта
+  область не сверялась ни с чем — гейт разбирал запрос по CTE, а литерал в собранном тексте
+  неотличим от кода. Замеренная цена пробела: фича 005 — **+1 895 шт** при зелёных гейте и обоих
+  инвариантах; Ш9 — внешний запрос B9a целиком вне allow-list, мутанты `verify` по нему зелёные.
+  Копия без объявленной внешней формы отвергается; пробел объявляется сентинелом
+  `OUTER_NOT_DECLARED` и обязан назвать, чем копия покрыта.
 
 ## Один класс, а не три симптома (найдено `/speckit-verify`, 2026-09-01)
 
@@ -256,6 +263,105 @@ class DeclaredParam:
             raise ValueError(
                 f"{self.predicate!r}: не объявлено ни одной константы значения. Пустой список "
                 "означал бы, что параметр «проверен» нулём проверок — fail-open в fail-closed гейте."
+            )
+
+
+#: Объявленный ПРЕДЕЛ для `DeclaredQuery.outer_shape`: у копии нет allow-list внешнего текста.
+#:
+#: Введён задачей П1. Пробел существовал и раньше, но был МОЛЧАЛИВЫМ: гейт разбирал текст запроса
+#: по CTE, а всё, что вне CTE — соединения внешнего запроса, его `WHERE`, выражения `SELECT` и
+#: литералы в них, — не сверялось ни с чем. Литерал в собранном тексте неотличим от кода, и
+#: проверка проходила мимо: на фиче 005 это дало **+1 895 шт при зелёных гейте и обоих
+#: инвариантах** (сдано осознанно как объявленное ограничение), на Ш9 — внешний запрос B9a целиком
+#: вне allow-list, и мутанты `verify` по этому месту оставались зелёными.
+#:
+#: Сентинел не закрывает пробел, он делает его ВИДИМЫМ и обязывает назвать, чем копия покрыта.
+#: Молчаливого способа остаться вне allow-list больше нет: копия без записи в `_QUERY_SHAPES`
+#: отвергается (G4), а запись без формы обязана объяснить себя.
+OUTER_NOT_DECLARED = object()
+
+
+#: Позиционный маркер условия отсечки во внешней форме: `<CUT:1>`, `<CUT:2>`, …
+_CUT_SLOT = re.compile(r"<CUT:(\d+)>")
+
+
+@dataclass(frozen=True)
+class DeclaredQuery:
+    """Объявление СОБРАННОГО запроса: allow-list внешнего текста и значения всех его `?`.
+
+    Член (`DeclaredTerm`) отвечает на вопрос «правильно ли свёрнут и присоединён этот CTE».
+    На вопрос «а что написано вокруг него» не отвечал никто: `_extract_cte` вырезает CTE, и всё
+    остальное — `FROM`/`JOIN` внешнего запроса, его `WHERE`, выражения `SELECT`, литералы и `?` —
+    оставалось вне сверки. Это и есть класс «гейт выводит соединение из собранного текста».
+
+    Тела объявленных CTE из внешней формы ВЫРЕЗАНЫ (маркер `<CTE:alias>`) намеренно: их проверяют
+    свои члены (`required_shape`, `cte_constants`), и повтор того же текста здесь означал бы два
+    объявления одной вещи — правка CTE требовала бы синхронной правки в двух местах, а рассинхрон
+    давал бы ложный красный.
+
+    Проверка идёт по СОБРАННОМУ тексту, а не по исходной константе, — в отличие от
+    `_check_declared_shape`. Так можно именно здесь, потому что сравнивается ВЕСЬ текст целиком, а
+    комментарии сняты до сравнения: спрятать правку в комментарии или в декой-CTE нечем, любой
+    лишний символ даёт несовпадение. Константа же у собранного запроса не одна (конкатенация
+    выполняется на импорте), и сверка «по константам» проверяла бы куски, а не то, что исполнится.
+    """
+
+    name: str
+    """Имя копии — совпадает с ключом `copies_with_terms()`."""
+
+    outer_shape: object
+    """Объявленный внешний текст (`str`) либо `OUTER_NOT_DECLARED`.
+
+    Тела объявленных CTE заменены маркерами `<CTE:alias>`, условия отсечки — `<CUT:n>`.
+    """
+
+    cut_slots: tuple[tuple[str | None, tuple[str, ...]], ...] = ()
+    """По описанию на каждый `<CUT:n>`, в порядке номеров: `(таблица реестра | None, алиасы)`.
+
+    `None` означает «сырой `as_of`», имя таблицы — «`as_of` по классу источника из реестра».
+    Описание обязано быть, потому что маркер подставляется ТОЧНЫМ текстом отсечки: сравнение с
+    «чем-нибудь похожим на отсечку» уже дважды пропускало предикат, ОДЕТЫЙ В ФОРМУ ОТСЕЧКИ
+    (см. комментарий к `_CUT_MARK`).
+    """
+
+    bound_params: tuple[DeclaredParam, ...] = ()
+    """По одному объявлению на каждый `?` внешнего текста."""
+
+    covered_by: str = ""
+    """Чем покрыта копия, если allow-list не объявлен (обязательно при `OUTER_NOT_DECLARED`)."""
+
+    def __post_init__(self) -> None:
+        if self.outer_shape is OUTER_NOT_DECLARED:
+            if not self.covered_by:
+                raise ValueError(
+                    f"{self.name}: внешняя форма не объявлена, но не сказано, ЧЕМ копия покрыта "
+                    "(`covered_by`). Без этого сентинел был бы способом молча выключить "
+                    "allow-list — fail-open в fail-closed гейте."
+                )
+            if self.cut_slots or self.bound_params:
+                raise ValueError(
+                    f"{self.name}: внешняя форма не объявлена, но при ней перечислены отсечки или "
+                    "параметры. Одно из двух неверно: сверять их не с чем."
+                )
+            return
+        if not isinstance(self.outer_shape, str):
+            raise ValueError(
+                f"{self.name}: `outer_shape` обязан быть текстом или `OUTER_NOT_DECLARED`, "
+                f"получено {type(self.outer_shape).__name__}."
+            )
+        slots = sorted(int(n) for n in _CUT_SLOT.findall(self.outer_shape))
+        if slots != list(range(1, len(self.cut_slots) + 1)):
+            raise ValueError(
+                f"{self.name}: маркеры отсечки в форме — {slots}, а описаний `cut_slots` "
+                f"{len(self.cut_slots)}. Номера обязаны идти подряд с 1 и совпадать по числу: "
+                "неописанный маркер подставить нечем, лишнее описание некуда подставить."
+            )
+        placeholders = self.outer_shape.count("?")
+        if placeholders != len(self.bound_params):
+            raise ValueError(
+                f"{self.name}: во внешней форме {placeholders} связываемых параметров (`?`), а "
+                f"объявлено {len(self.bound_params)}. Текст с `?` совпадает дословно при ЛЮБОМ "
+                "подставляемом значении — каждый `?` обязан быть объявлен со своим значением."
             )
 
 
@@ -810,6 +916,182 @@ if _unassigned:
         "`_TERMS_OF_QUERY` — они не проверялись бы никогда, а объявление выглядело бы покрытием."
     )
 
+#: Внешние формы копий: имя копии → объявление СОБРАННОГО запроса (задача П1, предмет 2).
+#:
+#: Ключи совпадают с ключами `copies_with_terms()`; копия B9a раздвоена по варианту источника
+#: размещения, потому что текст вариантов разный.
+#:
+#: **Fail-closed**: копия без записи здесь отвергается в `copies_with_terms()`. Пробел объявляется
+#: сентинелом `OUTER_NOT_DECLARED` и обязан назвать, чем копия покрыта.
+_B6_GAP = (
+    "Внешний текст запросов B6 вне allow-list — ОБЪЯВЛЕННОЕ ограничение фичи 005, принятое "
+    "владельцем по четырём условиям `docs/process/quality-gates.md` (замеренный эффект "
+    "+1 895 шт при зелёных гейте и обоих инвариантах). Задача П1 закрыла КЛАСС механизмом "
+    "(`DeclaredQuery`) и закрыла его для B9a; перенос на B6 — отдельная работа: объявить формы "
+    "четырёх копий, три из которых суть независимый пересчёт инварианта. Сегодня B6 покрыт членом "
+    "`reserve-match` (G1–G5 по CTE резерва), тождеством сумм `reconcile/balance_terms.py` и "
+    "приёмочным `tests/integration/test_reserve_acceptance.py`."
+)
+
+_QUERY_SHAPES: dict[str, DeclaredQuery] = {
+    "balances_src (продуктивный путь)": DeclaredQuery(
+        name="balances_src (продуктивный путь)",
+        outer_shape=OUTER_NOT_DECLARED,
+        covered_by=_B6_GAP,
+    ),
+    "balance_terms._REZ_SUM (член резерва)": DeclaredQuery(
+        name="balance_terms._REZ_SUM (член резерва)",
+        outer_shape=OUTER_NOT_DECLARED,
+        covered_by=_B6_GAP,
+    ),
+    "balance_terms._PUBLISHED_SUM (публикуемое население)": DeclaredQuery(
+        name="balance_terms._PUBLISHED_SUM (публикуемое население)",
+        outer_shape=OUTER_NOT_DECLARED,
+        covered_by=_B6_GAP,
+    ),
+    "balance_terms._ROW_TERMS (построчная диагностика)": DeclaredQuery(
+        name="balance_terms._ROW_TERMS (построчная диагностика)",
+        outer_shape=OUTER_NOT_DECLARED,
+        covered_by=_B6_GAP,
+    ),
+    "requests_src (B3 ЗаяУтв)": DeclaredQuery(
+        name="requests_src (B3 ЗаяУтв)",
+        outer_shape=OUTER_NOT_DECLARED,
+        covered_by=(
+            "Внешний текст B3 вне allow-list — предмет задачи Ш10, закрытой отдельно; П1 её не "
+            "переоткрывает. Сегодня B3 покрыт членами `zaya-reserve-match` / `zaya-reserve-join` "
+            "(G1–G5 по CTE резерва заявок), формой нетто-ветки (единица `zaya-netto-branch`) и "
+            "`tests/integration/test_zaya_utv_fanout.py`. Перенос allow-list на B3 — строка в "
+            "`docs/backlog.md`, а не работа этого окна."
+        ),
+    ),
+    # B9a — предмет этого окна: внешний текст объявлен ЦЕЛИКОМ, вместе с параметрами CTE `fdp`,
+    # которых не было объявлено ни у одной ветки.
+    "plan_balances_src (B9a ОстатокПланов)/register": DeclaredQuery(
+        name="plan_balances_src (B9a ОстатокПланов)/register",
+        outer_shape=(
+            "WITH fdp AS ( SELECT dr.ДокументОснование AS plan_ref, CASE WHEN tp.ЗначениеОснования_T >="
+            " '1900-01-01' THEN CAST(DATEADD(month, DATEDIFF(month, 0, tp.ЗначениеОснования_T), 0) AS date)"
+            " END AS period_field FROM"
+            " bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов_ДополнительныеРеквизиты]"
+            " tp JOIN bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов] dr ON dr.Ссылка"
+            " = tp.Ссылка JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl0 ON pl0.Ссылка ="
+            " dr.ДокументОснование AND pl0.Дата > DATEADD(month, -2, ?) AND pl0.Проведен = 0x01 WHERE"
+            " tp.СвойствоОснования = ? AND tp.AdmDeleted IS NULL<CUT:1> ), rzm AS (<CTE:rzm>) SELECT"
+            " dc.ВидДоговора AS contract_type_ref, ng.АналитическаяГруппа AS analytic_group_ref, CAST(ob.kol"
+            " AS numeric(38,3)) AS qty_pcs, CAST(ob.kol * nom.СредняяМасса AS numeric(38,3)) AS qty_mass,"
+            " z.Авторазмещение AS auto_placement, z.Авторезервирование AS auto_reservation, ob.req AS"
+            " request_ref, ob.plan_ref AS plan_ref, z.КонтрагентСклад AS cw_ref, z.ДатаАктуальности AS"
+            " actuality_date, ob.nom AS nomenclature_ref, fdp.period_field AS period FROM rzm ob JOIN"
+            " bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = ob.plan_ref LEFT JOIN"
+            " bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = ob.nom LEFT JOIN"
+            " bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка ="
+            " nom.НоменклатурнаяГруппа LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка ="
+            " ob.req<CUT:2> LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON"
+            " dc.Ссылка = z.ДоговорКонтрагента LEFT JOIN fdp ON fdp.plan_ref = ob.plan_ref WHERE"
+            " pl.ДатаОкончанияОтгрузки >= DATEADD(day, -1, ?) AND pl.Номер > 10000 AND pl.Организация IN (?,"
+            " ?) AND pl.ВидПлана <> ?<CUT:3>"
+        ),
+        cut_slots=(
+            (None, ("tp", "dr", "pl0")),
+            (None, ("z",)),
+            (None, ("pl",)),
+        ),
+        bound_params=(
+            DeclaredParam(
+                predicate="pl0.Дата > DATEADD(month, -2, ?) — окно CTE fdp",
+                constants=(),
+                expected=RUN_PARAM,
+                covered_by=(
+                    "`PeriodParams.date1` — граница периода из ключа CLI. Состав и порядок "
+                    "связывания проверяет "
+                    "`tests/unit/test_b9a_granularity.py::test_binding_of_the_run_parameters`."
+                ),
+            ),
+            DeclaredParam(
+                predicate="tp.СвойствоОснования = ? — свойство «дата плана»",
+                constants=(("src.config.resolved_params", "PROP_PLAN_DATE_MARK"),),
+                expected=bytes.fromhex("a2d70cc47a4d832911ea0089fa36e184"),
+            ),
+            DeclaredParam(
+                predicate="pl.ДатаОкончанияОтгрузки >= DATEADD(day, -1, ?)",
+                constants=(),
+                expected=RUN_PARAM,
+                covered_by=(
+                    "`PeriodParams.today` — дата прогона из ключа CLI `--today`. Состав и порядок "
+                    "связывания проверяет "
+                    "`tests/unit/test_b9a_granularity.py::test_binding_of_the_run_parameters`."
+                ),
+            ),
+            DeclaredParam(
+                predicate="pl.Организация IN (?, ?) — первая организация",
+                constants=(("src.config.resolved_params", "ORG_ZOLOTO_I_STIL"),),
+                expected=bytes.fromhex("b89c3cecef5d465311ed08f4d7719b7c"),
+            ),
+            DeclaredParam(
+                predicate="pl.Организация IN (?, ?) — вторая организация",
+                constants=(("src.config.resolved_params", "ORG_SILVERLIGHT"),),
+                expected=bytes.fromhex("93f70025904c71d711e34dd09e14a67e"),
+            ),
+            DeclaredParam(
+                predicate="pl.ВидПлана <> ?",
+                constants=(("src.config.resolved_params", "PLAN_TYPE_WAREHOUSE_14"),),
+                expected=bytes.fromhex("94150025904c71d711e42e75214c6b1d"),
+            ),
+        ),
+    ),
+    "plan_balances_src (B9a ОстатокПланов)/docs": DeclaredQuery(
+        name="plan_balances_src (B9a ОстатокПланов)/docs",
+        outer_shape=(
+            "WITH fdp AS ( SELECT dr.ДокументОснование AS plan_ref, CASE WHEN tp.ЗначениеОснования_T >="
+            " '1900-01-01' THEN CAST(DATEADD(month, DATEDIFF(month, 0, tp.ЗначениеОснования_T), 0) AS date)"
+            " END AS period_field FROM"
+            " bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов_ДополнительныеРеквизиты]"
+            " tp JOIN bigsoft5_bi_storage.dbo.[Справочники.ДополнительныеРеквизитыДокументов] dr ON dr.Ссылка"
+            " = tp.Ссылка JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl0 ON pl0.Ссылка ="
+            " dr.ДокументОснование AND pl0.Дата > DATEADD(month, -2, ?) AND pl0.Проведен = 0x01 WHERE"
+            " tp.СвойствоОснования = ? AND tp.AdmDeleted IS NULL<CUT:1> ), plc AS (<CTE:plc>), sob AS"
+            " (<CTE:sob>) SELECT dc.ВидДоговора AS contract_type_ref, ng.АналитическаяГруппа AS"
+            " analytic_group_ref, CAST(plc.kol - COALESCE(sob.sob, 0) AS numeric(38,3)) AS qty_pcs,"
+            " CAST((plc.kol - COALESCE(sob.sob, 0)) * nom.СредняяМасса AS numeric(38,3)) AS qty_mass,"
+            " z.Авторазмещение AS auto_placement, z.Авторезервирование AS auto_reservation, plc.req AS"
+            " request_ref, plc.plan_ref AS plan_ref, z.КонтрагентСклад AS cw_ref, z.ДатаАктуальности AS"
+            " actuality_date, plc.nom AS nomenclature_ref, fdp.period_field AS period FROM plc LEFT JOIN"
+            " bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON nom.Ссылка = plc.nom LEFT JOIN"
+            " bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка ="
+            " nom.НоменклатурнаяГруппа LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Ссылка ="
+            " plc.req<CUT:2> LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ДоговорыКонтрагентов] dc ON"
+            " dc.Ссылка = z.ДоговорКонтрагента LEFT JOIN fdp ON fdp.plan_ref = plc.plan_ref LEFT JOIN sob ON"
+            " sob.req = plc.req AND sob.nom = plc.nom AND sob.plan_ref = plc.plan_ref"
+        ),
+        cut_slots=(
+            (None, ("tp", "dr", "pl0")),
+            (None, ("z",)),
+        ),
+        # Параметры населения `plc` объявлены у члена `b9a-docs-placement`: они внутри его CTE, а
+        # тело CTE из внешней формы вырезано. Здесь остаются ровно два `?` CTE `fdp` — те самые,
+        # что до П1 не были объявлены НИ У ОДНОЙ ветки.
+        bound_params=(
+            DeclaredParam(
+                predicate="pl0.Дата > DATEADD(month, -2, ?) — окно CTE fdp",
+                constants=(),
+                expected=RUN_PARAM,
+                covered_by=(
+                    "`PeriodParams.date1` — граница периода из ключа CLI. Состав и порядок "
+                    "связывания проверяет "
+                    "`tests/unit/test_b9a_granularity.py::test_binding_of_the_run_parameters`."
+                ),
+            ),
+            DeclaredParam(
+                predicate="tp.СвойствоОснования = ? — свойство «дата плана»",
+                constants=(("src.config.resolved_params", "PROP_PLAN_DATE_MARK"),),
+                expected=bytes.fromhex("a2d70cc47a4d832911ea0089fa36e184"),
+            ),
+        ),
+    ),
+}
+
+
 DECLARED_TERMS_B6: tuple[DeclaredTerm, ...] = _terms_of("B6")
 DECLARED_TERMS_B3: tuple[DeclaredTerm, ...] = _terms_of("B3")
 DECLARED_TERMS_B9A_REG: tuple[DeclaredTerm, ...] = _terms_of("B9a/register")
@@ -1232,6 +1514,7 @@ def assert_granularity(
     *,
     terms: tuple[DeclaredTerm, ...],
     as_of: "datetime | None" = None,
+    query: "DeclaredQuery | None" = None,
 ) -> None:
     """Блокирующая проверка G1–G5 для объявленных членов `terms` в тексте `sql`.
 
@@ -1257,9 +1540,19 @@ def assert_granularity(
         # проверяются ДВУМЯ вызовами: у члена может не быть объявленной формы, но параметры при
         # этом остаются — и наоборот.
         _check_declared_shape(term, as_of)
-        _check_bound_params(term)
+        _check_bound_params(term.unit, term.bound_params)
         cte_sql = _extract_cte(clean, term.cte_alias, term.unit)
         _check_term(clean, cte_sql, term, as_of)
+
+    # G6 — ПОСЛЕДНИМ, и это не косметика. Правила членов дают точное сообщение («ключ свёртки не
+    # совпал», «член присоединён не к населению»), а G6 предъявляет диф всего внешнего текста.
+    # Стой G6 первым, любая правка внутри члена краснела бы дифом целого запроса, и доказать
+    # красным ИМЕННО G1 стало бы нечем — ровно тот дефект, который ревью Ш9 нашло у G5 на
+    # константах: все мутации краснели на нём, и сверка ключа населения правилом G1 осталась
+    # недоказанной.
+    if query is not None:
+        _check_query_shape(sql, query, terms, as_of)
+        _check_bound_params(query.name, query.bound_params)
 
 
 def sql_of_copies(
@@ -1285,7 +1578,7 @@ def sql_of_copies(
 
     Импорты локальные: модуль гейта не должен тянуть драйвер БД при простом импорте.
     """
-    return {name: sql for name, (sql, _) in copies_with_terms(
+    return {name: sql for name, (sql, _, _) in copies_with_terms(
         as_of, placement_from_docs=placement_from_docs, request_source=request_source
     ).items()}
 
@@ -1295,7 +1588,7 @@ def copies_with_terms(
     *,
     placement_from_docs: bool = False,
     request_source: str = "itogi",
-) -> dict[str, tuple[str, tuple[DeclaredTerm, ...]]]:
+) -> dict[str, tuple[str, tuple[DeclaredTerm, ...], DeclaredQuery]]:
     """Копии проверяемой логики вместе с членами, объявленными именно в них: имя → (SQL, члены).
 
     Члены едут вместе с текстом, а не сверяются с ним по совпадению имён. Причина — в
@@ -1308,7 +1601,8 @@ def copies_with_terms(
     from src.reconcile import balance_terms
 
     cte = balance_terms._cte(as_of, as_of, as_of)
-    copies: dict[str, tuple[str, tuple[DeclaredTerm, ...]]] = {
+    b9a_branch = "docs" if placement_from_docs else "register"
+    with_terms: dict[str, tuple[str, tuple[DeclaredTerm, ...]]] = {
         "balances_src (продуктивный путь)": (balances_src.build_balances_sql(
             as_of, placement_from_docs=placement_from_docs, request_source=request_source
         ), DECLARED_TERMS_B6),
@@ -1339,12 +1633,29 @@ def copies_with_terms(
             DECLARED_TERMS_B9A_DOCS if placement_from_docs else DECLARED_TERMS_B9A_REG,
         ),
     }
-    empty = [name for name, (_, terms) in copies.items() if not terms]
+    empty = [name for name, (_, terms) in with_terms.items() if not terms]
     if empty:
         raise GranularityViolation(
             f"G4: у копий {sorted(empty)} не объявлено ни одного члена — запрос оказался бы вне "
             "гейта молча. Объявите член или уберите копию из списка осознанно."
         )
+
+    # Внешняя форма — по тому же правилу fail-closed, что и члены (задача П1). Ключ копии B9a
+    # раздваивается по варианту источника: текст вариантов разный, и одна форма на оба означала бы
+    # либо ложный красный, либо форму, совпадающую с обоими, то есть ни с одним.
+    copies: dict[str, tuple[str, tuple[DeclaredTerm, ...], DeclaredQuery]] = {}
+    for name, (sql, terms) in with_terms.items():
+        shape_key = f"{name}/{b9a_branch}" if name.startswith("plan_balances_src") else name
+        try:
+            query = _QUERY_SHAPES[shape_key]
+        except KeyError:
+            raise GranularityViolation(
+                f"G4: у копии {shape_key!r} не объявлена внешняя форма (`_QUERY_SHAPES`) — весь "
+                "текст вне объявленных CTE оказался бы вне allow-list МОЛЧА, а литерал в "
+                "собранном тексте неотличим от кода. Объявите форму или объявите пробел "
+                "сентинелом `OUTER_NOT_DECLARED` с обязательным `covered_by`."
+            ) from None
+        copies[name] = (sql, terms, query)
     return copies
 
 
@@ -1362,9 +1673,9 @@ def assert_granularity_all_copies(
     copies = copies_with_terms(
         as_of, placement_from_docs=placement_from_docs, request_source=request_source
     )
-    for name, (sql, terms) in copies.items():
+    for name, (sql, terms, query) in copies.items():
         try:
-            assert_granularity(sql, terms=terms, as_of=as_of)
+            assert_granularity(sql, terms=terms, as_of=as_of, query=query)
         except GranularityViolation as exc:
             raise GranularityViolation(f"{name}: {exc}") from None
 
@@ -1439,7 +1750,7 @@ def _check_declared_shape(term: DeclaredTerm, as_of: "datetime | None") -> None:
             )
 
 
-def _check_bound_params(term: DeclaredTerm) -> None:
+def _check_bound_params(label: str, params: tuple[DeclaredParam, ...]) -> None:
     """G5 для ЗНАЧЕНИЙ: константа каждого связываемого параметра совпадает с объявленной.
 
     Текст CTE содержит `?`. Сравнение текста — хоть дословное, хоть с исходной константой — про
@@ -1451,29 +1762,104 @@ def _check_bound_params(term: DeclaredTerm) -> None:
     Метод тот же, что у `_check_declared_shape`: сравнивается ИСХОДНАЯ константа, без разбора.
     Вызывается ОТДЕЛЬНО от него намеренно — чтобы отсутствие `cte_constants` у члена не выключало
     заодно и проверку значений.
+
+    `label` и `params` приходят аргументами, а не берутся из члена (задача П1): параметры есть и у
+    члена, и у СОБРАННОГО запроса (`DeclaredQuery`), и вторая редакция этой же проверки была бы
+    ровно тем классом дефекта, против которого написан принцип X.
     """
     import importlib
 
-    for param in term.bound_params:
+    for param in params:
         for module_path, attr in param.constants:
             module = importlib.import_module(module_path)
             actual = getattr(module, attr, _MISSING)
             if actual is _MISSING:
                 raise GranularityViolation(
-                    f"G4 [{term.unit}]: константа {module_path}.{attr} для параметра "
+                    f"G4 [{label}]: константа {module_path}.{attr} для параметра "
                     f"{param.predicate!r} не найдена — объявление ссылается на то, чего нет, "
                     "и покрытие исчезло бы молча."
                 )
             if type(actual) is not type(param.expected) or actual != param.expected:
                 raise GranularityViolation(
-                    f"G5 [{term.unit}]: значение, связываемое с {param.predicate!r}, не совпадает "
-                    f"с объявленным.\n  объявлено: {param.expected!r}\n"
+                    f"G5-param [{label}]: значение, связываемое с {param.predicate!r}, не "
+                    f"совпадает с объявленным.\n  объявлено: {param.expected!r}\n"
                     f"  фактически: {module_path}.{attr} = {actual!r}\n"
                     "Текст CTE этого не показывает: `?` совпадает дословно при любом значении, а "
                     "тождество сумм не видит подмену, внесённую в обе копии, — она сокращается. "
                     "Если изменение намеренное, обновите `bound_params`: это должно быть видимым "
                     "действием на ревью."
                 )
+
+
+def _mask_declared_ctes(
+    clean_sql: str, terms: tuple[DeclaredTerm, ...], unit_label: str
+) -> str:
+    """Заменить тела объявленных CTE маркерами `<CTE:alias>`.
+
+    Тела вырезаются, потому что их проверяют СВОИ члены. Повтор того же текста во внешней форме
+    означал бы два объявления одной вещи: правка CTE требовала бы синхронной правки в двух местах,
+    а рассинхрон давал бы ложный красный — вреден так же, как пропуск.
+    """
+    masked = clean_sql
+    for term in terms:
+        body = _extract_cte(masked, term.cte_alias, unit_label)
+        marker = f"<CTE:{term.cte_alias}>"
+        if masked.count(body) != 1:
+            raise GranularityViolation(
+                f"G6 [{unit_label}]: тело CTE {term.cte_alias!r} встречается в тексте "
+                f"{masked.count(body)} раз — какое из них вырезать, гейт решать не вправе."
+            )
+        masked = masked.replace(body, marker, 1)
+    return masked
+
+
+def _check_query_shape(
+    sql: str, query: DeclaredQuery, terms: tuple[DeclaredTerm, ...], as_of: "datetime | None"
+) -> None:
+    """G6 — allow-list ВНЕШНЕГО текста собранного запроса.
+
+    Что закрывает: класс «гейт выводит соединение из собранного текста». Члены (G1–G5) проверяют
+    CTE, а внешний запрос — соединения, `WHERE`, выражения `SELECT`, литералы и `?` в них — до
+    задачи П1 не сверялся ни с чем. Литерал в собранном тексте неотличим от кода: замена
+    `pl.Организация IN (?, ?)` на подставленный литерал, снятое соединение с `fdp`, добавленный
+    предикат в `WHERE`, подменённое выражение массы — всё это меняет публикуемые числа и оставалось
+    зелёным (замеры: фича 005 — +1 895 шт; Ш9 — мутанты `verify` по внешнему запросу B9a зелёные).
+
+    Условия отсечки подставляются в ОБЪЯВЛЕНИЕ точным текстом, а не вырезаются из факта. Разница
+    принципиальная и уже стоила двух редакций `_normalize_cte`: вырезание «чего-нибудь похожего на
+    отсечку» пропускало добавленный предикат, ОДЕТЫЙ В ФОРМУ ОТСЕЧКИ. Здесь такой обход невозможен
+    по построению: сравнивается весь текст, и лишний предикат остаётся лишним.
+    """
+    if query.outer_shape is OUTER_NOT_DECLARED:
+        return
+    assert isinstance(query.outer_shape, str)  # гарантировано `__post_init__`
+
+    clean = _SQL_COMMENT.sub(_blank_out, sql)
+    actual = " ".join(_mask_declared_ctes(clean, terms, query.name).split())
+
+    from src.db.cutoff import as_of_clause, cutoff_as_of
+
+    expected = query.outer_shape
+    for number, (table, aliases) in enumerate(query.cut_slots, start=1):
+        slot_as_of = as_of if table is None else cutoff_as_of(table, as_of)
+        expected = expected.replace(f"<CUT:{number}>", as_of_clause(slot_as_of, *aliases))
+    expected = " ".join(expected.split())
+    if _CUT_SLOT.search(expected):
+        raise GranularityViolation(
+            f"G4 [{query.name}]: в объявленной внешней форме остался маркер отсечки без описания. "
+            "Гейт падает, а не пропускает: он сравнивал бы текст, которого в прогоне не бывает."
+        )
+
+    if actual != expected:
+        raise GranularityViolation(
+            f"G6 [{query.name}]: внешний текст запроса не совпадает с объявленной формой.\n"
+            f"  объявлено: {expected}\n"
+            f"  фактически: {actual}\n"
+            "Совпадать обязан ВЕСЬ текст вне объявленных CTE: соединения, `WHERE`, выражения "
+            "`SELECT` и литералы в них. До задачи П1 эта область не сверялась ни с чем, и литерал "
+            "в собранном тексте был неотличим от кода. Если изменение намеренное — обновите "
+            "`outer_shape` в `_QUERY_SHAPES`: это должно быть видимым действием на ревью."
+        )
 
 
 def _extract_cte(sql: str, alias: str, unit: str) -> str:
