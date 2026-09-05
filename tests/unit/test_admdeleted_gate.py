@@ -36,7 +36,14 @@ TABLES_WITH_ADMDELETED: frozenset[str] = frozenset(
 
 
 def production_queries() -> dict[str, str]:
-    """Тексты продуктивных запросов блоков `#таб` — то, что реально уходит в БД."""
+    """Тексты продуктивных запросов — то, что реально уходит в БД.
+
+    Список не ограничен блоками `#таб` (окно 102). `RESERVATIONS_QUERY` блоком не является — он
+    ставит булев `has_reservation` в конвейере US2, — но читает `.Товары`, то есть таблицу с
+    колонкой `AdmDeleted`, и ровно поэтому пропуск фильтра в нём жил незамеченным: гейт был написан,
+    работал и молчал, потому что этого запроса ему не давали.
+    """
+    from src.extract.reservations import build_reservations_sql
     from src.extract.sources.balances_src import build_balances_sql
     from src.extract.sources.plan_balances_src import build_b9a_sql, build_b9b_sql
 
@@ -50,6 +57,7 @@ def production_queries() -> dict[str, str]:
         # литерал границы «нулевой даты» (задача П1), и вторая редакция сборки разошлась бы с
         # продуктивной молча — этот тест перестал бы проверять то, что уходит в БД.
         "B9b": build_b9b_sql(AS_OF),
+        "резерв/has_reservation": build_reservations_sql(AS_OF),
     }
 
 
@@ -123,6 +131,41 @@ def test_filter_of_another_alias_does_not_count() -> None:
         "WHERE pt.AdmDeleted IS NULL"
     )
     assert [v.alias for v in check_query("q", sql, TABLES_WITH_ADMDELETED)] == ["zt"]
+
+
+# --- Резервирование: фильтр доказан красным (окно 102) ---------------------------------------------
+
+def test_the_reservations_filter_is_proven_red() -> None:
+    """Снятие `rt.AdmDeleted IS NULL` из текста запроса обязано дать нарушение ИМЕННО на `.Товары`.
+
+    Проверка «в тексте есть подстрока» доказывала бы только саму себя. Здесь мутация вносится в
+    продуктивную константу, а утверждается точный адрес нарушения — таблица И алиас: фильтр соседа
+    (`AdmDeleted IS NULL` без префикса) под этот адрес не подойдёт, и красный не может прийти от
+    соседнего правила.
+
+    Шапка `Документы.РезервированиеТоваровСоСклада` в ожидаемом списке отсутствует намеренно:
+    колонки `AdmDeleted` у неё нет (снимок схемы выше), и требование «добавь фильтр на шапку»
+    невыполнимо — на Ш10 оно выдавалось дважды.
+    """
+    from src.extract.reservations import RESERVATIONS_QUERY
+
+    mutated = RESERVATIONS_QUERY.replace(" AND rt.AdmDeleted IS NULL", "", 1)
+    assert mutated != RESERVATIONS_QUERY, (
+        "мутация не применилась — тест был бы зелёным по построению, а не по существу"
+    )
+    violations = check_query("резерв/has_reservation", mutated, TABLES_WITH_ADMDELETED)
+    assert [(v.table, v.alias) for v in violations] == [
+        ("Документы.РезервированиеТоваровСоСклада.Товары", "rt")
+    ]
+
+
+def test_the_reservations_query_passes_the_gate_as_written() -> None:
+    """Обратная сторона той же проверки: без мутации нарушений нет."""
+    from src.extract.reservations import build_reservations_sql
+
+    assert check_query(
+        "резерв/has_reservation", build_reservations_sql(AS_OF), TABLES_WITH_ADMDELETED
+    ) == []
 
 
 # --- Прогон по продуктивным запросам ---------------------------------------------------------------

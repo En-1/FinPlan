@@ -80,8 +80,15 @@ def build_tab(
         placement_from_docs=placement_from_docs, request_source=request_source,
     )
     rows += fetch_corrections(conn, period, as_of)    # B7
-    rows += fetch_plan_balances(                      # B9a/B9b
+    plan_balances = fetch_plan_balances(              # B9a/B9b
         conn, period, as_of, placement_from_docs=placement_from_docs,
+    )
+    rows += plan_balances.rows
+    # Перепись блоков едет отдельно от строк намеренно: пустой блок строк не даёт вовсе, и без
+    # переписи «блок дал ноль» неотличимо от «блока нет» (окно 102).
+    logger.info(
+        "Перепись блоков ОстатокПланов: %s",
+        ", ".join(f"{c.block}={c.rows}" + (" (пусто)" if c.empty else "") for c in plan_balances.census),
     )
     logger.info("Собран #таб: всего строк=%d (as_of=%s)", len(rows), as_of)
     return rows

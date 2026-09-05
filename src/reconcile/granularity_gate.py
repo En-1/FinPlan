@@ -866,6 +866,59 @@ DECLARED_TERMS: tuple[DeclaredTerm, ...] = (
             " GROUP BY Заявка, Номенклатура, План"
         ),
     ),
+    # Окно 102. Блок B9b `ОстатокПланов` — снимок `ОстаткиПланов.Итоги@3999`. Та же форма (б), что и
+    # у B9a пути регистра: свёртки не было ВОВСЕ, хотя эталон её содержит (`Выборка.sql`, стр.
+    # 512-516). Член играет роль НАСЕЛЕНИЯ блока: соединения с более широким населением у него нет.
+    #
+    # Δ на публикуемых числах сегодня НУЛЕВАЯ, и это измерено, а не предположено: население блока
+    # пусто — в регистре нет ни одной строки по планам вида «на склад 14» ни в одном периоде
+    # (замер 2026-09-05). Член объявлен именно поэтому: латентный дефект гранулярности не стреляет
+    # только потому, что стрелять не по чему, а 10,9 % ключей снимка лежат более чем одной строкой
+    # (максимум 105).
+    DeclaredTerm(
+        unit="b9b-snapshot",
+        cte_alias="opn",
+        role="population",
+        join_pairs=(),
+        population_sources=(),
+        # Ключ ПОТРЕБЛЕНИЯ снимка — ровно тот, по которому сворачивает эталон. Наружу блок проецирует
+        # номенклатуру и период плана; `План` нужен соединению с шапкой. Ключ единственности самого
+        # регистра ШИРЕ (измерения `.Итоги`), и в этом весь дефект: без свёртки один ключ выходил бы
+        # наружу несколькими строками, а знакопеременные строки не гасили бы друг друга — их
+        # отрицательная половина гибнет в фильтре `КоличествоШт > 0` до агрегации `#таб3`.
+        group_key=("План", "Номенклатура"),
+        # Отсечка к снимку не применяется — решает реестр источников (`load_mode="snapshot"`),
+        # поэтому `cutoff_table` не объявлен и `<CUT>` в форме нет: любая ДОБАВЛЕННАЯ отсечка не
+        # совпадёт с объявленной формой и даст красный.
+        cte_constants=(("src.extract.sources.plan_balances_src", "_B9B_SNAPSHOT"),),
+        rationale=(
+            "Снимок `ОстаткиПланов.Итоги@3999` сворачивается по (План, Номенклатура) с суммой "
+            "`КоличествоШтКПоступлению` — форма эталона (`Выборка.sql`, стр. 512-516). Замер "
+            "2026-09-05: 373 845 ключей, из них 40 881 (10,9 %) более чем одной строкой, максимум "
+            "105 строк на ключе `План 0x83EE00155D04191011EC6259C8F9B81B` / `Номенклатура "
+            "0x83EE00155D04191011EC62586552F032` (сумма ресурса по нему = 0). Копия логики одна: "
+            "второго читателя этого снимка в проекте нет, независимого пересчёта инварианта для "
+            "B9b не существует."
+        ),
+        required_predicates=(
+            "SUM(КоличествоШтКПоступлению) AS КоличествоШтКПоступлению",
+            "AdmDeleted IS NULL",
+        ),
+        required_shape=(
+            "SELECT План, Номенклатура,"
+            " SUM(КоличествоШтКПоступлению) AS КоличествоШтКПоступлению"
+            " FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиПланов.Итоги]"
+            " WHERE Период = ? AND AdmDeleted IS NULL"
+            " GROUP BY План, Номенклатура"
+        ),
+        bound_params=(
+            DeclaredParam(
+                predicate="Период = ? — период-сентинель текущих итогов `.Итоги`",
+                constants=(("src.extract.sources.plan_balances_src", "_SENTINEL"),),
+                expected="3999-11-01",
+            ),
+        ),
+    ),
 )
 
 
@@ -897,6 +950,7 @@ _TERMS_OF_QUERY: dict[str, tuple[str, ...]] = {
     "B3": ("zaya-reserve-match",),
     "B9a/register": ("b9a-placement-netto",),
     "B9a/docs": ("b9a-docs-placement", "b9a-docs-collected"),
+    "B9b": ("b9b-snapshot",),
 }
 
 
@@ -1096,6 +1150,63 @@ _QUERY_SHAPES: dict[str, DeclaredQuery] = {
             ),
         ),
     ),
+    # B9b — окно 102. Ветки по источнику размещения у блока нет: текст один. Литерал границы
+    # «нулевой даты» объявлен здесь НЕЗАВИСИМО — по той же причине, что и у обеих форм B9a.
+    "plan_balances_src (B9b ОстатокПланов)": DeclaredQuery(
+        name="plan_balances_src (B9b ОстатокПланов)",
+        outer_shape=(
+            "WITH opn AS (<CTE:opn>) SELECT ng.АналитическаяГруппа AS analytic_group_ref,"
+            " CAST(op.КоличествоШтКПоступлению AS numeric(38,3)) AS qty_pcs,"
+            " CAST(op.КоличествоШтКПоступлению * nom.СредняяМасса AS numeric(38,3)) AS qty_mass,"
+            " op.Номенклатура AS nomenclature_ref, CASE WHEN pl.ДатаОкончанияОтгрузки >="
+            " '1900-01-01' THEN CAST(DATEADD(month, DATEDIFF(month, 0, pl.ДатаОкончанияОтгрузки), 0)"
+            " AS date) END AS period FROM opn op JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON"
+            " pl.Ссылка = op.План LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] nom ON"
+            " nom.Ссылка = op.Номенклатура LEFT JOIN"
+            " bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] ng ON ng.Ссылка ="
+            " nom.НоменклатурнаяГруппа WHERE pl.ДатаОкончанияОтгрузки >= ? AND pl.Номер > 10000 AND"
+            " pl.ВидПлана = ? AND ng.АналитическаяГруппа = ? AND ( pl.Организация = ? OR"
+            " (pl.Организация = ? AND ng.АналитическаяГруппа = ?) ) <CUT:1>"
+        ),
+        cut_slots=((None, ("pl",)),),
+        bound_params=(
+            DeclaredParam(
+                predicate="pl.ДатаОкончанияОтгрузки >= ?",
+                constants=(),
+                expected=RUN_PARAM,
+                covered_by=(
+                    "`PeriodParams.today` — дата прогона из ключа CLI `--today`. Состав и порядок "
+                    "связывания проверяет "
+                    "`tests/unit/test_b9b_granularity.py::test_binding_of_the_run_parameters`."
+                ),
+            ),
+            DeclaredParam(
+                predicate="pl.ВидПлана = ?",
+                constants=(("src.config.resolved_params", "PLAN_TYPE_WAREHOUSE_14"),),
+                expected=bytes.fromhex("94150025904c71d711e42e75214c6b1d"),
+            ),
+            DeclaredParam(
+                predicate="ng.АналитическаяГруппа = ? — внешняя аналитическая группа (@АналГр)",
+                constants=(("src.config.resolved_params", "ANALYTIC_GROUP_CHAINS"),),
+                expected=bytes.fromhex("94340025904c71d711e5c00a92d50198"),
+            ),
+            DeclaredParam(
+                predicate="pl.Организация = ? — первая организация",
+                constants=(("src.config.resolved_params", "ORG_ZOLOTO_I_STIL"),),
+                expected=bytes.fromhex("b89c3cecef5d465311ed08f4d7719b7c"),
+            ),
+            DeclaredParam(
+                predicate="pl.Организация = ? — вторая организация",
+                constants=(("src.config.resolved_params", "ORG_SILVERLIGHT"),),
+                expected=bytes.fromhex("93f70025904c71d711e34dd09e14a67e"),
+            ),
+            DeclaredParam(
+                predicate="ng.АналитическаяГруппа = ? — ветка второй организации (@ЦепиС)",
+                constants=(("src.config.resolved_params", "ANALYTIC_GROUP_SILVER_CHAINS"),),
+                expected=bytes.fromhex("94340025904c71d711e5f66261d2a58d"),
+            ),
+        ),
+    ),
 }
 
 
@@ -1113,6 +1224,7 @@ DECLARED_TERMS_B6: tuple[DeclaredTerm, ...] = _terms_of("B6")
 DECLARED_TERMS_B3: tuple[DeclaredTerm, ...] = _terms_of("B3")
 DECLARED_TERMS_B9A_REG: tuple[DeclaredTerm, ...] = _terms_of("B9a/register")
 DECLARED_TERMS_B9A_DOCS: tuple[DeclaredTerm, ...] = _terms_of("B9a/docs")
+DECLARED_TERMS_B9B: tuple[DeclaredTerm, ...] = _terms_of("B9b")
 
 
 #: Условие отсечки целиком. Снимается при нормализации: оно законно то присутствует, то нет
@@ -1658,6 +1770,13 @@ def copies_with_terms(
             plan_balances_src.build_b9a_sql(as_of, from_docs=placement_from_docs),
             DECLARED_TERMS_B9A_DOCS if placement_from_docs else DECLARED_TERMS_B9A_REG,
         ),
+        # Окно 102: блок B9b. Ветки по источнику размещения у него нет — текст один при любом
+        # значении ключа, поэтому и ключ формы не раздваивается. До окна 102 копия в этот список не
+        # входила вовсе, и fail-closed `G6` до неё не дотягивался: запрос был вне гейта не потому,
+        # что так решили, а потому, что его сюда не внесли.
+        "plan_balances_src (B9b ОстатокПланов)": (
+            plan_balances_src.build_b9b_sql(as_of), DECLARED_TERMS_B9B,
+        ),
     }
     empty = [name for name, (_, terms) in with_terms.items() if not terms]
     if empty:
@@ -1671,7 +1790,11 @@ def copies_with_terms(
     # либо ложный красный, либо форму, совпадающую с обоими, то есть ни с одним.
     copies: dict[str, tuple[str, tuple[DeclaredTerm, ...], DeclaredQuery]] = {}
     for name, (sql, terms) in with_terms.items():
-        shape_key = f"{name}/{b9a_branch}" if name.startswith("plan_balances_src") else name
+        # Раздваивается по ветке ТОЛЬКО B9a: у B9b текст один, и приписанная ветка дала бы ключ,
+        # которого нет в `_QUERY_SHAPES`, — то есть ложный красный G4 (окно 102).
+        shape_key = (
+            f"{name}/{b9a_branch}" if name.startswith("plan_balances_src (B9a") else name
+        )
         try:
             query = _QUERY_SHAPES[shape_key]
         except KeyError:

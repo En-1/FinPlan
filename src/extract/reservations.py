@@ -1,4 +1,16 @@
-"""Резервирование товаров со склада — spec.md US2 (Документы.РезервированиеТоваровСоСклада)."""
+"""Резервирование товаров со склада — spec.md US2 (Документы.РезервированиеТоваровСоСклада).
+
+`rt.AdmDeleted IS NULL` (окно 102): BI-реплика хранит мягко удалённые строки табличной части, и без
+фильтра `has_reservation` ставился по ключам, у которых нет ни одной ЖИВОЙ строки. Замер 2026-09-05:
+из 5 723 588 ключей `(Заявка, Номенклатура)` по проведённым документам 1 153 (0,020 %) существуют
+ТОЛЬКО мягко удалёнными. Пример ключа — заявка `0xB8B93CECEF5D465311EEAED433DD3915`, номенклатура
+`0x95C000093D11BB5A11DD1CEA4B72B720`: 5 строк табличной части, живых 0.
+
+**У шапки `r` колонки `AdmDeleted` НЕТ** (замер `INFORMATION_SCHEMA.COLUMNS`, перепроверен окном 102),
+поэтому фильтр к ней не добавляется: рекомендация «добавь фильтр на шапку» невыполнима — на Ш10 она
+выдавалась дважды. Единственность шапки здесь утверждать не требуется: соединение идёт по `Ссылка`,
+а результат сворачивается `SELECT DISTINCT` до пары ключей.
+"""
 
 from __future__ import annotations
 
@@ -20,7 +32,7 @@ SELECT DISTINCT
     rt.Номенклатура  AS nomenclature_ref
 FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] AS rt
 JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] AS r ON r.Ссылка = rt.Ссылка
-WHERE r.Проведен = 0x01{cut}
+WHERE r.Проведен = 0x01 AND rt.AdmDeleted IS NULL{cut}
 """
 
 
@@ -30,10 +42,21 @@ class ReservationKey:
     nomenclature_ref: bytes
 
 
+def build_reservations_sql(as_of: datetime | None) -> str:
+    """Собрать текст запроса резервирования под отсечку.
+
+    Вынесено окном 102 по той же причине, что и `build_b9b_sql`: текст обязан быть доступен тесту
+    отдельно от исполнения запроса. Иначе фильтр `rt.AdmDeleted IS NULL` проверялся бы только
+    прогоном к живой БД, то есть в наборе кода — не проверялся бы вовсе, а именно его пропуск и был
+    дефектом (`tests/unit/test_admdeleted_gate.py`).
+    """
+    return RESERVATIONS_QUERY.format(cut=as_of_clause(as_of, "rt", "r"))
+
+
 def extract_reservation_keys(
     conn: pyodbc.Connection, as_of: datetime | None = None
 ) -> set[tuple[bytes, bytes]]:
-    rows = fetch_all(conn, RESERVATIONS_QUERY.format(cut=as_of_clause(as_of, "rt", "r")))
+    rows = fetch_all(conn, build_reservations_sql(as_of))
     return {(row.request_ref, row.nomenclature_ref) for row in rows}
 
 

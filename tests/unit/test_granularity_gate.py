@@ -77,6 +77,10 @@ def test_gate_reads_every_copy_of_the_logic() -> None:
         # Задача Ш9: блок B9a `ОстатокПланов`. Копия одна, но её ТЕКСТ зависит от ключа
         # `--placement-source`, и члены выбираются по варианту — см. `copies_with_terms`.
         "plan_balances_src (B9a ОстатокПланов)",
+        # Окно 102: блок B9b `ОстатокПланов` — снимок `ОстаткиПланов.Итоги@3999`. До окна 102 копии
+        # здесь не было вовсе, и fail-closed `G6` молчал не потому, что она покрыта, а потому, что
+        # до неё не доходил. Текст один — ветки по `--placement-source` у блока нет.
+        "plan_balances_src (B9b ОстатокПланов)",
     }, f"состав копий под гейтом изменился: {sorted(copies)}"
     assert all(sql.strip() for sql in copies.values())
 

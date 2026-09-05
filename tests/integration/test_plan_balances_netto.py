@@ -173,7 +173,7 @@ def case(conn, as_of) -> dict[str, object]:  # type: ignore[no-untyped-def]
     )
 
     published = [
-        r for r in fetch_plan_balances(conn, PERIOD, as_of, placement_from_docs=False)
+        r for r in fetch_plan_balances(conn, PERIOD, as_of, placement_from_docs=False).rows
         if r.plan_ref is not None and bytes(r.plan_ref) == bytes(plan_ref)
         and r.request_ref is not None and bytes(r.request_ref) == bytes(req_ref)
         and r.nomenclature_ref is not None and bytes(r.nomenclature_ref) == CASE_NOM
