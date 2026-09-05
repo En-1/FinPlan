@@ -138,16 +138,9 @@ verify + review (на расчётных этапах 6–8 вместо verify 
 
 ## Установленные скиллы (`.claude/skills/`)
 
-Ядро spec-driven: `speckit-constitution` (принципы, один раз), `speckit-specify` (старт фичи),
-`speckit-clarify` (уточнения), `speckit-plan` (стек/`research.md`), `speckit-tasks` (задачи),
-`speckit-checklist` (качество требований, средний/высокий риск), `speckit-analyze` (согласованность
-перед MR), `speckit-implement` (реализация), `speckit-converge` (добор оставшейся работы).
-Гейты: `speckit-verify` (→ verifier), `speckit-review` (→ code-reviewer).
-Git-обвязка: `speckit-git-initialize/-feature/-commit/-validate/-remote`.
-Мост к GitLab: `gitlab-issue` (issue по каждой задаче; заменяет GitHub-экспорт).
-
-**Стековые скиллы (1С, DB и т.п.) подключаются после `/speckit-plan`** по результатам выбора стека
-(вероятно `cc-1c-skills`, `db-migrations`).
+Маршрут SDD: `speckit-specify` / `-clarify` / `-plan` / `-tasks` / `-implement` / `-converge`.
+Гейты: `speckit-verify`, `speckit-review`, `speckit-analyze`. Коммит: `speckit-git-commit`. Issue:
+`gitlab-issue`. Полный список с назначением — `docs/process/skills-map.md`.
 
 ## Правила безопасности
 
@@ -162,7 +155,8 @@ Git-обвязка: `speckit-git-initialize/-feature/-commit/-validate/-remote`.
 
 **На входе:** `CLAUDE.md` (загружается сам) · `ai/constraints.md` · `ai/allowed-tools.md` ·
 `ai/anti-patterns.md` · `ai/escalation-rules.md` · `ai/output-format.md` · свой `task-spec` или
-`specs/NNN-*/` · свежая заморозка, если окно продолжает предыдущее.
+`spec.md` своей фичи · свежая заморозка, если окно продолжает предыдущее. Остальное из `specs/NNN-*/`
+(`plan.md`, `research.md`, `tasks.md`) — **по надобности и по прямой ссылке**, каталог целиком не читается.
 
 **По надобности:** предметные документы, **названные в `task-spec`** · `docs/00-index.md`, если нужна
 навигация · `ai/gitlab-work-items.md`, когда заводим issue.
@@ -186,10 +180,11 @@ Git-обвязка: `speckit-git-initialize/-feature/-commit/-validate/-remote`.
 |---|---|
 | Процессный набор (`CLAUDE.md` + входной ярус `ai/`) | ≤ 35k символов |
 | `docs/roadmap.md` | ≤ 40k |
-| `task-spec` **на входе в окно** | ≤ 20k |
+| `task-spec` или `spec.md` **на входе в окно** | ≤ 20k |
 | Раздел «Контекст эпика» в `task-spec` | ≤ 2k |
 | Холодный старт фиче-чата (сумма) | ≤ 55k |
 
-Потолок `task-spec` относится к **состоянию на входе** — к мандату, который окно получает. Дальше файл
+Потолок относится к **состоянию на входе** — к мандату, который окно получает; `spec.md` считается так
+же, как `task-spec`. Дальше файл
 растёт: туда доливаются замеры, разбор и обоснования решений, и это доказательная база вердикта, а не
 раздувание. Журнал окна потолком не ограничен и при закрытии не сверяется.
