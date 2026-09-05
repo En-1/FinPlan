@@ -124,8 +124,9 @@ verify + review (на расчётных этапах 6–8 вместо verify 
   только пачкой.** Полностью — стандарт, `templates/agent-workflow.template.md`.
 
 - **Числа:** одна команда — одно число, одинаковое в заморозке, вердикте и `tasks.md`; **`skip` обязан
-  быть назван**. Набор кода — `pytest -m "not data_dependent"` (гейтит MR), набор данных —
-  `pytest -m "data_dependent"`. Подробно — `docs/process/testing-baseline.md`.
+  быть назван**. Набор кода — `.venv/Scripts/pytest.exe -m "not data_dependent"`
+  (гейтит MR), набор данных — `.venv/Scripts/pytest.exe -m "data_dependent"`. Голый `pytest` на этой
+  машине не установлен. Подробно — `docs/process/testing-baseline.md`.
 - **Гигиена контекста:** поиск — субагентом `explorer`, а не чтением файлов целиком в главное окно;
   файл после успешной правки не перечитывать; диф гейту передавать файлом; один полный прогон на фазу.
 
