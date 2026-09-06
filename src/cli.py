@@ -799,8 +799,8 @@ def capture_cmd(
     from src.capture.analytic_groups import load_register_groups
     from src.capture.publisher import CapturePublisher
     from src.capture.service import build_capture, check_readiness, publish_local
-    from src.capture.validate import CaptureValidationError, rejection_summary
     from src.capture.store import LocalCaptureStore
+    from src.capture.validate import CaptureValidationError, rejection_summary
     from src.config.settings import (
         load_capture_dir,
         load_capture_probe_settings,

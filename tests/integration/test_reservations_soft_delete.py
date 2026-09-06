@@ -69,6 +69,7 @@ def dead_only_keys(as_of: datetime | None) -> str:
     """
     return _DEAD_ONLY_KEYS.format(cut=as_of_clause(as_of, "rt", "r"))
 
+
 #: Период сверки — только чтобы у населения заявок была граница; на резерв он не влияет.
 PERIOD_DATE1 = date(2026, 6, 1)
 

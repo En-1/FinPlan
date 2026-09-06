@@ -128,6 +128,14 @@ def test_the_capture_command_publishes_the_rejection_summary() -> None:
 
     Перехват обязан ПЕРЕподнимать исключение: код возврата 18, лог и отказ от публикации остаются
     ровно теми же — добавлена только видимость. Проглоченный отказ был бы куда хуже незамеченного.
+
+    **Обработчик обязан накрывать `build_capture`, а не стоять где-нибудь в функции** (найдено
+    гейтом `review` окна 103, круг 1). Прежняя редакция собирала ВСЕ `ast.Try` тела команды и
+    требовала лишь, чтобы у какого-то из них был обработчик `CaptureValidationError`: вынос
+    `build_capture` из-под `try` при оставленном вхолостую обработчике проходил зелёным — зонд дал
+    4 passed. То есть сторож `REQ-6` страдал ровно тем дефектом, который закрывает п. 3 мандата:
+    объявление шире проверки. `assert_valid` вызывается ВНУТРИ `build_capture`, поэтому накрыт
+    обязан быть именно он.
     """
     tree = ast.parse((_REPO / "src" / "cli.py").read_text(encoding="utf-8"))
     commands = [
@@ -139,16 +147,37 @@ def test_the_capture_command_publishes_the_rejection_summary() -> None:
         f"команда `capture` (`capture_cmd`) найдена {len(commands)} раз — разбор смотрит не туда"
     )
 
+    def _calls(nodes: list[ast.stmt], name: str) -> bool:
+        return any(
+            isinstance(inner, ast.Call)
+            and (
+                (isinstance(inner.func, ast.Name) and inner.func.id == name)
+                or (isinstance(inner.func, ast.Attribute) and inner.func.attr == name)
+            )
+            for node in nodes
+            for inner in ast.walk(node)
+        )
+
+    guarding = [
+        node
+        for node in ast.walk(commands[0])
+        if isinstance(node, ast.Try) and _calls(node.body, "build_capture")
+    ]
+    assert guarding, (
+        "вызов `build_capture` не накрыт `try` — сводка отказа не печатается, даже если обработчик "
+        "`CaptureValidationError` где-то в функции есть. `assert_valid` поднимается ВНУТРИ "
+        "`build_capture`, и накрывать надо именно его"
+    )
+
     handlers = [
         handler
-        for node in ast.walk(commands[0])
-        if isinstance(node, ast.Try)
+        for node in guarding
         for handler in node.handlers
         if isinstance(handler.type, ast.Name) and handler.type.id == "CaptureValidationError"
     ]
     assert handlers, (
-        "команда `capture` не перехватывает CaptureValidationError — сводка отказа не печатается, и "
-        "срабатывание INV-9 снова видно только как код возврата 18"
+        "`try` вокруг `build_capture` не перехватывает CaptureValidationError — сводка отказа не "
+        "печатается, и срабатывание INV-9 снова видно только как код возврата 18"
     )
     body = ast.dump(ast.Module(body=[s for h in handlers for s in h.body], type_ignores=[]))
     assert "rejection_summary" in body, (
@@ -157,4 +186,34 @@ def test_the_capture_command_publishes_the_rejection_summary() -> None:
     assert "'Raise'" in body or "Raise(" in body, (
         "перехват не переподнимает исключение: отказ был бы проглочен, прогон завершился бы успехом, "
         "и незамеченный пропуск стал бы НЕОТЛИЧИМ от нормального прогона"
+    )
+
+
+def test_the_code_set_does_not_reach_the_database_through_this_import() -> None:
+    """Условие, при котором соседний тест `test_admdeleted_gate` законен, — записано, а не подразумевается.
+
+    `tests/unit/test_admdeleted_gate.py` импортирует модуль набора ДАННЫХ
+    (`tests.integration.test_reservations_soft_delete`), чтобы сверить константу `FILTER` с
+    продуктивным текстом в наборе, гейтящем MR. Это безопасно ровно пока на уровне МОДУЛЯ там нет
+    обращений к БД: появись такое — набор кода начал бы требовать живую BI, и MR гейтил бы уже не
+    код (найдено гейтом `review` окна 103).
+    """
+    tree = ast.parse(
+        (_REPO / "tests" / "integration" / "test_reservations_soft_delete.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    forbidden = {"get_connection", "fetch_all", "connect_with_retry"}
+    top_level = [n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.ClassDef))]
+    reached = {
+        inner.func.id
+        for node in top_level
+        for inner in ast.walk(node)
+        if isinstance(inner, ast.Call)
+        and isinstance(inner.func, ast.Name)
+        and inner.func.id in forbidden
+    }
+    assert not reached, (
+        f"на уровне модуля набора данных вызывается {sorted(reached)} — импорт из набора кода "
+        "потянул бы за собой обращение к живой BI, и набор, гейтящий MR, перестал бы быть набором кода"
     )

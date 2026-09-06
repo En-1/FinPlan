@@ -1210,6 +1210,13 @@ _QUERY_SHAPES: dict[str, DeclaredQuery] = {
 }
 
 
+#: Копии, у которых внешняя форма раздваивается по варианту источника размещения.
+#:
+#: Перечислены явно и сверяются с ключами `_QUERY_SHAPES` тестом полноты: имя, попавшее сюда без
+#: пары форм `/register` и `/docs`, даёт красный `G4` на первом же прогоне, а не тихий пропуск.
+_BRANCHED_BY_SOURCE: frozenset[str] = frozenset({"plan_balances_src (B9a ОстатокПланов)"})
+
+
 _mismatched = sorted(
     f"{key!r} != {query.name!r}" for key, query in _QUERY_SHAPES.items() if key != query.name
 )
@@ -1808,13 +1815,6 @@ def copies_with_terms(
             ) from None
         copies[name] = (sql, terms, query)
     return copies
-
-
-#: Копии, у которых внешняя форма раздваивается по варианту источника размещения.
-#:
-#: Перечислены явно и сверяются с ключами `_QUERY_SHAPES` тестом полноты: имя, попавшее сюда без
-#: пары форм `/register` и `/docs`, даёт красный `G4` на первом же прогоне, а не тихий пропуск.
-_BRANCHED_BY_SOURCE: frozenset[str] = frozenset({"plan_balances_src (B9a ОстатокПланов)"})
 
 
 def assert_granularity_all_copies(

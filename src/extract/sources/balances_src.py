@@ -418,7 +418,7 @@ def balances_params(
     if placement_from_docs:
         params += [period.shipping_end1, PLAN_STATE_CLOSED]      # rzm-docs (Дата > @ДОО1, <> Закрыт)
     if request_source in ("itogi", "itogi_plus_delta"):
-        params += [onec_conventions.SENTINEL_PERIOD_SQL]                                    # ost CTE (Период снимка)
+        params += [onec_conventions.SENTINEL_PERIOD_SQL]         # ost CTE (Период снимка)
     params += [STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY]
     if published:
         params += [period.today]                                 # ДатаАктуальности > ТД+7

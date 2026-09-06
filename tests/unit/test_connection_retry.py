@@ -81,18 +81,28 @@ class _FakeConnection:
         self.sqlstate = sqlstate
         self.executed = 0
         self.closed = 0
+        self.rolled_back = 0
 
     def cursor(self) -> _FakeCursor:
         return _FakeCursor(self)
 
+    def rollback(self) -> None:
+        self.rolled_back += 1
 
-@pytest.fixture(autouse=True)
-def _no_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Паузы повтора не ждём: предмет проверки — число попыток, а не секундомер."""
+
+@pytest.fixture
+def no_deadlock_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Паузы повтора не ждём: предмет проверки — число попыток, а не секундомер.
+
+    НЕ `autouse`: `connection.time` — это модуль stdlib, и подмена `sleep` на нём глушила бы паузы
+    и у тестов `connect_with_retry` выше, которые ждут через тот же объект (tenacity). Их предмет
+    другой, и менять им условия прогона молча — это подмена того, что они проверяют (найдено гейтом
+    `review` окна 103).
+    """
     monkeypatch.setattr(connection.time, "sleep", lambda _seconds: None)
 
 
-def test_a_deadlocked_read_is_retried_and_succeeds() -> None:
+def test_a_deadlocked_read_is_retried_and_succeeds(no_deadlock_sleep: None) -> None:
     """Жертва взаимоблокировки повторяется, и чтение доходит до результата.
 
     Повтор безопасен по построению: `fetch_all` — read-only `SELECT`, строки возвращаются только
@@ -102,9 +112,14 @@ def test_a_deadlocked_read_is_retried_and_succeeds() -> None:
     assert fetch_all(conn, "SELECT 1") == ["строка"]  # type: ignore[arg-type]
     assert conn.executed == connection.DEADLOCK_ATTEMPTS, "повторов меньше объявленного предела"
     assert conn.closed == conn.executed, "курсор закрывается на КАЖДОЙ попытке, а не только на удачной"
+    assert conn.rolled_back == connection.DEADLOCK_ATTEMPTS - 1, (
+        "перед каждым повтором обязан быть `rollback()`: соединение открыто без autocommit, и без "
+        "сброса клиент остаётся с транзакцией, убитой сервером, — повтор дал бы не 40001, а другой "
+        "отказ, то есть оказался бы бесполезен ровно там, ради чего написан"
+    )
 
 
-def test_a_persistent_deadlock_still_fails_after_the_declared_limit() -> None:
+def test_a_persistent_deadlock_still_fails_after_the_declared_limit(no_deadlock_sleep: None) -> None:
     """Предел повторов конечен: вечная блокировка обязана дойти до прогона как ошибка.
 
     Иначе retry превратился бы из «падает не от дефекта» в «висит и молчит» — тот же незамеченный
@@ -125,6 +140,7 @@ def test_any_other_error_is_raised_at_once_without_retry() -> None:
     with pytest.raises(pyodbc.Error):
         fetch_all(conn, "SELECT 1")  # type: ignore[arg-type]
     assert conn.executed == 1, "повторён отказ, который повторять нельзя"
+    assert conn.rolled_back == 0, "содержательный отказ не повторяется, откатывать нечего"
 
 
 def test_the_deadlock_is_recognised_by_sqlstate_not_by_message_text() -> None:

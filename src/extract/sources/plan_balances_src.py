@@ -362,7 +362,7 @@ def b9b_params(period: PeriodParams) -> tuple[object, ...]:
     идёт `?` свёртки (`Период = ?` внутри CTE `opn`), затем шесть `?` внешнего запроса.
     """
     return (
-        onec_conventions.SENTINEL_PERIOD_SQL,                                   # opn: Период = ? (сентинель текущих итогов)
+        onec_conventions.SENTINEL_PERIOD_SQL,        # opn: Период = ? (сентинель текущих итогов)
         period.today,                                # pl.ДатаОкончанияОтгрузки >= ?
         PLAN_TYPE_WAREHOUSE_14,                      # pl.ВидПлана = ?
         ANALYTIC_GROUP_CHAINS,                       # ng.АналитическаяГруппа = ?

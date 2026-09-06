@@ -127,6 +127,14 @@ def fetch_all(conn: pyodbc.Connection, query: str, params: tuple[Any, ...] = ())
                 "Запрос read-only, повтор данных не меняет",
                 DEADLOCK_SQLSTATE, attempt, DEADLOCK_ATTEMPTS, DEADLOCK_BACKOFF_SECONDS,
             )
+            # Откат — СБРОС СОСТОЯНИЯ, а не запись: `pyodbc.connect` открывает соединение без
+            # `autocommit`, то есть чтение идёт в неявной транзакции, и сервер откатывает
+            # транзакцию жертвы сам. Без явного `rollback()` клиент остаётся с «убитой»
+            # транзакцией, и повтор мог бы дать уже не `40001`, а другой отказ — то есть оказался
+            # бы бесполезен ровно в том сценарии, ради которого написан. Записывать здесь нечего:
+            # `fetch_all` выполняет один `SELECT` (FR-011). Гипотеза гейта `review` окна 103; на
+            # живой взаимоблокировке не воспроизводилась, поставлена как страховка.
+            conn.rollback()
         finally:
             cursor.close()
         time.sleep(DEADLOCK_BACKOFF_SECONDS)
