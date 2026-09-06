@@ -36,6 +36,8 @@ skip, когда он вырождается). **Постоянную защит
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from src.extract.sources import requests_src
@@ -108,7 +110,14 @@ def test_netto_branch_lives_outside_the_aggregate() -> None:
 def test_returning_the_document_to_the_group_key_reddens_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """M-B3-1: `rt.Ссылка` возвращена в ключ свёртки — ровно исходный дефект Ш10."""
+    """M-B3-1: `rt.Ссылка` возвращена в ключ свёртки — ровно исходный дефект Ш10.
+
+    **Краснеет `G5`, а не `G1`, и это не оговорка.** `_check_declared_shape` (allow-list текста CTE
+    на ИСХОДНЫХ константах) стоит в `assert_granularity` ПЕРВЫМ, поэтому подмена константы упирается
+    в него и до сверки ключа правилом `G1` дело не доходит. Здесь доказано ровно то, что написано:
+    возврат дефекта в текст CTE не проходит молча. Само правило `G1` для этой единицы доказано
+    отдельно — `test_the_zaya_reserve_key_is_proven_red_by_g1` ниже (окно 103, REQ-2).
+    """
     apply_symmetric(
         monkeypatch,
         "zaya-reserve-match",
@@ -166,7 +175,9 @@ def test_swapped_pairing_of_the_join_reddens_gate(monkeypatch: pytest.MonkeyPatc
         "rez.req = zaya.req AND rez.nom = zaya.nom",
         "rez.req = zaya.nom AND rez.nom = zaya.req",
     )
-    with pytest.raises(GranularityViolation, match="G1"):
+    with pytest.raises(
+        GranularityViolation, match=r"^G1 \[zaya-reserve-match\]: соединение идёт парами"
+    ):
         _gate()
 
 
@@ -180,6 +191,40 @@ def test_join_to_a_foreign_cte_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> 
     )
     with pytest.raises(GranularityViolation, match=r"^G1 \[zaya-reserve-match\]: член присоединён к"):
         _gate()
+
+
+def test_the_zaya_reserve_key_is_proven_red_by_g1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сверка ключа свёртки члена B3 правилом `G1` — доказана красным (окно 103, REQ-2).
+
+    До окна 103 все мутации ключа этой единицы краснели на `G5`: allow-list исходной константы стоит
+    первым, и `G1` до ключа не добирался. «Красный есть» означало «красный не тот» — ровно тот
+    дефект, который ревью Ш9 нашло у `b9a-placement-netto`.
+
+    Метод тот же, что у `test_the_population_key_is_proven_red_by_g1`: мутация вносится ВМЕСТЕ с
+    обновлением объявленной формы, тогда `G5` проходит и красный обязан прийти от `G1`. Это не
+    ослабление гейта — `required_shape` подменяется в ТЕСТЕ, а не в объявлении; в проде обе
+    проверки стоят на месте и в том же порядке.
+
+    Мутация — исходный дефект Ш10: `rt.Ссылка` возвращена в ключ свёртки. Условие соединения живёт
+    во ВНЕШНЕМ тексте и не трогается, поэтому вопросы `G1` про сторону и парность проходят, и
+    красный приходит именно от сверки ключа. `match=` узкий: у `G1` пять разных сообщений, и без
+    него соседнее правило зачлось бы за целевое.
+    """
+    old = "GROUP BY rt.Заявка, rt.Номенклатура, rh.КонтрагентСклад"
+    new = "GROUP BY rt.Заявка, rt.Номенклатура, rt.Ссылка, rh.КонтрагентСклад"
+    apply_symmetric(monkeypatch, "zaya-reserve-match", old, new)
+
+    term = next(t for t in DECLARED_TERMS_B3 if t.unit == "zaya-reserve-match")
+    assert isinstance(term.required_shape, str)
+    patched = replace(term, required_shape=term.required_shape.replace(old, new))
+    assert patched.required_shape != term.required_shape, (
+        "объявленная форма не изменилась — G5 краснел бы первым, и G1 остался бы недоказан"
+    )
+
+    with pytest.raises(
+        GranularityViolation, match=r"^G1 \[zaya-reserve-match\]: ключ свёртки "
+    ):
+        assert_granularity(_sql(), terms=(patched,), as_of=None)
 
 
 def test_dropping_the_cutoff_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> None:

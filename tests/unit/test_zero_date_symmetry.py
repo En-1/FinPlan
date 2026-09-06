@@ -46,6 +46,7 @@ SQL) дали бы «симметричную» мутацию, которая �
 
 from __future__ import annotations
 
+import pathlib
 import re
 from datetime import date, datetime
 
@@ -57,10 +58,33 @@ from src.config.onec_conventions import min_real_date_sql
 from src.extract.sources import fact_plan, plan_balances_src
 from tests.support.mutations import LOGIC_COPIES, apply_symmetric
 
+#: Корень репозитория — пути от `cwd` делали бы скан полноты зелёным только при запуске из корня.
+_REPO = pathlib.Path(__file__).resolve().parents[2]
+
 #: Свёртка даты к началу месяца в T-SQL — форма, которой записан период во всех блоках.
 _MONTH_START = re.compile(
     r"CAST\(DATEADD\(month,\s*DATEDIFF\(month,\s*0,\s*(?P<expr>[^)]+)\),\s*0\)\s*AS date\)"
 )
+
+
+#: Перечень текстов, объявленный ЛИТЕРАЛОМ: имя записи → модуль-источник `src/extract/sources`.
+#:
+#: **Зачем литерал, если тот же состав виден в `productive_period_sql()`.** Полнота перечня раньше
+#: сверялась множеством ИМПОРТИРОВАННЫХ модулей, а оно к составу перечня нечувствительно: удаление
+#: записи оставляло прогон зелёным, потому что модуль оставался импортированным ради соседней
+#: записи. Зонды 05.09: `−"B9b"` → 13 passed, `−"B1"`,`−"B2"` → 13 passed. То есть тест, объявленный
+#: сторожем полноты, не краснел на снятии того, что сторожит (принцип V; окно 103, REQ-1).
+#:
+#: Литерал лежит РЯДОМ с перечнем сознательно: он не защищает от того, кто правит обе записи разом,
+#: — он делает удаление записи ВИДИМЫМ в дифе и красным в прогоне. Второй слой — сверка `covered`
+#: с файловым сканом ниже: она краснеет, когда из перечня исчезает последняя запись модуля.
+_DECLARED_PRODUCTIVE_TEXTS: dict[str, str] = {
+    "B1 ФактПлан": "fact_plan",
+    "B2 ФактБрак": "fact_plan",
+    "B9a/register": "plan_balances_src",
+    "B9a/docs": "plan_balances_src",
+    "B9b": "plan_balances_src",
+}
 
 
 def productive_period_sql() -> dict[str, str]:
@@ -68,6 +92,8 @@ def productive_period_sql() -> dict[str, str]:
 
     Собираются СБОРЩИКАМИ, а не `.format()` по месту: вторая редакция сборки разошлась бы с
     продуктивной молча, и тест проверял бы текст, которого в прогоне не бывает.
+
+    Состав перечня продублирован литералом `_DECLARED_PRODUCTIVE_TEXTS` — см. его комментарий.
     """
     return {
         "B1 ФактПлан": fact_plan._sql(fact_plan._B1_SELECT, None),
@@ -253,17 +279,37 @@ def test_the_two_sql_records_of_the_third_level_are_declared() -> None:
 
 
 def test_the_list_of_productive_texts_is_complete() -> None:
-    """Перечень текстов в `productive_period_sql()` покрывает ВСЕ модули-источники, выводящие период.
+    """Перечень `productive_period_sql()` объявлен литералом и покрывает все модули `sources`.
 
     Без этого теста докстринг выше обещал бы полноту, которой код не держит: новый блок, считающий
     период из даты 1С, молча не попал бы под проверку, и «зелёный» означал бы «мы туда не смотрели»
     (принцип V — неполноту не скрывать; найдено гейтом `review` окна 101).
-    """
-    import pathlib
-    import re as _re
 
-    sources = pathlib.Path("src/extract/sources")
-    pattern = _re.compile(r"DATEADD\(month,\s*DATEDIFF\(month,\s*0,")
+    **Два слоя, и оба обязаны уметь краснеть** (окно 103, REQ-1):
+
+    1. состав перечня совпадает с литералом `_DECLARED_PRODUCTIVE_TEXTS` — удаление ЗАПИСИ краснеет
+       здесь. Раньше не краснело нигде: `covered` строился из имён импортированных модулей;
+    2. каждый модуль `src/extract/sources`, выводящий период к началу месяца, назван в литерале —
+       НОВЫЙ модуль краснеет здесь.
+
+    **Область объявлена ровно та, что сканируется** — каталог `src/extract/sources`, без вложенных
+    каталогов. Шире объявлять нельзя: та же форма `DATEADD(month, DATEDIFF(month, 0, …))` есть в
+    `src/reconcile/granularity_gate.py` (объявленные формы allow-list), и «все модули `src/**`» дало
+    бы ложный красный на тексте, который в БД не уходит вовсе.
+
+    Путь берётся от корня репозитория, а не от `cwd`: иначе тест зелёный только при запуске
+    `pytest` из корня (тот же класс, что закрыт в `test_capture_read_path.py`).
+    """
+    assert set(productive_period_sql()) == set(_DECLARED_PRODUCTIVE_TEXTS), (
+        "состав перечня `productive_period_sql()` разошёлся с объявленным "
+        f"`_DECLARED_PRODUCTIVE_TEXTS`: лишние {sorted(set(productive_period_sql()) - set(_DECLARED_PRODUCTIVE_TEXTS))}, "
+        f"пропавшие {sorted(set(_DECLARED_PRODUCTIVE_TEXTS) - set(productive_period_sql()))}. "
+        "Запись, исчезнувшая из перечня, перестаёт проверяться границей «нулевой даты», и это "
+        "обязано быть видно красным, а не только в дифе"
+    )
+
+    sources = _REPO / "src" / "extract" / "sources"
+    pattern = re.compile(r"DATEADD\(month,\s*DATEDIFF\(month,\s*0,")
     derive_period = {
         path.stem
         for path in sources.glob("*.py")
@@ -273,11 +319,16 @@ def test_the_list_of_productive_texts_is_complete() -> None:
         "скан не нашёл НИ ОДНОГО модуля, выводящего период к началу месяца, — значит он ищет не то, "
         "и «полнота» этого теста вакуумна. Проверьте форму выражения в источниках"
     )
-    covered = {fact_plan.__name__.rsplit(".", 1)[-1], plan_balances_src.__name__.rsplit(".", 1)[-1]}
+    covered = set(_DECLARED_PRODUCTIVE_TEXTS.values())
     assert derive_period <= covered, (
         f"модули {sorted(derive_period - covered)} выводят период из даты 1С, но их текстов нет в "
         "`productive_period_sql()` — граница «нулевой даты» у них не проверяется никем. Допишите "
         "их сборщики в перечень ВМЕСТЕ с блоком, а не после неверного числа в отчёте"
+    )
+    assert covered <= derive_period, (
+        f"в перечне объявлены модули {sorted(covered - derive_period)}, но скан не видит в них "
+        "свёртки даты к началу месяца — объявление шире того, что существует, то есть «покрытие» "
+        "частью вакуумно"
     )
 
 

@@ -89,6 +89,7 @@ from typing import cast
 
 import pyodbc
 
+from src.config import onec_conventions
 from src.config.source_registry import TABLE_PLACEMENT_TURNOVERS, TABLE_RESERVE_MOVES
 from src.config.resolved_params import (
     PLAN_STATE_CLOSED,
@@ -104,7 +105,6 @@ from src.models.tab_row import SourceKind, TabRow
 
 logger = logging.getLogger("finplan")
 
-_SENTINEL = "3999-11-01"
 _EMPTY_SERIES = b"\x00" * 16
 
 
@@ -418,7 +418,7 @@ def balances_params(
     if placement_from_docs:
         params += [period.shipping_end1, PLAN_STATE_CLOSED]      # rzm-docs (Дата > @ДОО1, <> Закрыт)
     if request_source in ("itogi", "itogi_plus_delta"):
-        params += [_SENTINEL]                                    # ost CTE (Период снимка)
+        params += [onec_conventions.SENTINEL_PERIOD_SQL]                                    # ost CTE (Период снимка)
     params += [STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY]
     if published:
         params += [period.today]                                 # ДатаАктуальности > ТД+7

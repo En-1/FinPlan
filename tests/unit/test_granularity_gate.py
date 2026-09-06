@@ -39,11 +39,15 @@ from src.reconcile.granularity_gate import (
     sql_of_copies,
 )
 from tests.support.mutations import apply_symmetric
+
 from tests.unit.test_cutoff_gate import (  # переиспользуем разбор AST, а не копируем его
     _command_body,
     _direct_call_lines,
     _mentions_name,
 )
+
+#: Корень репозитория: путь от `cwd` сделал бы загрузку зонда зависимой от каталога запуска.
+_REPO = pathlib.Path(__file__).resolve().parents[2]
 
 
 def _productive_sql() -> str:
@@ -88,35 +92,51 @@ def test_gate_reads_every_copy_of_the_logic() -> None:
 # --- M-G1 / M-G1′: ключ свёртки != ключ соединения --------------------------------------------------
 
 def test_mg1_dropped_group_by_column_reddens_gate() -> None:
-    """M-G1: убрана колонка из GROUP BY — свёртка грубее соединения."""
+    """M-G1: убрана колонка из GROUP BY — свёртка грубее соединения.
+
+    Мутация вносится в СОБРАННЫЙ текст, а не в константу: allow-list константы
+    (`_check_declared_shape`) стоит в `assert_granularity` ПЕРВЫМ, и подмена константы краснела бы
+    на `G5`, оставив сверку ключа правилом `G1` недоказанной. `match=` узкий — у `G1` пять разных
+    сообщений, и «красный есть» без адреса означает лишь «краснеет что-то» (окно 103, REQ-2).
+    """
     mutated = _productive_sql().replace(
         "GROUP BY Заявка, Номенклатура, КлючиАналитики\n    HAVING",
         "GROUP BY Заявка, Номенклатура\n    HAVING",
     )
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
-    with pytest.raises(GranularityViolation, match="G1"):
+    with pytest.raises(GranularityViolation, match=r"^G1 \[reserve-match\]: ключ свёртки "):
         assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_mg1_prime_extra_group_by_column_reddens_gate() -> None:
-    """M-G1′: добавлена лишняя колонка — свёртка мельче соединения (fan-out на джойне)."""
+    """M-G1′: добавлена лишняя колонка — свёртка мельче соединения (fan-out на джойне).
+
+    Узкий `match=` по тому же доводу, что и у `M-G1` выше.
+    """
     mutated = _productive_sql().replace(
         "GROUP BY Заявка, Номенклатура, КлючиАналитики\n    HAVING",
         "GROUP BY Заявка, Номенклатура, КлючиАналитики, ИДХарактеристики\n    HAVING",
     )
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
-    with pytest.raises(GranularityViolation, match="G1"):
+    with pytest.raises(GranularityViolation, match=r"^G1 \[reserve-match\]: ключ свёртки "):
         assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
 def test_mg1_join_key_change_reddens_gate() -> None:
-    """M-G1: соединение переведено на другой ключ при неизменной свёртке."""
+    """M-G1: соединение переведено на другой ключ при неизменной свёртке.
+
+    Краснеет ПАРНОСТЬ равенств, а не ключ свёртки: изменён внешний `JOIN`, а `GROUP BY` на месте.
+    Узкий `match=` держит именно этот адрес — иначе красный от сверки ключа зачёлся бы за красный
+    от сверки соединения, и «оба правила доказаны» стало бы неверным при одном работающем.
+    """
     mutated = _productive_sql().replace(
         "LEFT JOIN rez ON rez.req = o.req AND rez.nom = o.nom AND rez.ka = o.ka",
         "LEFT JOIN rez ON rez.req = o.req AND rez.nom = o.nom",
     )
     assert mutated != _productive_sql(), "мутация не применилась — тест ничего не проверяет"
-    with pytest.raises(GranularityViolation, match="G1"):
+    with pytest.raises(
+        GranularityViolation, match=r"^G1 \[reserve-match\]: соединение идёт парами"
+    ):
         assert_granularity(mutated, terms=DECLARED_TERMS_B6)
 
 
@@ -270,7 +290,7 @@ def test_every_b6_data_path_decided_about_the_gate() -> None:
     Без этой проверки `_GRANULARITY_GATED` — просто перечень уже подключённых мест, и он ничего не
     говорит о команде, добавленной завтра.
     """
-    cli = pathlib.Path(__file__).resolve().parents[2] / "src" / "cli.py"
+    cli = _REPO / "src" / "cli.py"
     tree = ast.parse(cli.read_text(encoding="utf-8"))
     # Ищем ОБА признака пути данных B6: сборку `#таб` целиком и прямое чтение блока. Только
     # `build_tab` было мало: `reserve_match_ab_cmd` читает B6 напрямую через `fetch_balances` и в
@@ -1024,4 +1044,82 @@ def test_declaration_with_cutoff_marker_requires_a_registry_table() -> None:
             group_key=("Заявка",),
             rationale="—",
             required_shape="SELECT 1 FROM t WHERE AdmDeleted IS NULL <CUT> GROUP BY Заявка",
+        )
+
+
+# --- Сверки уровня объявления (`G4` на импорте) — доказаны красным, окно 103, п. 7 ------------------
+#
+# `_unassigned` и `_mismatched` поднимаются В ТЕЛЕ МОДУЛЯ, на импорте. Проверить их обычным тестом
+# нельзя: к моменту сбора тестов модуль уже импортирован, и подменять его словари поздно —
+# `monkeypatch.setattr` меняет атрибут ПОСЛЕ того, как сверка отработала. Поэтому обе сверки жили
+# без единого красного: они выглядели работающими и не были доказаны ничем.
+#
+# Способ — загрузить МУТИРОВАННЫЙ ИСХОДНИК в отдельное пространство имён: тело модуля выполняется
+# заново, и сверка отрабатывает на подменённом объявлении. Продуктивный модуль при этом не трогается
+# (собственный `dict`, своё имя в `sys.modules` не регистрируется), поэтому соседние тесты видят
+# исходный `granularity_gate`.
+
+def _load_mutated_gate(old: str, new: str) -> None:
+    """Выполнить тело `granularity_gate` с одной подменённой строкой объявления."""
+    import importlib.util
+    import sys
+
+    path = _REPO / "src" / "reconcile" / "granularity_gate.py"
+    source = path.read_text(encoding="utf-8")
+    assert source.count(old) == 1, (
+        f"якорь мутации {old!r} встречается {source.count(old)} раз(а) — мутация не применилась бы "
+        "однозначно, и «красный» доказывал бы не то место"
+    )
+    mutated = source.replace(old, new)
+    assert mutated != source, "мутация не применилась — тест ничего не проверяет"
+
+    probe_name = "granularity_gate_probe"
+    spec = importlib.util.spec_from_loader(probe_name, loader=None)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    module.__file__ = str(path)
+    # Зонд регистрируется под СВОИМ именем: `@dataclass` ищет модуль объявления в `sys.modules`, и
+    # без записи разбор объявлений падал бы `AttributeError` — красный не от предмета проверки.
+    # Продуктивный `src.reconcile.granularity_gate` при этом обязан остаться ТЕМ ЖЕ объектом, иначе
+    # соседние тесты сравнивали бы классы из двух разных загрузок модуля.
+    before = sys.modules.get("src.reconcile.granularity_gate")
+    sys.modules[probe_name] = module
+    try:
+        exec(compile(mutated, str(path), "exec"), module.__dict__)
+    except Exception as exc:  # noqa: BLE001 — переносим, а не глотаем; см. ниже
+        # Зонд выполняет тело модуля заново, поэтому `GranularityViolation` внутри него — ДРУГОЙ
+        # объект класса, и `pytest.raises` по продуктивному классу его не поймал бы. Тождество
+        # правила проверяется по имени класса ЗДЕСЬ, а сообщение — узким `match=` в тесте.
+        assert type(exc).__name__ == "GranularityViolation", (
+            f"тело модуля упало не сверкой объявления, а {type(exc).__name__}: {exc}"
+        )
+        raise GranularityViolation(str(exc)) from exc
+    finally:
+        sys.modules.pop(probe_name, None)
+        assert sys.modules.get("src.reconcile.granularity_gate") is before, (
+            "загрузка зонда подменила продуктивный модуль — побочный эффект на соседние тесты"
+        )
+
+
+def test_a_term_assigned_to_no_query_is_red_on_import() -> None:
+    """`_unassigned`: объявленный член, не отнесённый ни к одному запросу, роняет импорт.
+
+    Без красного эта сверка обещала бы, что «объявление есть покрытие»: член, забытый в
+    `_TERMS_OF_QUERY`, не проверялся бы НИКОГДА, а список `DECLARED_TERMS` выглядел бы полным.
+    """
+    with pytest.raises(GranularityViolation, match=r"^G4: члены \['reserve-match'\] объявлены"):
+        _load_mutated_gate('    "B6": ("reserve-match",),', '    "B6": (),')
+
+
+def test_a_query_key_out_of_sync_with_its_name_is_red_on_import() -> None:
+    """`_mismatched`: ключ `_QUERY_SHAPES` разошёлся с `DeclaredQuery.name` — импорт падает.
+
+    Имя едет в сообщения `G6` и `G5-param` и в узкие `match=` тестов: рассинхрон дал бы ВЕРНЫЙ
+    красный с НЕВЕРНЫМ адресом, то есть починку не того места. Доказательство — то же, что у
+    `_unassigned` выше (окно 103, п. 7).
+    """
+    with pytest.raises(GranularityViolation, match=r"^G4: ключ `_QUERY_SHAPES` разошёлся"):
+        _load_mutated_gate(
+            'name="requests_src (B3 ЗаяУтв)",',
+            'name="requests_src (B3 ЗаяУтв) РАССИНХРОН",',
         )

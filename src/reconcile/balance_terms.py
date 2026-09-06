@@ -42,6 +42,7 @@ from decimal import Decimal
 
 import pyodbc
 
+from src.config import onec_conventions
 from src.config.resolved_params import (
     STATUS_APPROVED,
     SUPPLIER_KOSTROMA_CHAIN_FACTORY,
@@ -56,7 +57,6 @@ from src.reconcile.invariants import BalanceTerms, PublishedTerms
 
 logger = logging.getLogger("finplan")
 
-_SENTINEL = "3999-11-01"
 _EMPTY_SERIES = b"\x00" * 16
 
 
@@ -203,7 +203,7 @@ def invariant_is_defined(
 
 
 def _pop_params() -> tuple[object, ...]:
-    return (STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY, _SENTINEL)
+    return (STATUS_APPROVED, SUPPLIER_TOPAZ_KOYUZ, SUPPLIER_KOSTROMA_CHAIN_FACTORY, onec_conventions.SENTINEL_PERIOD_SQL)
 
 
 def _cte(as_of_pop: datetime | None, as_of_rez: datetime | None, as_of_rzm: datetime | None) -> dict[str, str]:

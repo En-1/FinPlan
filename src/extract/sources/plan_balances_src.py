@@ -48,6 +48,7 @@ from decimal import Decimal
 
 import pyodbc
 
+from src.config import onec_conventions
 from src.config.source_registry import TABLE_PLACEMENT_TURNOVERS
 from src.config.resolved_params import (
     ANALYTIC_GROUP_CHAINS,
@@ -66,7 +67,6 @@ from src.models.tab_row import TabRow
 
 logger = logging.getLogger("finplan")
 
-_SENTINEL = "3999-11-01"
 
 #: Блоки, которые этот модуль обязан переписать в КАЖДОМ прогоне — независимо от того, дали они
 #: строки или нет. Список закрытый: перепись без блока молчит ровно так же, как отсутствующий блок.
@@ -362,7 +362,7 @@ def b9b_params(period: PeriodParams) -> tuple[object, ...]:
     идёт `?` свёртки (`Период = ?` внутри CTE `opn`), затем шесть `?` внешнего запроса.
     """
     return (
-        _SENTINEL,                                   # opn: Период = ? (сентинель текущих итогов)
+        onec_conventions.SENTINEL_PERIOD_SQL,                                   # opn: Период = ? (сентинель текущих итогов)
         period.today,                                # pl.ДатаОкончанияОтгрузки >= ?
         PLAN_TYPE_WAREHOUSE_14,                      # pl.ВидПлана = ?
         ANALYTIC_GROUP_CHAINS,                       # ng.АналитическаяГруппа = ?

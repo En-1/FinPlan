@@ -184,8 +184,13 @@ LOGIC_COPIES: dict[str, tuple[tuple[ModuleType, str], ...]] = {
     "b9b-silver-chains-param": (
         (resolved_params, "ANALYTIC_GROUP_SILVER_CHAINS"),
     ),
+    # Сентинел «текущих итогов». **Копия ОДНА, и это условие, а не наблюдение** (окно 103, REQ-4):
+    # значение живёт в `src/config/onec_conventions.SENTINEL_PERIOD_SQL` и читается по имени модуля
+    # всеми четырьмя потребителями. До окна 103 литерал был записан в ЧЕТЫРЁХ модулях, а единица
+    # подменяла ОДИН, — объявленная симметрия была неверна: мутация краснела по построению
+    # (асимметричная), а расхождение трёх оставшихся копий не краснело нигде.
     "b9b-sentinel-param": (
-        (plan_balances_src, "_SENTINEL"),
+        (onec_conventions, "SENTINEL_PERIOD_SQL"),
     ),
     # --- Задача П1, предмет 1: долг симметрии правила `period` и оснастки захвата ---------------
     #

@@ -66,7 +66,7 @@ from typing import Any
 
 import pytest
 
-from src.config import resolved_params
+from src.config import onec_conventions, resolved_params
 from src.extract.sources import plan_balances_src
 from src.extract.sources.plan_balances_src import (
     DECLARED_BLOCKS,
@@ -348,7 +348,9 @@ def test_the_snapshot_sentinel_is_red_by_the_terms_rule(monkeypatch: pytest.Monk
     Подмена сентинеля увела бы блок на другой срез итогов, а текст запроса не изменился бы ни на
     символ: `?` совпадает дословно при любом значении.
     """
-    apply_symmetric(monkeypatch, "b9b-sentinel-param", plan_balances_src._SENTINEL, "2026-01-01")
+    apply_symmetric(
+        monkeypatch, "b9b-sentinel-param", onec_conventions.SENTINEL_PERIOD_SQL, "2026-01-01"
+    )
     with pytest.raises(
         GranularityViolation,
         match=r"^G5-param \[b9b-snapshot\]: значение, связываемое с 'Период = \?",
@@ -366,7 +368,7 @@ def test_binding_of_the_run_parameters() -> None:
     """
     assert build_b9b_sql(AS_OF).count("?") == 7
     assert b9b_params(PERIOD) == (
-        plan_balances_src._SENTINEL,
+        onec_conventions.SENTINEL_PERIOD_SQL,
         PERIOD.today,
         resolved_params.PLAN_TYPE_WAREHOUSE_14,
         resolved_params.ANALYTIC_GROUP_CHAINS,

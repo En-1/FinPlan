@@ -45,7 +45,7 @@
 
 from __future__ import annotations
 
-import textwrap
+import pathlib
 from dataclasses import replace
 from datetime import date, datetime
 
@@ -66,6 +66,9 @@ from src.reconcile.granularity_gate import (
 )
 from src.reconcile.granularity_gate import _QUERY_SHAPES
 from tests.support.mutations import LOGIC_COPIES, apply_symmetric
+
+#: Корень репозитория: скан от `cwd` был бы пуст при запуске pytest не из корня.
+_REPO = pathlib.Path(__file__).resolve().parents[2]
 
 AS_OF = datetime(2026, 9, 4, 9, 1, 43)
 
@@ -132,7 +135,14 @@ def test_the_docs_variant_shares_the_consumption_key() -> None:
 # --- Мутации пути регистра: возврат дефекта и его соседей -------------------------------------------
 
 def test_dropping_the_collapse_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """M-B9A-1: `GROUP BY` снят — ровно исходный дефект Ш9 (свёртки нет вовсе)."""
+    """M-B9A-1: `GROUP BY` снят — ровно исходный дефект Ш9 (свёртки нет вовсе).
+
+    **Краснеет `G5`, а не `G1`, и это записано, а не умолчано.** `_check_declared_shape` (allow-list
+    текста CTE на ИСХОДНЫХ константах) стоит в `assert_granularity` ПЕРВЫМ, поэтому подмена
+    константы упирается в него и до сверки ключа правилом `G1` дело не доходит. Доказано ровно то,
+    что написано: возврат дефекта в текст CTE не проходит молча. Само правило `G1` для этой единицы
+    доказано отдельно — тестами `..._is_proven_red_by_g1` (окно 103, REQ-2).
+    """
     apply_symmetric(
         monkeypatch,
         "b9a-placement-netto",
@@ -148,6 +158,12 @@ def test_a_wider_collapse_key_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> N
 
     Именно эта форма и оставляет дефект живым: строки, гасящие друг друга, остаются отдельными и
     погибают в фильтре `КоличествоШт > 0` до агрегации. Замер: +21 шт и 10 775 строк против 6 508.
+
+    **Краснеет `G5`, а не `G1`, и это записано, а не умолчано.** `_check_declared_shape` (allow-list
+    текста CTE на ИСХОДНЫХ константах) стоит в `assert_granularity` ПЕРВЫМ, поэтому подмена
+    константы упирается в него и до сверки ключа правилом `G1` дело не доходит. Доказано ровно то,
+    что написано: возврат дефекта в текст CTE не проходит молча. Само правило `G1` для этой единицы
+    доказано отдельно — тестами `..._is_proven_red_by_g1` (окно 103, REQ-2).
     """
     apply_symmetric(
         monkeypatch,
@@ -160,7 +176,14 @@ def test_a_wider_collapse_key_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_a_narrower_collapse_key_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """M-B9A-3: ключ УЖЕ ключа потребления (без `План`) — в одну строку сложились бы разные планы."""
+    """M-B9A-3: ключ УЖЕ ключа потребления (без `План`) — в одну строку сложились бы разные планы.
+
+    **Краснеет `G5`, а не `G1`, и это записано, а не умолчано.** `_check_declared_shape` (allow-list
+    текста CTE на ИСХОДНЫХ константах) стоит в `assert_granularity` ПЕРВЫМ, поэтому подмена
+    константы упирается в него и до сверки ключа правилом `G1` дело не доходит. Доказано ровно то,
+    что написано: возврат дефекта в текст CTE не проходит молча. Само правило `G1` для этой единицы
+    доказано отдельно — тестами `..._is_proven_red_by_g1` (окно 103, REQ-2).
+    """
     apply_symmetric(
         monkeypatch,
         "b9a-placement-netto",
@@ -187,7 +210,9 @@ def test_turning_the_population_into_a_joined_member_reddens_gate(
         "FROM fdp\nJOIN rzm ob ON ob.plan_ref = fdp.plan_ref\n"
         "JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = ob.plan_ref",
     )
-    with pytest.raises(GranularityViolation, match="G1"):
+    with pytest.raises(
+        GranularityViolation, match=r"^G1 \[b9a-placement-netto\]: CTE 'rzm' объявлен населением"
+    ):
         _gate()
 
 
@@ -234,7 +259,14 @@ def test_a_predicate_dressed_as_a_cutoff_reddens_gate(monkeypatch: pytest.Monkey
 # --- Мутации пути план-документов -------------------------------------------------------------------
 
 def test_dropping_the_docs_collapse_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """M-B9A-8: свёртка населения план-документов снята."""
+    """M-B9A-8: свёртка населения план-документов снята.
+
+    **Краснеет `G5`, а не `G1`, и это записано, а не умолчано.** `_check_declared_shape` (allow-list
+    текста CTE на ИСХОДНЫХ константах) стоит в `assert_granularity` ПЕРВЫМ, поэтому подмена
+    константы упирается в него и до сверки ключа правилом `G1` дело не доходит. Доказано ровно то,
+    что написано: возврат дефекта в текст CTE не проходит молча. Само правило `G1` для этой единицы
+    доказано отдельно — тестами `..._is_proven_red_by_g1` (окно 103, REQ-2).
+    """
     apply_symmetric(
         monkeypatch,
         "b9a-docs-placement",
@@ -246,7 +278,14 @@ def test_dropping_the_docs_collapse_reddens_gate(monkeypatch: pytest.MonkeyPatch
 
 
 def test_returning_ka_to_the_docs_key_reddens_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """M-B9A-9: `КлючиАналитики` возвращены в ключ свёртки вычитаемого — дефект Ш9 в ветке docs."""
+    """M-B9A-9: `КлючиАналитики` возвращены в ключ свёртки вычитаемого — дефект Ш9 в ветке docs.
+
+    **Краснеет `G5`, а не `G1`, и это записано, а не умолчано.** `_check_declared_shape` (allow-list
+    текста CTE на ИСХОДНЫХ константах) стоит в `assert_granularity` ПЕРВЫМ, поэтому подмена
+    константы упирается в него и до сверки ключа правилом `G1` дело не доходит. Доказано ровно то,
+    что написано: возврат дефекта в текст CTE не проходит молча. Само правило `G1` для этой единицы
+    доказано отдельно — тестами `..._is_proven_red_by_g1` (окно 103, REQ-2).
+    """
     apply_symmetric(
         monkeypatch,
         "b9a-docs-collected",
@@ -266,7 +305,9 @@ def test_returning_ka_to_the_docs_join_reddens_gate(monkeypatch: pytest.MonkeyPa
         "sob.req = plc.req AND sob.nom = plc.nom AND sob.ka = plc.ka "
         "AND sob.plan_ref = plc.plan_ref",
     )
-    with pytest.raises(GranularityViolation, match="G1"):
+    with pytest.raises(
+        GranularityViolation, match=r"^G1 \[b9a-docs-collected\]: соединение идёт парами"
+    ):
         _gate(from_docs=True)
 
 
@@ -278,7 +319,9 @@ def test_swapped_pairing_of_the_docs_join_reddens_gate(monkeypatch: pytest.Monke
         "sob.req = plc.req AND sob.nom = plc.nom AND sob.plan_ref = plc.plan_ref",
         "sob.req = plc.nom AND sob.nom = plc.req AND sob.plan_ref = plc.plan_ref",
     )
-    with pytest.raises(GranularityViolation, match="G1"):
+    with pytest.raises(
+        GranularityViolation, match=r"^G1 \[b9a-docs-collected\]: соединение идёт парами"
+    ):
         _gate(from_docs=True)
 
 
@@ -343,7 +386,10 @@ _POP_TERM = DeclaredTerm(
 def test_population_role_rejects_a_joined_cte() -> None:
     """Объявлено «население», а CTE присоединяется — отказ, а не проход."""
     sql = "WITH rzm AS (\n SELECT Заявка FROM t\n GROUP BY Заявка\n)\nSELECT * FROM pop\nJOIN rzm r ON r.Заявка = pop.Заявка"
-    with pytest.raises(GranularityViolation, match="G1"):
+    with pytest.raises(
+        GranularityViolation,
+        match=r"^G1 \[b9a-placement-netto\]: CTE 'rzm' объявлен населением",
+    ):
         assert_granularity(sql, terms=(_POP_TERM,), as_of=None)
 
 
@@ -618,6 +664,58 @@ def test_the_population_key_is_proven_red_by_g1(monkeypatch: pytest.MonkeyPatch)
         assert_granularity(_sql(), terms=(patched,), as_of=None)
 
 
+def test_the_docs_population_key_is_proven_red_by_g1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сверка ключа свёртки НАСЕЛЕНИЯ ветки docs правилом `G1` — доказана красным (окно 103, REQ-2).
+
+    Мутации `M-B9A-8` и `M-B9A-3` краснеют на `G5` (allow-list константы стоит первым), поэтому до
+    окна 103 у этой единицы «красный есть» означало «красный не тот». Метод — тот же, что у
+    `test_the_population_key_is_proven_red_by_g1`: мутация вносится ВМЕСТЕ с обновлением объявленной
+    формы, `G5` проходит, и красный обязан прийти от `G1`. `required_shape` подменяется в ТЕСТЕ, а
+    не в объявлении: в проде обе проверки стоят на месте и в том же порядке.
+    """
+    old = "GROUP BY pt.Заявка, pt.Номенклатура, pt.Ссылка"
+    new = "GROUP BY pt.Заявка, pt.Номенклатура"
+    apply_symmetric(monkeypatch, "b9a-docs-placement", old, new)
+
+    term = next(t for t in DECLARED_TERMS_B9A_DOCS if t.unit == "b9a-docs-placement")
+    assert isinstance(term.required_shape, str)
+    patched = replace(term, required_shape=term.required_shape.replace(old, new))
+    assert patched.required_shape != term.required_shape, (
+        "объявленная форма не изменилась — G5 краснел бы первым, и G1 остался бы недоказан"
+    )
+
+    with pytest.raises(
+        GranularityViolation,
+        match=r"^G1 \[b9a-docs-placement\]: ключ свёртки населения",
+    ):
+        assert_granularity(_sql(from_docs=True), terms=(patched,), as_of=None)
+
+
+def test_the_docs_collected_key_is_proven_red_by_g1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сверка ключа свёртки ЧЛЕНА ветки docs правилом `G1` — доказана красным (окно 103, REQ-2).
+
+    Отдельно от населения: у члена `G1` задаёт три вопроса (сторона, парность, ключ), и красный от
+    первых двух ничего не говорит о третьем. Мутация — возврат дефекта Ш9 (`КлючиАналитики` в ключ
+    свёртки); условие соединения живёт во ВНЕШНЕМ тексте и не трогается, поэтому вопросы про
+    сторону и парность проходят, и `match=` пришпиливает именно сверку ключа.
+    """
+    old = "GROUP BY Заявка, Номенклатура, План"
+    new = "GROUP BY Заявка, Номенклатура, КлючиАналитики, План"
+    apply_symmetric(monkeypatch, "b9a-docs-collected", old, new)
+
+    term = next(t for t in DECLARED_TERMS_B9A_DOCS if t.unit == "b9a-docs-collected")
+    assert isinstance(term.required_shape, str)
+    patched = replace(term, required_shape=term.required_shape.replace(old, new))
+    assert patched.required_shape != term.required_shape, (
+        "объявленная форма не изменилась — G5 краснел бы первым, и G1 остался бы недоказан"
+    )
+
+    with pytest.raises(
+        GranularityViolation, match=r"^G1 \[b9a-docs-collected\]: ключ свёртки "
+    ):
+        assert_granularity(_sql(from_docs=True), terms=(patched,), as_of=None)
+
+
 # --- Задача П1: объявление внешней формы обязано быть fail-closed -----------------------------------
 
 def test_a_copy_without_a_declared_outer_shape_is_rejected(
@@ -636,32 +734,57 @@ def test_a_copy_without_a_declared_outer_shape_is_rejected(
 
 
 def test_the_productive_call_never_omits_the_outer_shape() -> None:
-    """Продуктивный вызов гейта ВСЕГДА передаёт `query` — G6 нельзя выключить умолчанием.
+    """НИ ОДИН вызов `assert_granularity` в `src/**` не опускает `query` — G6 не выключить умолчанием.
 
     `assert_granularity(..., query=None)` существует ради тестов, проверяющих одно правило на
     синтетическом тексте. Умолчание — это ровно тот «молчаливый способ остаться вне allow-list»,
     против которого написан fail-closed `_QUERY_SHAPES`, только на уровне ВЫЗОВА (найдено гейтом
-    `review` окна 101). Продуктивный вызов один — `assert_granularity_all_copies`, — и он обязан
-    передавать форму; проверяем это по исходному тексту, а не «мы же помним».
+    `review` окна 101). Этим тестом держится решение оставить `query=None` умолчанием, поэтому он
+    обязан покрывать ровно то, что обещает.
+
+    **Прежняя редакция обещала больше, чем проверяла** (окно 103, REQ-3): она читала исходник
+    ОДНОЙ функции `assert_granularity_all_copies` и ловила только `ast.Name`. Вызов через атрибут
+    (`granularity_gate.assert_granularity(...)`) и вызов из ЛЮБОГО другого модуля `src/**` проходили
+    мимо — то есть «продуктивный вызов всегда передаёт форму» было бы зелёным ровно до того дня,
+    когда появился бы второй вызов. Теперь сканируется всё дерево `src/**/*.py`, обе формы вызова.
+
+    Путь берётся от корня репозитория, а не от `cwd`: скан от текущего каталога был бы пуст при
+    запуске `pytest` не из корня, и полнота вышла бы вакуумной.
     """
     import ast
-    import inspect
 
-    source = inspect.getsource(granularity_gate.assert_granularity_all_copies)
-    tree = ast.parse(textwrap.dedent(source))
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "assert_granularity"
-    ]
-    assert calls, "продуктивный вызов `assert_granularity` исчез — тест смотрит не туда"
-    for call in calls:
-        assert any(kw.arg == "query" for kw in call.keywords), (
-            "продуктивный вызов `assert_granularity` не передаёт `query` — правило G6 выключено "
-            "умолчанием, и внешний текст запроса снова вне allow-list"
-        )
+    def _is_target(func: ast.expr) -> bool:
+        # Обе формы вызова: по имени (`assert_granularity(...)`) и через атрибут модуля
+        # (`granularity_gate.assert_granularity(...)`). Ловить только первую — это и есть обещание
+        # шире проверки: вторая форма законна, встречается в проекте и прошла бы мимо.
+        if isinstance(func, ast.Name):
+            return func.id == "assert_granularity"
+        return isinstance(func, ast.Attribute) and func.attr == "assert_granularity"
+
+    src_root = _REPO / "src"
+    scanned: list[pathlib.Path] = sorted(src_root.rglob("*.py"))
+    assert scanned, f"скан не нашёл ни одного модуля в {src_root} — «полнота» теста вакуумна"
+
+    calls: list[str] = []
+    missing: list[str] = []
+    for path in scanned:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not _is_target(node.func):
+                continue
+            where = f"{path.relative_to(_REPO).as_posix()}:{node.lineno}"
+            calls.append(where)
+            if not any(kw.arg == "query" for kw in node.keywords):
+                missing.append(where)
+
+    assert calls, (
+        "в `src/**` не найдено НИ ОДНОГО вызова `assert_granularity` — скан ищет не то, и «G6 "
+        "нельзя выключить умолчанием» доказано пустым множеством"
+    )
+    assert not missing, (
+        f"вызовы {missing} не передают `query` — правило G6 выключено умолчанием, и внешний текст "
+        "запроса снова вне allow-list. Передайте объявленную форму из `copies_with_terms()`"
+    )
 
 
 def test_an_undeclared_gap_must_name_what_covers_it() -> None:

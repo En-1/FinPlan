@@ -20,12 +20,12 @@ from decimal import Decimal
 
 import pyodbc
 
+from src.config import onec_conventions
 from src.db.connection import fetch_all
 from src.db.cutoff import as_of_clause
 
 logger = logging.getLogger("finplan")
 
-_SENTINEL = "3999-11-01"
 _ITOGI = "bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок.Итоги]"
 _MOVES = "bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиЗаявок]"
 
@@ -143,7 +143,7 @@ def check_request_balances(
     conn: pyodbc.Connection, snapshot_vintage: datetime
 ) -> RequestBalancesCheck:
     """Сверить агрегат движений на момент снимка `.Итоги` со значениями снимка (FR-011)."""
-    row = fetch_all(conn, _SQL.format(cut=as_of_clause(snapshot_vintage, "")), (_SENTINEL,))[0]
+    row = fetch_all(conn, _SQL.format(cut=as_of_clause(snapshot_vintage, "")), (onec_conventions.SENTINEL_PERIOD_SQL,))[0]
     netto_row = fetch_all(conn, _NETTO_MOVES.format(cut=as_of_clause(snapshot_vintage, "")))[0]
     result = RequestBalancesCheck(
         snapshot_vintage=snapshot_vintage,

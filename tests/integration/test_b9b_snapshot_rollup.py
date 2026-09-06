@@ -29,9 +29,9 @@ import pytest
 from src.config.settings import load_mssql_settings, load_retry_settings
 from src.db.connection import fetch_all, get_connection
 from src.db.freshness import decide_as_of, snapshot
+from src.config import onec_conventions
 from src.extract.sources.plan_balances_src import (
     _B9B_SNAPSHOT,
-    _SENTINEL,
     b9b_params,
     build_b9b_sql,
     fetch_plan_balances,
@@ -83,13 +83,13 @@ def test_the_rollup_collapses_the_reference_key(conn) -> None:  # type: ignore[n
         "SELECT COUNT(*) AS n, SUM(КоличествоШтКПоступлению) AS qty "
         "FROM bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиПланов.Итоги] "
         f"WHERE Период = ? AND AdmDeleted IS NULL AND {key}",
-        (_SENTINEL,),
+        (onec_conventions.SENTINEL_PERIOD_SQL,),
     )[0]
     after = fetch_all(
         conn,
         "WITH " + _B9B_SNAPSHOT + f"\nSELECT COUNT(*) AS n, SUM(КоличествоШтКПоступлению) AS qty "
         f"FROM opn WHERE {key}",
-        (_SENTINEL,),
+        (onec_conventions.SENTINEL_PERIOD_SQL,),
     )[0]
 
     if before.n == 0:

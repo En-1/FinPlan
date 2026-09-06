@@ -914,7 +914,7 @@ DECLARED_TERMS: tuple[DeclaredTerm, ...] = (
         bound_params=(
             DeclaredParam(
                 predicate="Период = ? — период-сентинель текущих итогов `.Итоги`",
-                constants=(("src.extract.sources.plan_balances_src", "_SENTINEL"),),
+                constants=(("src.config.onec_conventions", "SENTINEL_PERIOD_SQL"),),
                 expected="3999-11-01",
             ),
         ),
