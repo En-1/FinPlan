@@ -45,8 +45,7 @@ import pytest
 
 from src.capture.grains import real_month_start
 from src.config.resolved_params import PROP_PLAN_DATE_MARK
-from src.config.settings import load_mssql_settings, load_retry_settings
-from src.db.connection import fetch_all, get_connection
+from src.db.connection import fetch_all
 from src.extract.sources import plan_balances_src
 
 pytestmark = pytest.mark.data_dependent
@@ -80,12 +79,6 @@ def _expression(sql: str, column: str) -> str:
         "ВМЕСТЕ с ней: иначе он исполнял бы выражение, которого в прогоне нет.\n"
         + _FIND_STUBS_HINT
     )
-
-
-@pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
 
 
 def test_the_plan_date_attribute_expression_nulls_the_stub(conn) -> None:  # type: ignore[no-untyped-def]

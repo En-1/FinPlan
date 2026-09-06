@@ -105,15 +105,6 @@ def _mutate(monkeypatch, module, attr: str, pairs) -> None:  # type: ignore[no-u
 
 
 @pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    from src.config.settings import load_mssql_settings, load_retry_settings
-    from src.db.connection import get_connection
-
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
-
-
-@pytest.fixture(scope="module")
 def as_of(conn):  # type: ignore[no-untyped-def]
     from src.config.settings import load_as_of_thresholds
     from src.db.freshness import decide_as_of, snapshot

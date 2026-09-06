@@ -181,3 +181,24 @@ def test_every_production_query_touches_a_guarded_table(name: str) -> None:
     sql = production_queries()[name]
     guarded = {t for t, _ in referenced_tables(sql) if t in TABLES_WITH_ADMDELETED}
     assert guarded, f"{name} не читает ни одной таблицы с AdmDeleted — проверка была бы пустой"
+
+
+def test_the_ab_probe_removes_the_productive_filter() -> None:
+    """Константа `FILTER` живого A/B дословно входит в продуктивный текст запроса.
+
+    Проверка ЧИСТО ТЕКСТОВАЯ, поэтому живёт здесь, в наборе кода, гейтящем MR (окно 103, группа D).
+    Раньше она стояла в `tests/integration/test_reservations_soft_delete.py` под маркером
+    `data_dependent` — то есть вне набора, который гейтит MR, и вне прогона, которым сдают правку:
+    расхождение константы с продуктивным текстом дошло бы до владельца набора данных, а не до
+    автора правки. Ирония в том, что предмет проверки — именно защита от расхождения.
+
+    Разойдись `FILTER` с текстом — A/B «до» перестал бы отличаться от «после», и все три
+    утверждения того модуля стали бы тождествами: сравнение текста самого с собой.
+    """
+    from src.extract.reservations import RESERVATIONS_QUERY
+    from tests.integration.test_reservations_soft_delete import FILTER
+
+    assert FILTER in RESERVATIONS_QUERY, (
+        f"константа FILTER={FILTER!r} не входит в RESERVATIONS_QUERY — A/B живого прогона снимал бы "
+        "фильтр со своей копии текста, а не с продуктивной, и сравнивал бы текст сам с собой"
+    )

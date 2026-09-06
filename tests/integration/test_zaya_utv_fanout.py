@@ -42,8 +42,7 @@ from src.config.resolved_params import (
     SUPPLIER_KOSTROMA_CHAIN_FACTORY,
     SUPPLIER_TOPAZ_KOYUZ,
 )
-from src.config.settings import load_mssql_settings, load_retry_settings
-from src.db.connection import fetch_all, get_connection
+from src.db.connection import fetch_all
 from src.db.cutoff import as_of_clause
 from src.db.freshness import decide_as_of, snapshot
 from src.extract.sources.requests_src import fetch_zaya_utv
@@ -93,12 +92,6 @@ WHERE rez.docs > 1 AND z.Авторезервирование = 0x00 AND z.Пр�
   AND z.ДатаУтверждения >= '{PERIOD.date1.isoformat()}'
 ORDER BY rez.docs DESC
 """
-
-
-@pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
 
 
 @pytest.fixture(scope="module")

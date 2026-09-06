@@ -43,8 +43,7 @@ from decimal import Decimal
 
 import pytest
 
-from src.config.settings import load_mssql_settings, load_retry_settings
-from src.db.connection import fetch_all, get_connection
+from src.db.connection import fetch_all
 from src.db.freshness import decide_as_of, snapshot
 from src.extract.sources.balances_src import fetch_balances
 from src.models.run_metadata import PeriodParams
@@ -104,12 +103,6 @@ PERIOD = PeriodParams(
     date0=date(2018, 10, 1), date1=date(2026, 5, 1), date2=date(2026, 6, 1), date3=date(2026, 7, 1),
     today=date(2026, 7, 24), shipping_end1=date(2026, 1, 1), shipping_end2=date(2026, 12, 31),
 )
-
-
-@pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
 
 
 @pytest.fixture(scope="module")

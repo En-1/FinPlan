@@ -44,8 +44,7 @@ from src.config.resolved_params import (
     PLAN_TYPE_WAREHOUSE_14,
     PROP_PLAN_DATE_MARK,
 )
-from src.config.settings import load_mssql_settings, load_retry_settings
-from src.db.connection import fetch_all, get_connection
+from src.db.connection import fetch_all
 from src.db.cutoff import as_of_clause
 from src.db.freshness import decide_as_of, snapshot
 from src.extract.sources.plan_balances_src import fetch_plan_balances
@@ -98,12 +97,6 @@ LEFT JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] z ON z.Сс�
 WHERE k.collapsed > 0 AND k.rowwise > k.collapsed
 ORDER BY k.rowwise - k.collapsed DESC
 """
-
-
-@pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
 
 
 @pytest.fixture(scope="module")

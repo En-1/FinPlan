@@ -68,8 +68,7 @@ from src.config.resolved_params import (
     ORG_ZOLOTO_I_STIL,
     PLAN_TYPE_EXCLUDED_RECUT,
 )
-from src.config.settings import load_mssql_settings, load_retry_settings
-from src.db.connection import fetch_all, get_connection
+from src.db.connection import fetch_all
 from src.db.freshness import decide_as_of, snapshot
 from src.extract.sources.fact_plan import fetch_fact_brak
 from src.models.run_metadata import PeriodParams
@@ -147,12 +146,6 @@ GROUP BY pl.Номер
 HAVING COUNT(*) >= 5
 ORDER BY COUNT(*) DESC
 """
-
-
-@pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
 
 
 @pytest.fixture(scope="module")

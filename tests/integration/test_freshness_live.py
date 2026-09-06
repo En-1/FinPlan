@@ -8,22 +8,13 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-import pytest
 
 from src.config.settings import (
     load_as_of_thresholds,
-    load_mssql_settings,
-    load_retry_settings,
 )
 from src.config.source_registry import REGISTRY, snapshot_tables
-from src.db.connection import fetch_all, get_connection
+from src.db.connection import fetch_all
 from src.db.freshness import decide_as_of, propagation_check, snapshot
-
-
-@pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
 
 
 def test_snapshot_covers_whole_registry(conn) -> None:  # type: ignore[no-untyped-def]

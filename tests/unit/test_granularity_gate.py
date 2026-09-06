@@ -1123,3 +1123,32 @@ def test_a_query_key_out_of_sync_with_its_name_is_red_on_import() -> None:
             'name="requests_src (B3 ЗаяУтв)",',
             'name="requests_src (B3 ЗаяУтв) РАССИНХРОН",',
         )
+
+
+def test_the_branched_copies_are_named_explicitly_and_completely() -> None:
+    """`_BRANCHED_BY_SOURCE` объявлен явно и согласован с `_QUERY_SHAPES` — окно 103, группа D.
+
+    Ветвление ключа формы раньше опознавалось по ПРЕФИКСУ имени копии
+    (`name.startswith("plan_balances_src (B9a")`). Префикс — это необъявленное утверждение «любая
+    будущая копия с таким началом имени раздваивается по варианту источника»; проверял его никто,
+    а ошибиться он мог молча: копия без пары форм получила бы ключ, которого нет в allow-list.
+
+    Здесь сверяется ровно то, что комментарий у объявления обещает: у каждого имени из множества
+    есть ОБЕ формы, `/register` и `/docs`, и лишних ветвлений в allow-list нет.
+    """
+    from src.reconcile.granularity_gate import _BRANCHED_BY_SOURCE, _QUERY_SHAPES
+
+    assert _BRANCHED_BY_SOURCE, "множество пусто — сверка ниже доказывала бы пустоту"
+    for name in _BRANCHED_BY_SOURCE:
+        missing = [b for b in ("register", "docs") if f"{name}/{b}" not in _QUERY_SHAPES]
+        assert not missing, (
+            f"копия {name!r} объявлена раздваивающейся, но форм {missing} нет в `_QUERY_SHAPES` — "
+            "прогон дал бы красный G4 на ветке, которую никто не объявлял"
+        )
+
+    branched_in_shapes = {key.rsplit("/", 1)[0] for key in _QUERY_SHAPES if key.endswith(("/register", "/docs"))}
+    assert branched_in_shapes == set(_BRANCHED_BY_SOURCE), (
+        f"allow-list содержит раздвоенные формы для {sorted(branched_in_shapes)}, а объявлено "
+        f"{sorted(_BRANCHED_BY_SOURCE)} — одно из двух объявлений неверно, и «ключ соберётся» "
+        "держалось бы на совпадении имён"
+    )

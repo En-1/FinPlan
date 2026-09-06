@@ -27,40 +27,50 @@ from datetime import date, datetime
 
 import pytest
 
-from src.config.settings import load_mssql_settings, load_retry_settings
-from src.db.connection import fetch_all, get_connection
+from src.db.connection import fetch_all
+from src.db.cutoff import as_of_clause
 from src.db.freshness import decide_as_of, snapshot
-from src.extract.reservations import (
-    RESERVATIONS_QUERY,
-    apply_reservations,
-    build_reservations_sql,
-)
+from src.extract.reservations import apply_reservations, build_reservations_sql
 from src.extract.requests import RequestsFilter, extract_requests
 
 pytestmark = pytest.mark.data_dependent
 
+#: Снимаемый фильтр. Тождество этой константы продуктивному тексту держит
+#: `tests/unit/test_admdeleted_gate.py::test_the_ab_probe_removes_the_productive_filter`
+#: — она в наборе КОДА, потому что проверка текстовая и обязана гейтить MR (окно 103).
 FILTER = " AND rt.AdmDeleted IS NULL"
 
 #: Ключи, у которых ВСЕ строки табличной части мягко удалены, — то есть ровно те, что убирает правка.
 #: Считается независимо от обеих сторон A/B: сравнение двух множеств говорит, что они различаются, но
 #: не ПОЧЕМУ.
-DEAD_ONLY_KEYS = """
+#:
+#: **Отсечка `as_of` обязательна и стоит на ТЕХ ЖЕ алиасах, что в продуктивном тексте** (окно 103,
+#: п. 11 / REQ-8). Раньше эта сторона читала БД без отсечки, а обе стороны A/B — с ней. Разности
+#: сегодня нулевые, поэтому дефект латентный, а не наблюдаемый: ключ, вставленный в BI ПОСЛЕ
+#: `as_of`, попадал бы в мёртвые ключи и не попадал бы в разность сторон — и `dead_not_removed` дал
+#: бы красный от ДРЕЙФА, а не от дефекта. Ложный красный вреден так же, как пропуск: он приучает
+#: обходить проверку.
+_DEAD_ONLY_KEYS = """
 SELECT rt.Заявка AS request_ref, rt.Номенклатура AS nomenclature_ref
 FROM bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада.Товары] rt
 JOIN bigsoft5_bi_storage.dbo.[Документы.РезервированиеТоваровСоСклада] r ON r.Ссылка = rt.Ссылка
-WHERE r.Проведен = 0x01
+WHERE r.Проведен = 0x01{cut}
 GROUP BY rt.Заявка, rt.Номенклатура
 HAVING SUM(CASE WHEN rt.AdmDeleted IS NULL THEN 1 ELSE 0 END) = 0
 """
 
+
+def dead_only_keys(as_of: datetime | None) -> str:
+    """Текст мёртвых ключей под ТУ ЖЕ отсечку, что и обе стороны A/B.
+
+    `as_of_clause(as_of, "rt", "r")` — дословно то же выражение и те же алиасы, что в
+    `build_reservations_sql`: собственная редакция отсечки разошлась бы с продуктивной молча, и обе
+    стороны сравнения читали бы РАЗНОЕ население (`ai/anti-patterns.md`, «сегодня против вчера»).
+    """
+    return _DEAD_ONLY_KEYS.format(cut=as_of_clause(as_of, "rt", "r"))
+
 #: Период сверки — только чтобы у населения заявок была граница; на резерв он не влияет.
 PERIOD_DATE1 = date(2026, 6, 1)
-
-
-@pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
 
 
 @pytest.fixture(scope="module")
@@ -96,8 +106,9 @@ def test_the_filter_removes_exactly_the_keys_without_live_rows(conn, as_of, side
     n_before = _count(conn, before)
     n_after = _count(conn, after)
     added = _count(conn, f"{after}\nEXCEPT\n{before}")
-    removed_not_dead = _count(conn, f"({before}\nEXCEPT\n{after})\nEXCEPT\n{DEAD_ONLY_KEYS}")
-    dead_not_removed = _count(conn, f"{DEAD_ONLY_KEYS}\nEXCEPT\n({before}\nEXCEPT\n{after})")
+    dead = dead_only_keys(as_of)
+    removed_not_dead = _count(conn, f"({before}\nEXCEPT\n{after})\nEXCEPT\n{dead}")
+    dead_not_removed = _count(conn, f"{dead}\nEXCEPT\n({before}\nEXCEPT\n{after})")
 
     assert added == 0, f"правка обязана только сужать множество ключей, а добавила {added}"
 
@@ -108,7 +119,7 @@ def test_the_filter_removes_exactly_the_keys_without_live_rows(conn, as_of, side
             "мягко удалёнными строками, поэтому A/B нечего показать. Это НЕ «правка не нужна» — "
             "механизм доказан мутацией в наборе кода "
             "(tests/unit/test_admdeleted_gate.py::test_the_reservations_filter_is_proven_red). "
-            "Найти замену: выполнить запрос из константы DEAD_ONLY_KEYS этого модуля; непустой "
+            "Найти замену: выполнить запрос сборщика dead_only_keys(as_of) этого модуля; непустой "
             "результат означает, что живой случай вернулся."
         )
 
@@ -172,7 +183,7 @@ def test_the_effect_on_published_numbers_is_named(conn, as_of, sides) -> None:  
             "истинны по построению `apply_reservations` и подтвердили бы что угодно. Найти "
             "замену: убранные ключи обязаны пересекаться с населением заявок — расширьте окно "
             "PERIOD_DATE1 этого модуля или проверьте, что extract_requests возвращает те же "
-            "заявки, к которым относятся ключи из DEAD_ONLY_KEYS."
+            "заявки, к которым относятся ключи из dead_only_keys(as_of)."
         )
 
     # Тождества, а не измерения: `apply_reservations` строк не добавляет и количеств не трогает.
@@ -185,7 +196,3 @@ def test_the_effect_on_published_numbers_is_named(conn, as_of, sides) -> None:  
         f"(ключей резерва убрано {len(removed)})"
     )
 
-
-def test_the_productive_query_carries_the_filter() -> None:
-    """Страховка от расхождения: A/B снимает фильтр с ПРОДУКТИВНОГО текста, а не со своей копии."""
-    assert FILTER in RESERVATIONS_QUERY

@@ -1791,10 +1791,12 @@ def copies_with_terms(
     copies: dict[str, tuple[str, tuple[DeclaredTerm, ...], DeclaredQuery]] = {}
     for name, (sql, terms) in with_terms.items():
         # Раздваивается по ветке ТОЛЬКО B9a: у B9b текст один, и приписанная ветка дала бы ключ,
-        # которого нет в `_QUERY_SHAPES`, — то есть ложный красный G4 (окно 102).
-        shape_key = (
-            f"{name}/{b9a_branch}" if name.startswith("plan_balances_src (B9a") else name
-        )
+        # которого нет в `_QUERY_SHAPES`, — то есть ложный красный G4 (окно 102). Имена перечислены
+        # ЯВНО, а не опознаются по префиксу: префикс `plan_balances_src (B9a` — это утверждение
+        # «любая будущая копия с таким началом имени раздваивается по ветке», которого никто не
+        # проверял. Явное множество врёт громко (ключа нет в `_QUERY_SHAPES` → красный G4), а
+        # префикс — молча (окно 103, группа D).
+        shape_key = f"{name}/{b9a_branch}" if name in _BRANCHED_BY_SOURCE else name
         try:
             query = _QUERY_SHAPES[shape_key]
         except KeyError:
@@ -1806,6 +1808,13 @@ def copies_with_terms(
             ) from None
         copies[name] = (sql, terms, query)
     return copies
+
+
+#: Копии, у которых внешняя форма раздваивается по варианту источника размещения.
+#:
+#: Перечислены явно и сверяются с ключами `_QUERY_SHAPES` тестом полноты: имя, попавшее сюда без
+#: пары форм `/register` и `/docs`, даёт красный `G4` на первом же прогоне, а не тихий пропуск.
+_BRANCHED_BY_SOURCE: frozenset[str] = frozenset({"plan_balances_src (B9a ОстатокПланов)"})
 
 
 def assert_granularity_all_copies(

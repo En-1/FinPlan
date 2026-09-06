@@ -26,10 +26,10 @@ from datetime import date, datetime
 
 import pytest
 
-from src.config.settings import load_mssql_settings, load_retry_settings
-from src.db.connection import fetch_all, get_connection
+from src.db.connection import fetch_all
 from src.db.freshness import decide_as_of, snapshot
 from src.config import onec_conventions
+from src.config.resolved_params import PLAN_TYPE_WAREHOUSE_14
 from src.extract.sources.plan_balances_src import (
     _B9B_SNAPSHOT,
     b9b_params,
@@ -58,12 +58,6 @@ PERIOD = PeriodParams(
     date3=date(2026, 8, 1), today=date(2026, 9, 5),
     shipping_end1=date(2026, 1, 1), shipping_end2=date(2026, 12, 31),
 )
-
-
-@pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
 
 
 @pytest.fixture(scope="module")
@@ -128,7 +122,7 @@ def test_the_block_population_is_empty_and_that_is_measured(conn, as_of) -> None
         "bigsoft5_bi_storage.dbo.[РегистрыНакопления.ОстаткиПланов.Итоги] op "
         "JOIN bigsoft5_bi_storage.dbo.[Документы.План] pl ON pl.Ссылка = op.План "
         "WHERE pl.ВидПлана = ?",
-        (b9b_params(PERIOD)[2],),
+        (PLAN_TYPE_WAREHOUSE_14,),
     )[0].n
 
     assert in_register == 0, (

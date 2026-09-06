@@ -20,10 +20,7 @@ import pytest
 
 from src.config.settings import (
     load_as_of_thresholds,
-    load_mssql_settings,
-    load_retry_settings,
 )
-from src.db.connection import get_connection
 from src.db.freshness import decide_as_of, snapshot
 from src.extract.sources import balances_src
 from src.models.errors import InvariantError
@@ -42,12 +39,6 @@ PERIOD = PeriodParams(
     date0=date(2018, 10, 1), date1=date(2026, 5, 1), date2=date(2026, 6, 1), date3=date(2026, 7, 1),
     today=date(2026, 7, 24), shipping_end1=date(2026, 1, 1), shipping_end2=date(2026, 12, 31),
 )
-
-
-@pytest.fixture(scope="module")
-def conn():  # type: ignore[no-untyped-def]
-    with get_connection(load_mssql_settings(), load_retry_settings()) as c:
-        yield c
 
 
 @pytest.fixture(scope="module")
