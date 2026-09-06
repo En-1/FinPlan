@@ -799,6 +799,7 @@ def capture_cmd(
     from src.capture.analytic_groups import load_register_groups
     from src.capture.publisher import CapturePublisher
     from src.capture.service import build_capture, check_readiness, publish_local
+    from src.capture.validate import CaptureValidationError, rejection_summary
     from src.capture.store import LocalCaptureStore
     from src.config.settings import (
         load_capture_dir,
@@ -870,10 +871,21 @@ def capture_cmd(
         tab = build_tab(
             conn, period, decision.as_of, placement_from_docs=False, request_source=req_source
         )
-        result = build_capture(
-            conn, register_groups, tab, cast(Grain, grain), decision, freshness, thresholds,
-            readiness, applied_as_of=decision.as_of,
-        )
+        # Отказ инварианта — ЕДИНСТВЕННЫЙ исход, при котором прогон завершается, не напечатав ни
+        # строки паспорта: версия не создаётся, `publish_local` ниже не выполняется. Без сводки
+        # снаружи виден только код возврата 18 и строка в `stderr` — то есть «ошибка», а не «сорвался
+        # INV-9». Для INV-9 это принципиально: он срабатывает по качеству мастер-данных 1С, не по
+        # нашему дефекту, поэтому отказ приходит без предупреждения и незамеченным означает
+        # незамеченный пропуск ЦЕЛОГО прогона (окно 103, REQ-6). Исключение ПЕРЕподнимается: код
+        # возврата, лог и отказ от публикации остаются ровно теми же — добавлена только видимость.
+        try:
+            result = build_capture(
+                conn, register_groups, tab, cast(Grain, grain), decision, freshness, thresholds,
+                readiness, applied_as_of=decision.as_of,
+            )
+        except CaptureValidationError as exc:
+            click.echo(json.dumps(rejection_summary(exc), ensure_ascii=False, indent=2))
+            raise
 
     meta = publish_local(store, result)
 

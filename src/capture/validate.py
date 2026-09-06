@@ -25,7 +25,25 @@ _REF_FIELDS = ("request_ref", "plan_ref", "cw_ref", "nomenclature_ref")
 
 
 class CaptureValidationError(CaptureInvalidError):
-    """Захват нарушает инварианты — отклонён, предыдущая версия остаётся действующей."""
+    """Захват нарушает инварианты — отклонён, предыдущая версия остаётся действующей.
+
+    Несёт нарушения СТРУКТУРНО (`violations`, `codes`), а не только текстом сообщения. Причина —
+    наблюдаемость (окно 103, REQ-6): сводка отказа обязана назвать коды инвариантов, а разбирать их
+    обратно из готовой строки значило бы завести вторую запись формата сообщения, которая разошлась
+    бы с первой молча.
+    """
+
+    def __init__(self, message: str, violations: "tuple[Violation, ...]" = ()) -> None:
+        super().__init__(message)
+        self.violations = violations
+
+    @property
+    def codes(self) -> tuple[str, ...]:
+        """Коды нарушенных инвариантов в порядке проверки, без повторов."""
+        seen: dict[str, None] = {}
+        for violation in self.violations:
+            seen.setdefault(violation.code, None)
+        return tuple(seen)
 
 
 @dataclass(frozen=True)
@@ -248,5 +266,32 @@ def assert_valid(
     )
     if violations:
         raise CaptureValidationError(
-            "захват отклонён, нарушены инварианты:\n" + "\n".join(f"  - {v}" for v in violations)
+            "захват отклонён, нарушены инварианты:\n" + "\n".join(f"  - {v}" for v in violations),
+            tuple(violations),
         )
+
+
+def rejection_summary(exc: CaptureValidationError) -> dict[str, object]:
+    """Сводка ОТКАЗА захвата — то, что прогон печатает вместо паспорта версии.
+
+    ## Зачем она есть (окно 103, REQ-6)
+
+    `assert_valid` поднимается ДО `publish_local`, поэтому при нарушении инварианта версия захвата
+    не создаётся и паспорт (`row_count`, отпечаток, счётчики) не печатается вовсе. Прогон при этом
+    завершается кодом 18 и строкой в `stderr` — громко, но **бесструктурно**: планировщик и
+    оператор видят «ошибка», а не «сорвался INV-9». Незамеченный отказ есть незамеченный пропуск
+    ЦЕЛОГО прогона, а `INV-9` срабатывает по качеству мастер-данных 1С, то есть не по нашему
+    дефекту и без предупреждения.
+
+    Правило `INV-9` эта сводка НЕ трогает и не смягчает: вердикт «проверка права» вынесен 02.09,
+    срабатывание — свойство данных. Меняется только видимость срабатывания снаружи.
+
+    Коды берутся из `exc.codes`, а не разбором текста сообщения: разбор был бы второй записью
+    формата и разошёлся бы с первой молча.
+    """
+    return {
+        "status": "rejected",
+        "exit_code": exc.exit_code,
+        "violated_invariants": list(exc.codes),
+        "violations": [str(v) for v in exc.violations],
+    }
