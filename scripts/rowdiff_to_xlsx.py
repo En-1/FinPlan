@@ -91,12 +91,30 @@ META = (
     ("propagation_check", "5 пар; План → РазмещениеВПланы.Обороты 14/20 lag (старейший не доехавший "
                           "2026-09-04 14:53:01); План → ОстаткиПланов.Итоги 16/20 lag"),
     ("", ""),
+    ("СОСТАВ КНИГИ", ""),
+    ("Все ключи", "полная выгрузка: каждая строка — один сверенный ключ (24 888), обе стороны рядом, "
+                  "Δ и класс; колонки в порядке отчёта build-report"),
+    ("Расхождения", "только 43 предметных ключа, с отнесением и AdmUpdated"),
+    ("Класс ЗаяУтв", "5 182 ключа, расходящихся ТОЛЬКО наполнением КонтрагентСклад (Δ = 0 шт / 0 г)"),
+    ("КонтрагентСклад ФП / 1С", "фактическое наполнение колонки каждой стороной. У ЗаяУтв поле "
+                                "исключено из ключа объявленной эквивалентностью, но данные не "
+                                "потеряны — они в этих двух колонках"),
+    ("", ""),
     ("ДОКУМЕНТЫ", ""),
     ("Протокол приёмки", "specs/002-otchet-po-zapusku/acceptance-launch-report.md, Часть C"),
     ("Вердикт гейта", "docs/gates/104-verify.md — PASS, круг 1"),
     ("Заморозка", "docs/handoff/104-freeze.md"),
 )
 
+
+#: Порядок колонок листа «Все ключи» — как в отчёте `build-report` (Канал · АналГруппа · Источник ·
+#: … · Заявка · План · КонтрагентСклад), чтобы лист читался рядом с самой выгрузкой без перестановки
+#: столбцов. Колонки отчёта, которых в ключе сверки нет (`Резерв`, `ВидПлана`, `Биром`), не выдуманы.
+ALL_KEYS_ORDER = (
+    "Канал", "АналГруппа", "Источник", "Период", "Заявка", "План",
+    "КонтрагентСклад", "КонтрагентСклад ФП", "КонтрагентСклад 1С", "Ручник", "ВидДоговораД",
+    "ФП шт", "1С шт", "Δ шт", "ФП масса", "1С масса", "Δ масса", "строк ФП", "строк 1С", "класс",
+)
 
 #: Колонки CSV, которые в книге обязаны быть ЧИСЛАМИ, а не текстом: иначе автосумма и фильтр по
 #: величине в Excel не работают, и лист годится только на просмотр.
@@ -123,6 +141,15 @@ def _read_csv(path: Path) -> tuple[list[str], list[list[object]]]:
                     pass
         out.append(values)
     return header, out
+
+
+def _reorder(header: list[str], rows: list[list[object]],
+             order: tuple[str, ...]) -> tuple[list[str], list[list[object]]]:
+    """Переставить колонки в объявленный порядок; отсутствующие в CSV — молча пропустить."""
+    picked = [(name, header.index(name)) for name in order if name in header]
+    names = [name for name, _ in picked]
+    out = [[row[index] if index < len(row) else "" for _, index in picked] for row in rows]
+    return names, out
 
 
 def _summary_block(text: str, title: str) -> list[list[str]]:
@@ -187,6 +214,9 @@ def main() -> int:
     ap.add_argument("--full", required=True, type=Path, help="CSV полного ключа")
     ap.add_argument("--drift", required=True, type=Path, help="CSV с отнесением дрейфа")
     ap.add_argument("--summary", required=True, type=Path, help="Сводка (txt) прогона с эквивалентностями")
+    ap.add_argument("--all", type=Path, default=None,
+                    help="CSV со ВСЕМИ сверенными ключами (ключ --all-keys у rowdiff_sverka.py); "
+                         "даёт лист «Все ключи» — полную выгрузку, а не только расхождения")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
@@ -194,6 +224,12 @@ def main() -> int:
     wb.remove(wb.active)
 
     key_widths = {2: 18, 3: 16, 4: 24, 5: 12, 6: 44, 7: 40, 8: 30}
+
+    if args.all:
+        all_header, all_rows = _read_csv(args.all)
+        all_header, all_rows = _reorder(all_header, all_rows, ALL_KEYS_ORDER)
+        _write_sheet(wb, "Все ключи", all_header, all_rows,
+                     {1: 18, 2: 24, 3: 16, 4: 12, 5: 44, 6: 40, 7: 30, 8: 30, 9: 30, 20: 14})
 
     drift_header, drift_rows = _read_csv(args.drift)
     if not drift_header:

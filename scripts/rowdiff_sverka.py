@@ -122,7 +122,10 @@ def _load(path: Path, sheet: str, mapping: dict, qty_col: str, mass_col: str,
     needed = set(mapping.values()) | {qty_col, mass_col, birom_col}
     idx = {name: header.index(name) for name in needed}
 
-    folded = defaultdict(lambda: [0.0, 0.0, 0])
+    # [штуки, масса, строк, фактические значения КонтрагентСклад]. Четвёртый элемент нужен только
+    # для полной выгрузки: при --fold-without-warehouse значение уходит из ключа, но не из данных,
+    # и в выгрузке обе стороны должны показывать своё фактическое наполнение колонки.
+    folded = defaultdict(lambda: [0.0, 0.0, 0, set()])
     stats = {"строк в файле": 0, "строк Биром=1": 0, "отброшено итоговых": 0, "каналы": set()}
     for row in rows:
         if all(cell is None for cell in row):
@@ -164,6 +167,7 @@ def _load(path: Path, sheet: str, mapping: dict, qty_col: str, mass_col: str,
         acc[0] += _num(row[idx[qty_col]])
         acc[1] += _num(row[idx[mass_col]])
         acc[2] += 1
+        acc[3].add(_norm_text(row[idx[mapping["КонтрагентСклад"]]]))
     wb.close()
     stats["каналы"] = sorted(stats["каналы"])
     stats["ключей"] = len(folded)
@@ -191,6 +195,9 @@ def main() -> int:
     ap.add_argument("--fold-without-warehouse", default="",
                     help="Источники (через запятую), у которых `КонтрагентСклад` исключается из "
                          "ключа у ОБЕИХ сторон — объявленная эквивалентность, а не подгонка")
+    ap.add_argument("--all-keys", type=Path, default=None,
+                    help="CSV со ВСЕМИ сверенными ключами, а не только расходящимися: обе стороны "
+                         "рядом, Δ и класс на каждой строке")
     ap.add_argument("--equate-empty-ref", action="store_true",
                     help="Считать литерал `<>` (пустая ссылка в печати 1С) равным нашему пустому "
                          "значению. Выключено по умолчанию: с ним прогон на паре 03.09 даёт 411 "
@@ -243,6 +250,35 @@ def main() -> int:
             w.writerow([cls] + list(key) + [oq, tq, int(round(dq)), om, tm, format(dm, ".3f"),
                                             "" if a is None else a[2],
                                             "" if b is None else b[2]])
+
+    if args.all_keys:
+        args.all_keys.parent.mkdir(parents=True, exist_ok=True)
+        with args.all_keys.open("w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.writer(fh, delimiter=";")
+            w.writerow(
+                ["класс"] + list(KEY_FIELDS)
+                + ["КонтрагентСклад ФП", "КонтрагентСклад 1С",
+                   "ФП шт", "1С шт", "Δ шт", "ФП масса", "1С масса", "Δ масса",
+                   "строк ФП", "строк 1С"]
+            )
+            for key in all_keys:
+                a, b = ours.get(key), theirs.get(key)
+                cls = _classify(a, b)
+                dq = (a[0] if a else 0.0) - (b[0] if b else 0.0)
+                dm = (a[1] if a else 0.0) - (b[1] if b else 0.0)
+                w.writerow(
+                    [cls] + list(key)
+                    + ["" if a is None else " | ".join(sorted(v for v in a[3] if v)),
+                       "" if b is None else " | ".join(sorted(v for v in b[3] if v)),
+                       "" if a is None else int(round(a[0])),
+                       "" if b is None else int(round(b[0])),
+                       int(round(dq)),
+                       "" if a is None else format(a[1], ".3f"),
+                       "" if b is None else format(b[1], ".3f"),
+                       format(dm, ".3f"),
+                       "" if a is None else a[2],
+                       "" if b is None else b[2]]
+                )
 
     lines = []
     lines.append("=== Входы ===")
