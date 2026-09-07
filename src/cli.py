@@ -154,12 +154,23 @@ def _reconcile_requests(
 
 
 def _as_of_options(f: Callable[..., None]) -> Callable[..., None]:
-    """Общие опции момента данных (фича 003): политика, явный as_of, пороги устаревания."""
+    """Общие опции момента данных (фича 003): политика, явный as_of, пороги устаревания.
+
+    Про подсказку у `--as-of` (окно 105, `REQ-4`): прежняя формулировка обещала «воспроизводимый
+    повторный прогон», и это было **неверно** — тот же `as_of` повторяет **состав** строк, а не их
+    значения. У `Документы.План.Товары` значения переписываются без изменения любого `Adm*` (ось
+    касания пуста у всех 44 389 823 строк, замер 2026-09-07), поэтому повторный прогон на том же
+    моменте может дать другие числа. Воспроизводит прогон **захват** (`capture-verify`), а не эта
+    опция; обещать обратное в подсказке CLI — самое дорогое место для такой ошибки, потому что
+    читают её вместо документации.
+    """
     f = click.option("--policy", "policy", type=click.Choice(["strict", "latest"]), default=None,
                      help="Политика согласованности: strict (по умолчанию) | latest (диагностика)")(f)
     f = click.option("--as-of", "as_of_opt", type=click.DateTime(
         formats=["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"]), default=None,
-        help="Явный момент данных (для воспроизводимого повторного прогона)")(f)
+        help="Явный момент данных: повторяет СОСТАВ строк, но не их значения — "
+             "Документы.План.Товары переписывается без изменения Adm* (воспроизводит прогон захват, "
+             "а не эта опция)")(f)
     f = click.option("--as-of-error-hours", "error_hours", type=float, default=None,
                      help="Порог отказа по давности as_of, ч (по умолчанию 24)")(f)
     f = click.option("--as-of-warn-hours", "warn_hours", type=float, default=None,
@@ -627,9 +638,10 @@ def reserve_match_ab_cmd(
     """Замер «до/после» сопоставления резерва B6 — ОБА значения в ОДНОМ прогоне (фича 005, FR-010).
 
     Зачем отдельная команда, а не два прогона `build-report` в разные дни: BI переписывает значения
-    фактовых строк **без изменения любого `Adm*`** («граница гарантии», конституция 1.3.0), поэтому
-    сравнение через день измерило бы дрейф данных, а не эффект правки. Здесь обе ветки считаются на
-    ОДНОМ `as_of`, внутри одного соединения.
+    фактовых строк **без изменения любого `Adm*`** («граница гарантии», конституция 1.3.0; измерено
+    на `Документы.План.Товары`, замер 2026-09-07), поэтому сравнение через день измерило бы дрейф
+    данных, а не эффект правки, и один и тот же `as_of` его от дрейфа не спасёт. Здесь обе ветки
+    считаются на ОДНОМ `as_of`, внутри одного соединения.
 
     Ветка `bridge` воспроизводит известный дефект и НЕ публикует ничего: команда печатает JSON и не
     пишет ни Excel, ни БД.
@@ -798,7 +810,12 @@ def capture_cmd(
     """
     from src.capture.analytic_groups import load_register_groups
     from src.capture.publisher import CapturePublisher
-    from src.capture.service import build_capture, check_readiness, publish_local
+    from src.capture.service import (
+        build_capture,
+        capture_passport,
+        check_readiness,
+        publish_local,
+    )
     from src.capture.store import LocalCaptureStore
     from src.capture.validate import CaptureValidationError, rejection_summary
     from src.config.settings import (
@@ -897,36 +914,7 @@ def capture_cmd(
         единственное, с чем можно прийти к владельцу данных (найдено на code-review).
         """
         click.echo(
-            json.dumps(
-                {
-                    "published": published,
-                    "capture_id": meta.capture_id,
-                    "as_of": meta.as_of.isoformat(),
-                    "as_of_source": meta.as_of_source,
-                    "grain": meta.grain,
-                    "status": meta.status,
-                    "row_count": meta.row_count,
-                    "fingerprint": meta.fingerprint,
-                    "readiness": meta.readiness.overall,
-                    "unresolved_group_codes": dict(meta.unknown_group_codes),
-                    "empty_group_rows": meta.empty_group_rows,
-                    "period_from_plan_rows": meta.period_from_plan_rows,
-                    "unresolved_period_rows": meta.unresolved_period_rows,
-                    "checksums": {
-                        source: {
-                            "row_count": c.row_count,
-                            "qty_pcs": str(c.sum_qty_pcs),
-                            "mass_g": str(c.sum_mass_g),
-                        }
-                        for source, c in sorted(meta.checksums.items())
-                    },
-                    "residual_gaps_seconds": {
-                        s.source_code: s.residual_gap_seconds for s in meta.sources
-                    },
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
+            json.dumps(capture_passport(meta, published), ensure_ascii=False, indent=2)
         )
 
     # Публикация — ПОСЛЕ локального сохранения и отдельным шагом: локальный архив остаётся, даже если
@@ -1142,7 +1130,8 @@ def capture_verify_cmd(
     бы прирост данных, а не корректность захвата (тот же урок, что и с golden от 24.07).
 
     **Запускать сразу после захвата.** Отсечка выравнивает **состав** строк, но не значения: BI
-    переписывает ресурсы фактовых строк, не меняя ни один `Adm*` (конституция 1.3.0). Замер
+    переписывает ресурсы фактовых строк, не меняя ни один `Adm*` (конституция 1.3.0; измерено на
+    `Документы.План.Товары`, замер 2026-09-07 — ось касания пуста у всех 44 389 823 строк). Замер
     2026-08-14 гейтом `formula-verifier`: через 4 часа после сборки та же выборка на том же `as_of`
     дала +0,056 % штук по `ФактБрак` при полностью совпавшем составе ключей. Поэтому расхождение в
     поздней проверке означает дрейф источника, а не дефект захвата — и именно ради этого предела

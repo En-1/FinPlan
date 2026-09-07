@@ -283,6 +283,91 @@ def propagation_result(results: tuple[PropagationResult, ...]) -> CheckResult:
     )
 
 
+#: Порог видимости отставания доезда движений, в ЧАСАХ. **Одна копия** (принцип X).
+#:
+#: Откуда 24, а не «на глаз»: BI грузится **ежедневным утренним батчем** — два независимых замера
+#: дали ~08:29 и ~08:29 сутки спустя, часовой каденции на этих таблицах нет
+#: (`docs/data-freshness.md`, «Собрано по плану» и «Остатки планов» — суточная (утро)). Значит сутки —
+#: это ровно один период загрузки: ниже порога отсутствие движения неотличимо от «батч ещё не
+#: проходил», выше — мимо документа прошёл как минимум один полный батч, и это уже не каденция.
+#:
+#: Наблюдённая величина, ради которой порог существует: окно 104 нашло семь планов от 07.09.2026,
+#: отсутствующих в `РазмещениеВПланы.Обороты` и `ОстаткиПланов.Итоги` полностью, причём два
+#: (`4 320 102`, `4 320 103`) лежат в BI с 04.09 10:12:35 — отставание **трёх суток**.
+#:
+#: `AsOfThresholds.warn_hours/error_hours` переиспользовать нельзя: там предмет другой — свежесть
+#: самого `as_of`, то есть возраст данных, а не доезд движений по конкретному документу.
+PROPAGATION_LAG_LIMIT_HOURS = 24.0
+
+
+def propagation_lag_report(
+    readiness: ReadinessVerdict,
+    as_of: datetime,
+    limit_hours: float = PROPAGATION_LAG_LIMIT_HOURS,
+) -> dict[str, object]:
+    """Машиночитаемый сигнал «доезд движений отстаёт больше порога» — для УСПЕШНОГО прогона.
+
+    ## Почему сигнал живёт здесь, а не в сводке отказа
+
+    Ветвей отказа две, и они не сводимы одна к другой: `CaptureNotReadyError` (код возврата **17**,
+    «попробуй позже» — сюда идут готовность и доезд) и `CaptureInvalidError` (код **18**, «состав
+    недопустим» — сюда идёт `validate.rejection_summary`, и строится она ТОЛЬКО из `exc.codes`
+    инвариантов `INV-1…INV-10`). Частичный лаг доезда версию **не отменяет** — это решение владельца
+    от 2026-08-25 (протокол приёмки этапа 2, пункт 5: лаг измеряется и раскрывается по источникам, а
+    не останавливает конвейер), — поэтому прогон с лагом завершается УСПЕШНО, и сводки отказа у него
+    нет вовсе. Сигнал обязан жить там, где живёт результат: в паспорте версии.
+
+    ## Чего эта функция НЕ делает
+
+    * **не измеряет второй раз** — берёт уже снятое `oldest_missing_at` из `facts` проверки доезда
+      (`propagation_result`), одно измерение на прогон;
+    * **не заводит второй способ сообщать о проблеме** — ни нового исключения, ни нового кода
+      возврата: `logger.warning` о частичном лаге остаётся тем же, что и был, а здесь появляется
+      единственная машиночитаемая форма того же факта;
+    * **не сливает ветви 17 и 18** — слияние потребовало бы одного кода возврата на два разных
+      смысла и в объём окна 105 не входит.
+
+    Возвращает `{"limit_hours", "pairs", "over_limit"}`: `pairs` — отставание по каждой паре, где
+    есть недоехавший документ; `over_limit` — те из них, что перешли порог. Пустой `over_limit`
+    означает «отставания сверх суток нет», а не «проверка не проводилась»: последнее видно по
+    `pairs`.
+    """
+    pairs_facts = readiness.propagation.facts.get("pairs")
+    pairs: list[dict[str, object]] = []
+    if isinstance(pairs_facts, list):
+        for fact in pairs_facts:
+            if not isinstance(fact, dict):
+                continue
+            oldest = fact.get("oldest_missing_at")
+            if not isinstance(oldest, str):
+                continue
+            lag_hours = (as_of - datetime.fromisoformat(oldest)).total_seconds() / 3600
+            pairs.append(
+                {
+                    "document": fact.get("document"),
+                    "register": fact.get("register"),
+                    "arrived": fact.get("arrived"),
+                    "checked": fact.get("checked"),
+                    "status": fact.get("status"),
+                    "oldest_missing_at": oldest,
+                    "lag_hours": round(lag_hours, 3),
+                }
+            )
+    over_limit = [p for p in pairs if float(p["lag_hours"]) > limit_hours]  # type: ignore[arg-type]
+    if over_limit:
+        logger.warning(
+            "Доезд движений отстаёт больше %.0f ч: %s. Строки, которые 1С показывает как остаток "
+            "планов, попадают в остатки заявок — это загрузка BI, а не расчёт",
+            limit_hours,
+            "; ".join(
+                f"{p['document']} → {p['register']}: {p['lag_hours']} ч "
+                f"(старейший не доехавший {p['oldest_missing_at']})"
+                for p in over_limit
+            ),
+        )
+    return {"limit_hours": limit_hours, "pairs": pairs, "over_limit": over_limit}
+
+
 def threshold_result(decision: AsOfDecision, thresholds: AsOfThresholds) -> CheckResult:
     """Пороги свежести: блокирует **устаревание данных**, и только его.
 

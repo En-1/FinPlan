@@ -74,9 +74,20 @@ def test_capture_command_logs_the_received_capture_id() -> None:
 
 
 def test_capture_command_reports_the_publication_in_its_output() -> None:
-    """`capture_id` виден не только в журнале, но и в машинночитаемом выводе команды."""
-    source = _REPO_PATH("src/cli.py").read_text(encoding="utf-8")
-    assert '"published": published' in source
+    """`capture_id` виден не только в журнале, но и в машинночитаемом выводе команды.
+
+    Сверяется САМ вывод, а не текст `cli.py`. Прежняя редакция искала подстроку
+    `'"published": published'` в исходнике — единственное, что было доступно, пока паспорт жил
+    замыканием внутри команды, требующей живой BI. С выносом паспорта функцией (`capture_passport`,
+    окно 105) проверка **усилилась**: она падает, если исход публикации в вывод не попадает, а не
+    только если переименована переменная.
+    """
+    from src.capture.service import capture_passport
+    from tests.contract.test_publish_payload import meta_for
+
+    outcome = {"capture_id": 42, "created": True, "unknown_group_codes": []}
+    passport = capture_passport(meta_for("summary"), published=outcome)
+    assert passport["published"] == outcome
 
 
 def test_publisher_settings_are_read_before_the_heavy_queries() -> None:

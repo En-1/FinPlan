@@ -25,6 +25,7 @@ from src.extract.sources.plan_balances_src import fetch_plan_balances
 from src.extract.sources.requests_src import fetch_zaya_fakt, fetch_zaya_nesogl, fetch_zaya_utv
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import TabRow
+from src.reconcile.mass_oracle import assert_mass
 
 logger = logging.getLogger("finplan")
 
@@ -91,4 +92,9 @@ def build_tab(
         ", ".join(f"{c.block}={c.rows}" + (" (пусто)" if c.empty else "") for c in plan_balances.census),
     )
     logger.info("Собран #таб: всего строк=%d (as_of=%s)", len(rows), as_of)
+    # Оракул массы — ОДНА точка подключения на все команды (окно 105, предмет 1). Стоит здесь, а не
+    # рядом с `assert_granularity_all_copies` в `cli.py`, по единственной причине: там его пришлось бы
+    # позвать дважды (`build-report` и `capture`), то есть завести два места, где его можно забыть.
+    # Проверять нужно уже СОБРАННЫЕ строки, а до `build_tab` их не существует.
+    assert_mass(conn, rows, period, as_of)
     return rows

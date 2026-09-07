@@ -40,6 +40,7 @@ from src.capture.model import (
     SourceStamp,
 )
 from src.capture.readiness import (
+    propagation_lag_report,
     propagation_result,
     stability_probe,
     threshold_result,
@@ -290,6 +291,48 @@ def build_capture(
         meta.as_of, meta.grain, meta.row_count, meta.fingerprint[:12],
     )
     return CaptureResult(meta=meta, rows=rows)
+
+
+def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> dict[str, object]:
+    """Паспорт УСПЕШНОГО прогона — то, что печатает `capture` и читает планировщик.
+
+    Вынесен из `cli.py` в окно 105 не ради красоты, а ради проверяемости: содержание паспорта — это
+    и есть «что видно снаружи прогона», то есть предмет требования REQ-6. Пока он существовал только
+    замыканием внутри команды, единственным способом проверить наличие сигнала был полный прогон к
+    живой BI, — то есть наблюдаемость объявлялась, но не проверялась (ровно тот класс, который
+    закрывало окно 103: объявление шире проверки).
+    """
+    return {
+        "published": published,
+        "capture_id": meta.capture_id,
+        "as_of": meta.as_of.isoformat(),
+        "as_of_source": meta.as_of_source,
+        "grain": meta.grain,
+        "status": meta.status,
+        "row_count": meta.row_count,
+        "fingerprint": meta.fingerprint,
+        "readiness": meta.readiness.overall,
+        "unresolved_group_codes": dict(meta.unknown_group_codes),
+        "empty_group_rows": meta.empty_group_rows,
+        "period_from_plan_rows": meta.period_from_plan_rows,
+        "unresolved_period_rows": meta.unresolved_period_rows,
+        "checksums": {
+            source: {
+                "row_count": c.row_count,
+                "qty_pcs": str(c.sum_qty_pcs),
+                "mass_g": str(c.sum_mass_g),
+            }
+            for source, c in sorted(meta.checksums.items())
+        },
+        "residual_gaps_seconds": {s.source_code: s.residual_gap_seconds for s in meta.sources},
+        # Отставание доезда движений — в паспорте УСПЕШНОГО прогона (окно 105, предмет 3).
+        # До этого частичный лаг уходил только в `logger.warning` и в `facts` вердикта готовности,
+        # то есть наружу прогона не выходил вовсе: `"readiness": "passed"` — одно слово, и
+        # трёхсуточное отставание регистра размещений в нём неотличимо от полного доезда. Версию
+        # лаг не отменяет (решение владельца 2026-08-25), поэтому это сигнал в результате, а не
+        # отказ, и в ветвь отказа с кодом 18 он не переносится.
+        "propagation_lag": propagation_lag_report(meta.readiness, meta.as_of),
+    }
 
 
 def publish_local(store: CaptureStore, result: CaptureResult) -> CaptureMeta:

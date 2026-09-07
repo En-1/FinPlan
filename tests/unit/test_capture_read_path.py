@@ -232,9 +232,21 @@ def test_counters_reach_the_publish_payload() -> None:
 
 
 def test_counters_reach_the_cli_output() -> None:
-    source = _REPO_PATH("src/cli.py").read_text(encoding="utf-8")
-    assert '"empty_group_rows": meta.empty_group_rows,' in source
-    assert '"period_from_plan_rows": meta.period_from_plan_rows,' in source
+    """Счётчики доезжают до вывода команды — проверяется САМ вывод, а не текст `cli.py`.
+
+    Прежняя редакция искала подстроки `'"empty_group_rows": meta.empty_group_rows,'` в исходнике
+    команды: `capture_cmd` требует живой BI, и построить её вывод в юнит-тесте было нечем. Проверка
+    от этого **усилилась**, а не ослабла: паспорт вынесен функцией (`capture_passport`, окно 105),
+    поэтому теперь сверяются значения, а не форма записи. Переименование переменной прежний тест
+    ронял, а подстановку нуля вместо счётчика — нет.
+    """
+    from src.capture.service import capture_passport
+
+    meta = meta_for("summary")
+    passport = capture_passport(meta, published=None)
+    assert passport["empty_group_rows"] == meta.empty_group_rows
+    assert passport["period_from_plan_rows"] == meta.period_from_plan_rows
+    assert passport["unresolved_period_rows"] == meta.unresolved_period_rows
 
 
 # --- предупреждение о сентинеле (T094) ----------------------------------------------------------
