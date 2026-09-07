@@ -67,6 +67,13 @@ ETALON_MAP = {
 ETALON_QTY, ETALON_MASS, ETALON_BIROM = "КоличествоШт", "Количество", "Биром"
 
 
+#: Значения, считающиеся пустыми в поле ключа. Литерал `<>` (так 1С печатает пустую ссылку)
+#: добавляется флагом `--equate-empty-ref`: он выключен по умолчанию, чтобы прогон на паре 03.09
+#: воспроизводил Часть B протокола дословно (415 расхождений), а не «улучшенный» результат.
+_EMPTY_TOKENS = {"", "0", "None"}
+EMPTY_REF_LITERAL = "<>"
+
+
 def _norm_text(value: object) -> str:
     """Текстовое поле ключа. Пусто на любой стороне — пустая строка, а не None/0/'0'."""
     if value is None:
@@ -74,7 +81,7 @@ def _norm_text(value: object) -> str:
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     text = str(value).strip()
-    return "" if text in {"", "0", "None"} else text
+    return "" if text in _EMPTY_TOKENS else text
 
 
 def _norm_period(value: object) -> str:
@@ -105,7 +112,7 @@ def _num(value: object) -> float:
 
 
 def _load(path: Path, sheet: str, mapping: dict, qty_col: str, mass_col: str,
-          birom_col: str, side: str):
+          birom_col: str, side: str, fold_without_warehouse: frozenset = frozenset()):
     import openpyxl
 
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
@@ -134,14 +141,22 @@ def _load(path: Path, sheet: str, mapping: dict, qty_col: str, mass_col: str,
         stats["каналы"].add(channel)
         if side == "1С":
             channel = to_report(channel)
+        source = _norm_text(source_raw)
+        # Источник из --fold-without-warehouse: `КонтрагентСклад` исключён из ключа СИММЕТРИЧНО,
+        # у обеих сторон и независимо от значения. Нужно, когда стороны наполняют колонку по-разному
+        # (07.09: у `ЗаяУтв` эталон стал писать в неё `СсылкаКонтрагентСклад`, у нас она пуста, а
+        # штуки и масса совпадают). Свёртка без неё честнее подгонки: она объявлена и обратима.
+        warehouse = "" if source in fold_without_warehouse else _norm_text(
+            row[idx[mapping["КонтрагентСклад"]]]
+        )
         key = (
             channel,
-            _norm_text(source_raw),
+            source,
             _norm_text(row[idx[mapping["АналГруппа"]]]),
             _norm_period(row[idx[mapping["Период"]]]),
             _norm_text(row[idx[mapping["Заявка"]]]),
             _norm_text(row[idx[mapping["План"]]]),
-            _norm_text(row[idx[mapping["КонтрагентСклад"]]]),
+            warehouse,
             _norm_text(row[idx[mapping["Ручник"]]]),
             _norm_text(row[idx[mapping["ВидДоговораД"]]]),
         )
@@ -173,11 +188,23 @@ def main() -> int:
     ap.add_argument("--etalon", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path, help="CSV с расходящимися ключами")
     ap.add_argument("--summary", required=True, type=Path, help="Сводка (текст)")
+    ap.add_argument("--fold-without-warehouse", default="",
+                    help="Источники (через запятую), у которых `КонтрагентСклад` исключается из "
+                         "ключа у ОБЕИХ сторон — объявленная эквивалентность, а не подгонка")
+    ap.add_argument("--equate-empty-ref", action="store_true",
+                    help="Считать литерал `<>` (пустая ссылка в печати 1С) равным нашему пустому "
+                         "значению. Выключено по умолчанию: с ним прогон на паре 03.09 даёт 411 "
+                         "расхождений вместо 415 из Части B, то есть теряет свойство дословного "
+                         "воспроизведения прежней сверки")
     args = ap.parse_args()
 
-    ours, ours_stats = _load(args.ours, OURS_SHEET, OURS_MAP, OURS_QTY, OURS_MASS, OURS_BIROM, "ФП")
+    if args.equate_empty_ref:
+        _EMPTY_TOKENS.add(EMPTY_REF_LITERAL)
+    fold = frozenset(x.strip() for x in args.fold_without_warehouse.split(",") if x.strip())
+    ours, ours_stats = _load(args.ours, OURS_SHEET, OURS_MAP, OURS_QTY, OURS_MASS, OURS_BIROM,
+                             "ФП", fold)
     theirs, theirs_stats = _load(
-        args.etalon, ETALON_SHEET, ETALON_MAP, ETALON_QTY, ETALON_MASS, ETALON_BIROM, "1С"
+        args.etalon, ETALON_SHEET, ETALON_MAP, ETALON_QTY, ETALON_MASS, ETALON_BIROM, "1С", fold
     )
 
     all_keys = sorted(set(ours) | set(theirs))
@@ -221,6 +248,9 @@ def main() -> int:
     lines.append("=== Входы ===")
     lines.append("наша сторона : " + str(args.ours))
     lines.append("сторона 1С   : " + str(args.etalon))
+    lines.append("литерал `<>` = пусто: " + ("да" if args.equate_empty_ref else "нет"))
+    lines.append("ключ без КонтрагентСклад у источников: "
+                 + (", ".join(sorted(fold)) if fold else "— (полный ключ)"))
     for name, st in (("ФП", ours_stats), ("1С", theirs_stats)):
         lines.append(
             "{0}: строк в файле {1}, Биром=1 {2}, итоговых отброшено {3}, ключей после свёртки {4}"
