@@ -327,13 +327,23 @@ def propagation_lag_report(
     * **не сливает ветви 17 и 18** — слияние потребовало бы одного кода возврата на два разных
       смысла и в объём окна 105 не входит.
 
-    Возвращает `{"limit_hours", "pairs", "over_limit"}`: `pairs` — отставание по каждой паре, где
-    есть недоехавший документ; `over_limit` — те из них, что перешли порог. Пустой `over_limit`
-    означает «отставания сверх суток нет», а не «проверка не проводилась»: последнее видно по
-    `pairs`.
+    Возвращает `{"limit_hours", "pairs_checked", "pairs", "over_limit"}`: `pairs_checked` — сколько
+    пар описала сама проверка доезда; `pairs` — отставание по каждой паре, где есть недоехавший
+    документ; `over_limit` — те из них, что перешли порог.
+
+    **Три разных состояния, и их нельзя путать:** `pairs_checked = 0` — проверка доезда пар не
+    описала (не выполнялась или поля `facts` переименованы), то есть сигнал ВЫКЛЮЧЕН; `pairs = []`
+    при `pairs_checked > 0` — все пары доехали, отставание измерять нечем; `over_limit = []` при
+    непустом `pairs` — отставание есть, но внутри одного периода батча.
     """
     pairs_facts = readiness.propagation.facts.get("pairs")
-    pairs: list[dict[str, object]] = []
+    # `pairs_checked` — число пар, которые проверка доезда ВООБЩЕ описала. Без него пустой `pairs`
+    # не отличить: «все пары доехали, измерять нечего» и «полей `facts` нет — переименованы или
+    # проверка не выполнялась» выглядели бы одинаково, а второе означало бы, что сигнал молча
+    # выключен. Это тот же тихий зелёный, который у оракула массы назван честно
+    # (`MassOracleResult.checked`) — найдено гейтом `review`, круг 1.
+    pairs_checked = len(pairs_facts) if isinstance(pairs_facts, list) else 0
+    lags: list[tuple[float, dict[str, object]]] = []
     if isinstance(pairs_facts, list):
         for fact in pairs_facts:
             if not isinstance(fact, dict):
@@ -342,18 +352,22 @@ def propagation_lag_report(
             if not isinstance(oldest, str):
                 continue
             lag_hours = (as_of - datetime.fromisoformat(oldest)).total_seconds() / 3600
-            pairs.append(
-                {
-                    "document": fact.get("document"),
-                    "register": fact.get("register"),
-                    "arrived": fact.get("arrived"),
-                    "checked": fact.get("checked"),
-                    "status": fact.get("status"),
-                    "oldest_missing_at": oldest,
-                    "lag_hours": round(lag_hours, 3),
-                }
+            lags.append(
+                (
+                    lag_hours,
+                    {
+                        "document": fact.get("document"),
+                        "register": fact.get("register"),
+                        "arrived": fact.get("arrived"),
+                        "checked": fact.get("checked"),
+                        "status": fact.get("status"),
+                        "oldest_missing_at": oldest,
+                        "lag_hours": round(lag_hours, 3),
+                    },
+                )
             )
-    over_limit = [p for p in pairs if float(p["lag_hours"]) > limit_hours]  # type: ignore[arg-type]
+    pairs = [pair for _, pair in lags]
+    over_limit = [pair for lag, pair in lags if lag > limit_hours]
     if over_limit:
         logger.warning(
             "Доезд движений отстаёт больше %.0f ч: %s. Строки, которые 1С показывает как остаток "
@@ -365,7 +379,12 @@ def propagation_lag_report(
                 for p in over_limit
             ),
         )
-    return {"limit_hours": limit_hours, "pairs": pairs, "over_limit": over_limit}
+    return {
+        "limit_hours": limit_hours,
+        "pairs_checked": pairs_checked,
+        "pairs": pairs,
+        "over_limit": over_limit,
+    }
 
 
 def threshold_result(decision: AsOfDecision, thresholds: AsOfThresholds) -> CheckResult:

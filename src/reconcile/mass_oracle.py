@@ -77,7 +77,13 @@ from src.config.resolved_params import (
 from src.config.onec_conventions import min_real_date_sql
 from src.db.connection import fetch_all
 from src.db.cutoff import as_of_clause
-from src.extract.sources.fact_plan import _CTE, _FROM_WHERE
+# Модуль, а не его константы: `from … import _CTE, _FROM_WHERE` связал бы текст ПО ЗНАЧЕНИЮ на
+# импорте, и оснастка симметричных мутаций до оракула не доехала бы. `_CTE` объявлен копией единицы
+# `period-plan-date-attribute` (`tests/support/mutations.py`), а `monkeypatch.setattr` правит атрибут
+# МОДУЛЯ: при связывании по значению здесь осталась бы третья, принципиально немутируемая копия
+# объявленного текста. Сегодня это численно безвредно (`fdp` даёт только `period`), но тот же
+# механизм сработал бы на любой мутации населения (найдено гейтом `review`, круг 1).
+from src.extract.sources import fact_plan
 from src.models.errors import InvariantError
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import TabRow
@@ -135,6 +141,18 @@ class MassOracleResult:
         return abs(self.computed_mass - self.stored_mass) / self.stored_mass
 
     @property
+    def stored_side_is_empty(self) -> bool:
+        """Сторона 1С пуста при непустом населении — это дефект СВЕРКИ, а не формулы.
+
+        Различать обязательно: при `stored_mass = 0` относительное отклонение вырождается в 100 %,
+        и сообщение «масса не подтверждается, отклонение 100 %» читалось бы как удвоение или потеря
+        множителя, тогда как на деле независимого измерения просто нет — например колонка
+        `Количество` перестала заполняться. Лечится это на стороне источника, а не правкой формулы
+        (найдено гейтом `review`, круг 1).
+        """
+        return self.checked and self.stored_mass == 0
+
+    @property
     def is_violation(self) -> bool:
         return self.checked and self.deviation > MASS_TOLERANCE
 
@@ -147,12 +165,12 @@ def _stored_mass_sql(as_of: datetime | None) -> str:
     состава читается как расхождение массы.
     """
     return (
-        _CTE.format(
+        fact_plan._CTE.format(
             cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
             min_real_date=min_real_date_sql(),
         )
         + _STORED_MASS_SELECT
-        + _FROM_WHERE.format(
+        + fact_plan._FROM_WHERE.format(
             cut_main=as_of_clause(as_of, "pt", "pl"), cut_z=as_of_clause(as_of, "z")
         )
         + _ITEM_ONLY_TAIL
@@ -177,19 +195,27 @@ def check_mass(
 ) -> MassOracleResult:
     """Сверить массу штучных строк B1 с массой, которую 1С хранит у тех же строк."""
     rows = fetch_all(conn, _stored_mass_sql(as_of), _stored_mass_params(period))
-    item_refs = {bytes(r.nom_ref) for r in rows if r.nom_ref is not None}
+    # Строки с неразрешённой номенклатурой отбрасываются ЦЕЛИКОМ — и из ключей, и из суммы, и из
+    # счёта строк. Иначе `lines` считал бы строки, которых нет ни на одной стороне сверки, а число
+    # в сообщении об отклонении описывало бы не то население, на котором отклонение посчитано.
+    usable = [r for r in rows if r.nom_ref is not None]
+    item_refs = {bytes(r.nom_ref) for r in usable}
     stored = sum(
-        (Decimal(r.stored_mass) for r in rows if r.stored_mass is not None), Decimal(0)
+        (Decimal(r.stored_mass) for r in usable if r.stored_mass is not None), Decimal(0)
     )
-    lines = sum(int(r.line_count) for r in rows)
+    lines = sum(int(r.line_count) for r in usable)
 
+    # `bytes(...)` на ОБЕИХ сторонах: драйвер отдаёт `bytes`, но `bytearray`/`memoryview` от него
+    # тоже возможны, и тогда сырое членство дало бы либо `TypeError: unhashable`, либо пустое
+    # пересечение — то есть ложный красный «отклонение 100 %» вместо ошибки оснастки. Проект
+    # нормализует обе стороны и в `capture/grains.py` (найдено гейтом `review`, круг 1).
     computed = sum(
         (
             row.qty
             for row in tab
             if row.source == "ФактПлан"
             and row.nomenclature_ref is not None
-            and row.nomenclature_ref in item_refs
+            and bytes(row.nomenclature_ref) in item_refs
         ),
         Decimal(0),
     )
@@ -220,6 +246,13 @@ def assert_mass(
 ) -> MassOracleResult:
     """Уронить прогон, если масса B1 разошлась с массой 1С сверх допуска (код возврата 13)."""
     result = check_mass(conn, tab, period, as_of)
+    if result.stored_side_is_empty:
+        raise InvariantError(
+            f"{MASS_RULE}: независимая сторона оракула пуста — 1С не вернула массы ни по одной из "
+            f"{result.lines} штучных строк B1, при том что наша масса {result.computed_mass} г. "
+            "Это дефект СВЕРКИ, а не формулы: подтверждать величину нечем, и относительное "
+            "отклонение здесь вырождено. Проверьте заполнение `Документы.План.Товары.Количество`"
+        )
     if result.is_violation:
         raise InvariantError(
             f"{MASS_RULE}: масса штучных строк B1 не подтверждается массой, которую хранит 1С: "

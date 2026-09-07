@@ -189,6 +189,61 @@ def test_the_passport_of_a_successful_run_carries_the_signal() -> None:
     assert isinstance(lag["over_limit"], list) and len(lag["over_limit"]) == 1
 
 
+def test_the_signal_reads_the_facts_that_the_real_check_produces() -> None:
+    """Потребитель и производитель `facts` связаны не литералами теста, а самой проверкой доезда.
+
+    Остальные тесты этого файла собирают `facts` руками, теми же строковыми ключами, что и
+    `propagation_result`. Такая пара согласована с собой и молча выключилась бы при переименовании
+    поля: тест остался бы зелёным на своих литералах, а сигнал перестал бы находить `oldest_missing_at`
+    в настоящем вердикте. Здесь `CheckResult` строится **самим** `propagation_result` из
+    `PropagationResult`, то есть проверяется настоящий контракт двух сторон (найдено гейтом `review`
+    окна 105, круг 1).
+    """
+    from src.capture.readiness import propagation_result
+    from src.models.freshness import PropagationResult
+
+    check = propagation_result(
+        (
+            PropagationResult(
+                document="Документы.План",
+                register="РегистрыНакопления.РазмещениеВПланы.Обороты",
+                documents_checked=20,
+                documents_with_movements=19,
+                oldest_missing=datetime(2026, 9, 4, 10, 12, 35),
+            ),
+        )
+    )
+    assert check.status == "passed", "частичный лаг версию не отменяет (владелец, 2026-08-25)"
+    verdict = ReadinessVerdict(
+        stability=CheckResult("stability", "passed", "две одинаковые пробы подряд"),
+        propagation=check,
+        thresholds=CheckResult("thresholds", "passed", "as_of в пределах порогов"),
+        decided_at=_AS_OF,
+    )
+    report = propagation_lag_report(verdict, _AS_OF)
+    assert report["pairs_checked"] == 1, "сигнал не нашёл пар в НАСТОЯЩИХ facts проверки доезда"
+    over = report["over_limit"]
+    assert isinstance(over, list) and len(over) == 1
+    assert over[0]["lag_hours"] == pytest.approx(70.29, abs=0.01)
+
+
+def test_a_missing_facts_payload_is_not_read_as_everything_arrived() -> None:
+    """`pairs_checked = 0` отличает «поля пропали» от «всё доехало» — тихого зелёного нет.
+
+    Без этого различия переименование ключа в `facts` выключило бы сигнал молча: `over_limit` стал
+    бы пустым, и паспорт читался бы как «отставания нет». Это тот же класс, который у оракула массы
+    назван честно (`MassOracleResult.checked`).
+    """
+    blind = ReadinessVerdict(
+        stability=CheckResult("stability", "passed", "две одинаковые пробы подряд"),
+        propagation=CheckResult("propagation", "passed", "движения доехали", facts={}),
+        thresholds=CheckResult("thresholds", "passed", "as_of в пределах порогов"),
+        decided_at=_AS_OF,
+    )
+    assert propagation_lag_report(blind, _AS_OF)["pairs_checked"] == 0
+    assert propagation_lag_report(_verdict(_ARRIVED), _AS_OF)["pairs_checked"] == 1
+
+
 def test_the_signal_reads_already_measured_facts_and_does_not_measure_again() -> None:
     """Второго измерения нет: сигнал считается из `facts`, без соединения с БД.
 

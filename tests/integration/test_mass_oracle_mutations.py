@@ -26,9 +26,8 @@ from src.extract.sources import balances_src, fact_plan, plan_balances_src
 from src.extract.sources.fact_plan import fetch_fact_plan
 from src.models.errors import InvariantError
 from src.models.run_metadata import PeriodParams
-from src.reconcile import mass_oracle
 from src.reconcile.mass_oracle import MASS_TOLERANCE, assert_mass, check_mass
-from tests.support.mutations import LOGIC_COPIES, apply_symmetric
+from tests.support.mutations import apply_symmetric
 
 pytestmark = pytest.mark.data_dependent
 
@@ -146,22 +145,9 @@ def test_oracle_holds_without_mutation(conn, as_of, b1_rows) -> None:  # type: i
 
 # --- REQ-1: симметричная мутация «масса ×2» --------------------------------------------------------
 
-def test_qty_mass_unit_declares_all_six_copies() -> None:
-    """Полнота объявления: шесть мест вывода `qty_mass`, а не пять и не одно.
-
-    Замер, а не оценка (разведка на `9201bdd`). Неполное объявление — дефект того же класса, что и
-    незащищённая масса: симметричная мутация не тронула бы забытую копию, и гейт остался бы зелёным.
-    """
-    copies = LOGIC_COPIES["qty-mass-product"]
-    assert len(copies) == 6, f"объявлено {len(copies)} копий вывода массы вместо шести"
-    assert {(m.__name__.rsplit(".", 1)[-1], attr) for m, attr in copies} == {
-        ("fact_plan", "_B1_SELECT"),
-        ("fact_plan", "_B2_SELECT"),
-        ("balances_src", "_SQL_TEMPLATE"),
-        ("plan_balances_src", "_B9A_REG"),
-        ("plan_balances_src", "_B9A_DOCS"),
-        ("plan_balances_src", "_B9B"),
-    }
+# Полнота единицы из шести копий, одна копия допуска и подключение оракула внутрь `build_tab`
+# проверяются в `tests/unit/test_mass_oracle_wiring.py`: это свойства КОДА, живой BI им не нужна, а
+# этот файл помечен `data_dependent` и MR не гейтит (перенесено гейтом `review`, круг 1).
 
 
 def _double_mass(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -271,8 +257,3 @@ def test_what_a_tautology_would_look_like(conn, as_of, monkeypatch) -> None:  # 
         "именно точное совпадение и выдаёт тавтологию"
     )
 
-
-def test_oracle_tolerance_lives_in_one_copy() -> None:
-    """Допуск существует в ОДНОЙ копии (принцип X) и его значение объявлено числом."""
-    assert MASS_TOLERANCE == Decimal("0.05")
-    assert mass_oracle.MASS_TOLERANCE is MASS_TOLERANCE

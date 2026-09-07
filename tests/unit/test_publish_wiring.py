@@ -76,11 +76,15 @@ def test_capture_command_logs_the_received_capture_id() -> None:
 def test_capture_command_reports_the_publication_in_its_output() -> None:
     """`capture_id` виден не только в журнале, но и в машинночитаемом выводе команды.
 
-    Сверяется САМ вывод, а не текст `cli.py`. Прежняя редакция искала подстроку
-    `'"published": published'` в исходнике — единственное, что было доступно, пока паспорт жил
-    замыканием внутри команды, требующей живой BI. С выносом паспорта функцией (`capture_passport`,
-    окно 105) проверка **усилилась**: она падает, если исход публикации в вывод не попадает, а не
-    только если переименована переменная.
+    Сверяется СОДЕРЖАНИЕ паспорта. Прежняя редакция искала подстроку `'"published": published'` в
+    исходнике `cli.py` — единственное, что было доступно, пока паспорт жил замыканием внутри
+    команды, требующей живой BI. По содержанию это усиление: подстрока падала от переименования
+    переменной и НЕ падала от подстановки нуля вместо счётчика.
+
+    **Но по оси «проводка» это было бы потерей**, и потому она закрыта отдельно —
+    `test_capture_command_prints_the_passport` ниже. Разделение осей намеренное: одна проверка
+    отвечает «что в паспорте», другая — «печатает ли его команда», и подменять вторую первой
+    значило бы оставить `REQ-6` на слове (найдено гейтом `review` окна 105, круг 1).
     """
     from src.capture.service import capture_passport
     from tests.contract.test_publish_payload import meta_for
@@ -88,6 +92,33 @@ def test_capture_command_reports_the_publication_in_its_output() -> None:
     outcome = {"capture_id": 42, "created": True, "unknown_group_codes": []}
     passport = capture_passport(meta_for("summary"), published=outcome)
     assert passport["published"] == outcome
+
+
+def test_capture_command_prints_the_passport() -> None:
+    """`capture_cmd` печатает паспорт — вызов `capture_passport` стоит внутри `click.echo`.
+
+    Ось проводки: `capture_cmd` требует живой BI, поэтому она проверяется по исходнику — как и
+    остальные утверждения о проводке в этом файле. Разбор через `ast`, а не поиск подстроки: имя
+    `capture_passport` встречается в этом файле и в импорте команды, а предмет — именно ВЫЗОВ,
+    аргумент печати.
+
+    Зонд: убрать `click.echo(json.dumps(capture_passport(...)))` из `src/cli.py` — тест краснеет.
+    До него снятие этой строки оставляло весь набор кода зелёным, то есть «сигнал виден из
+    результата прогона» (`REQ-6` окна 105) держался на слове.
+    """
+    func = capture_cmd_source()
+    printed = [
+        node
+        for node in ast.walk(func)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "echo"
+        and "capture_passport" in ast.dump(node)
+    ]
+    assert printed, (
+        "capture_cmd не печатает паспорт версии: вызова capture_passport внутри click.echo нет. "
+        "Тогда ни propagation_lag, ни отпечаток, ни контрольные суммы наружу прогона не выходят"
+    )
 
 
 def test_publisher_settings_are_read_before_the_heavy_queries() -> None:
