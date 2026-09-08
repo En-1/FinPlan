@@ -5,7 +5,8 @@
 
 ```text
 ФАЗА: реализация, завершена
-SHA: dcf0d96
+SHA: dcf0d96 (реализация); заморозка коммитится отдельно, `src/**`/`tests/**` между ними не менялся
+     (заморозка — docs-only коммит)
 base: 5defcc2
 ТЕСТЫ (свой прогон, 2026-09-08, оба набора на чистом дереве):
   .venv/Scripts/pytest.exe -m "not data_dependent" -q -p no:randomly -rs
