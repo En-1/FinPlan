@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pyodbc
 
@@ -41,6 +41,7 @@ from src.db.cutoff import (
     CUT_COLUMNS,
     TOUCH_COLUMNS,
     as_of_clause,
+    as_of_literal,
     cutoff_as_of,
     touch_expression,
 )
@@ -469,10 +470,43 @@ def recheck(
     return freshness_end
 
 
+#: Порог видимости отставания доезда движений, в ЧАСАХ, и он же — размер окна пробы доезда (одна
+#: копия, принцип X). Обе величины меряют один и тот же физический факт («один период батча»),
+#: поэтому это НЕ вторая независимая цифра «24»: `capture/readiness.py` импортирует эту константу, а
+#: не объявляет свою.
+#:
+#: Откуда 24, а не «на глаз»: BI грузится **ежедневным утренним батчем** — два независимых замера
+#: дали ~08:29 и ~08:29 сутки спустя, часовой каденции на этих таблицах нет
+#: (`docs/data-freshness.md`, «Собрано по плану» и «Остатки планов» — суточная (утро)). Значит сутки —
+#: это ровно один период загрузки: ниже порога отсутствие движения неотличимо от «батч ещё не
+#: проходил», выше — мимо документа прошёл как минимум один полный батч, и это уже не каденция.
+#:
+#: Наблюдённая величина, ради которой порог существует: окно 104 нашло семь планов от 07.09.2026,
+#: отсутствующих в `РазмещениеВПланы.Обороты` и `ОстаткиПланов.Итоги` полностью, причём два
+#: (`4 320 102`, `4 320 103`) лежат в BI с 04.09 10:12:35 — отставание **трёх суток**.
+PROPAGATION_LAG_LIMIT_HOURS = 24.0
+
+
+def propagation_due_by(reference: datetime, limit_hours: float = PROPAGATION_LAG_LIMIT_HOURS) -> datetime:
+    """Верхняя граница окна пробы: документы младше этого момента ещё НЕ обязаны были доехать.
+
+    `reference` — `as_of` прогона или, при политике `latest`, текущее серверное время BI. Проба
+    обязана спрашивать «доехало ли то, что уже должно было доехать» (окно 106, `REQ-1`), а не «доехало
+    ли то, что вставлено секунду назад» — прежняя редакция (`ORDER BY AdmInserted DESC` без нижней
+    границы) брала ровно передний край загрузки: 0 из 20 при политике `latest` было свойством
+    сортировки выборки, а не состоянием доезда (докс `docs/backlog.md`, находка окна 105).
+    """
+    return reference - timedelta(hours=limit_hours)
+
+
 def _fresh_posted_documents(
-    conn: pyodbc.Connection, document: str, as_of: datetime | None, sample_size: int
+    conn: pyodbc.Connection,
+    document: str,
+    as_of: datetime | None,
+    due_by: datetime,
+    sample_size: int,
 ) -> list[tuple[bytes, datetime]]:
-    """Свежие проведённые документы (по `AdmInserted`), не новее `as_of`.
+    """Свежие проведённые документы (по `AdmInserted`), не новее `as_of` и не новее `due_by`.
 
     Фильтра `AdmDeleted IS NULL` здесь нет **по факту схемы**: у шапок документов в BI такой колонки
     нет (проверено: `AdmDeleted` есть у `*.Товары` и таблиц регистров, но не у `Документы.Заявка` /
@@ -482,13 +516,20 @@ def _fresh_posted_documents(
     Отсечка спрашивается у РЕЕСТРА через `cutoff_as_of` — той же функции, что и в блоках отчёта: свой
     локальный вариант этого решения (был `_cut_for`) для неизвестной таблицы молча возвращал «без
     отсечки», то есть два разных поведения на один вопрос (найдено на гейте verifier).
+
+    `due_by` (`propagation_due_by`) — ВТОРАЯ, независимая от `as_of`, верхняя граница: она режет по
+    каденции батча, а не по политике момента данных. Обе границы сохранены сознательно: `as_of`
+    защищает согласованность момента (политика `strict`/`latest`), `due_by` защищает СМЫСЛ пробы —
+    без неё политика `latest` (`as_of=None`, `as_of_clause` пустая) снова брала бы передний край.
     """
     rows = fetch_all(
         conn,
         f"SELECT TOP {int(sample_size)} Ссылка AS ref, AdmInserted AS ins "
         f"FROM bigsoft5_bi_storage.dbo.[{document}] "
         f"WHERE Проведен = 0x01"
-        f"{as_of_clause(cutoff_as_of(document, as_of), '')} ORDER BY AdmInserted DESC",
+        f"{as_of_clause(cutoff_as_of(document, as_of), '')}"
+        f" AND AdmInserted <= {as_of_literal(due_by)}"
+        f" ORDER BY AdmInserted DESC",
         (),
     )
     return [(bytes(r.ref), r.ins) for r in rows]
@@ -534,10 +575,18 @@ def propagation_check(
 
     `MAX(AdmInserted)` не отличает «новых строк не было» от «загрузка встала»; наличие движений по
     свежим документам отличает. Статус `no_data` (свежих документов нет) НЕ считается `ok`.
+
+    Проба берёт документы из окна «уже обязаны были доехать» (`propagation_due_by`), а не самые
+    свежие: `as_of` (или, при политике `latest`, текущее серверное время) минус один период батча.
+    Без этой границы политика `latest` всегда получала бы `0` доехавших (документы вставлены минуты
+    назад), а `strict` — почти всегда полный доезд, то есть доля доехавших была бы свойством выбора
+    политики, а не состоянием загрузки.
     """
+    reference = as_of if as_of is not None else server_now(conn)
+    due_by = propagation_due_by(reference)
     results: list[PropagationResult] = []
     for pair in pairs:
-        docs = _fresh_posted_documents(conn, pair.document, as_of, pair.sample_size)
+        docs = _fresh_posted_documents(conn, pair.document, as_of, due_by, pair.sample_size)
         refs = [ref for ref, _ in docs]
         arrived = _movements_exist(conn, pair, refs)
         missing = [ins for ref, ins in docs if ref not in arrived]

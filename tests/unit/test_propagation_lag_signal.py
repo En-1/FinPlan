@@ -29,7 +29,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -152,6 +152,38 @@ def test_mixed_pairs_are_separated_by_the_limit() -> None:
     assert isinstance(pairs, list) and isinstance(over, list)
     assert len(pairs) == 2 and len(over) == 1
     assert report["limit_hours"] == PROPAGATION_LAG_LIMIT_HOURS
+
+
+# --- Окно 106, REQ-4: граница over_limit покрыта ровно на стыке ------------------------------------
+
+def test_the_boundary_uses_the_raw_lag_not_the_rounded_one() -> None:
+    """`over_limit` сравнивается по СЫРОМУ значению лага, а не по округлённому (окно 106, `REQ-4`).
+
+    Зонд гейта окна 105 доказал пробел: подмена сравнения на `round(lag, 3) > limit_hours` оставляла
+    ВСЕ тесты этого файла зелёными (`docs/gates/105-verify.md`, deferred 2) — границу не проверял
+    никто. Здесь — узкий случай ровно на стыке: лаг на 1 секунду больше суток.
+    `round(24.000278, 3) == 24.0`, и `24.0 > 24.0` ложно — при сравнении по округлённому значению эта
+    пара НЕ попала бы в `over_limit`. При сравнении по сырому значению (как в коде,
+    `src/capture/readiness.py::propagation_lag_report`) `24.000278... > 24.0` истинно — попадает.
+    """
+    oldest = (_AS_OF - timedelta(hours=24, seconds=1)).isoformat()
+    pair = {
+        "document": "Документы.План",
+        "register": "РегистрыНакопления.РазмещениеВПланы.Обороты",
+        "arrived": 19,
+        "checked": 20,
+        "status": "lag",
+        "oldest_missing_at": oldest,
+    }
+    report = propagation_lag_report(_verdict(pair), _AS_OF)
+    over = report["over_limit"]
+    assert isinstance(over, list) and len(over) == 1, (
+        "лаг на 1 секунду больше суток обязан попасть в over_limit по сырому значению; "
+        f"вышло {over} — похоже, сравнение вернулось к округлённому"
+    )
+    # Отображаемое `lag_hours` ОКРУГЛЕНО до 3 знаков (24.000278 → 24.0) — это ожидаемо и не спорится;
+    # содержательна именно принадлежность к over_limit при отображаемом значении РОВНО на пороге.
+    assert over[0]["lag_hours"] == 24.0
 
 
 # --- REQ-6: сигнал живёт в паспорте УСПЕШНОГО прогона, на уже снятых полях -------------------------

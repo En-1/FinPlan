@@ -159,10 +159,32 @@ def test_propagation_full_stall_blocks_the_capture() -> None:
     assert propagation_result(results).status == "failed"
 
 
-def test_propagation_no_data_is_not_success() -> None:
-    """«Свежих документов не нашлось» ничего не подтверждает — это не «всё хорошо»."""
+def test_propagation_empty_probe_does_not_block() -> None:
+    """«Свежих документов не нашлось» — не отказ (окно 106, `REQ-3`).
+
+    Проба теперь берёт документы из окна «уже обязаны были доехать» (`propagation_due_by`), поэтому
+    пустое окно — реальный, а не только теоретический исход: для пары с низкой частотой документов
+    в конкретном окне может закономерно не быть ни одного. Блокировать это значило бы объявлять отказом
+    факт, не относящийся к доезду. **Раньше этот же вход считался отказом** — фикс намеренный
+    (было `assert ... == "failed"`), а не ослабление: пустота не растворяется в «всё доехало», она
+    видна в `status == "no_data"` и в тексте детали.
+    """
     results = (PropagationResult("Документы.План", "РН.ОстаткиПланов.Итоги", 0, 0),)
-    assert propagation_result(results).status == "failed"
+    result = propagation_result(results)
+    assert result.status == "passed", "пустая проба не подтверждает и не опровергает доезд — не отказ"
+    assert result.facts["pairs"][0]["status"] == "no_data", "пустота обязана остаться видна в фактах"  # type: ignore[index]
+    assert "пуст" in result.detail, "пустота обязана быть названа в detail, а не проглочена"
+
+
+def test_propagation_zero_arrived_out_of_checked_still_blocks() -> None:
+    """Пустая проба (окно 106) не должна маскировать НАСТОЯЩИЙ ноль доехавших из проверенных.
+
+    Отличает `documents_checked == 0` (нечего проверять) от `documents_checked > 0, arrived == 0`
+    (проверили и ничего не доехало) — второе обязано остаться отказом.
+    """
+    results = (PropagationResult("Документы.План", "РН.РазмещениеВПланы.Обороты", 20, 0),)
+    result = propagation_result(results)
+    assert result.status == "failed", "ноль доехавших ИЗ ПРОВЕРЕННЫХ — ровно тот отказ, ради которого проверка введена"
 
 
 def test_propagation_without_pairs_fails() -> None:

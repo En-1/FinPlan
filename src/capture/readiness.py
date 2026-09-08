@@ -28,7 +28,7 @@ from src.capture.model import CheckResult, ReadinessVerdict
 from src.config.settings import AsOfThresholds, CaptureProbeSettings
 from src.config.source_registry import REGISTRY, SourceTable
 from src.db.connection import fetch_all
-from src.db.freshness import server_now, snapshot, soft_delete_tables
+from src.db.freshness import PROPAGATION_LAG_LIMIT_HOURS, server_now, snapshot, soft_delete_tables
 from src.models.freshness import AsOfDecision, PropagationResult
 
 logger = logging.getLogger("finplan")
@@ -229,13 +229,21 @@ def propagation_result(results: tuple[PropagationResult, ...]) -> CheckResult:
     **никогда**, — то есть фича, введённая ради воспроизводимости, не работала бы вовсе, а причина
     отказа не имела бы отношения к качеству сегодняшних данных.
 
-    Поэтому: ноль доехавших (в том числе `no_data`, когда свежих проведённых документов не нашлось и
-    подтвердить нечего) — отказ; частичный лаг — **раскрывается** в метаданных по каждой паре и
-    попадает в лог, но версию не отменяет. Ужесточение порога — вопрос конфигурации, когда владелец
-    BI закроет пункт 5, а не повод остановить конвейер сейчас.
+    Поэтому: ноль доехавших ИЗ ПРОВЕРЕННЫХ — отказ; частичный лаг — **раскрывается** в метаданных по
+    каждой паре и попадает в лог, но версию не отменяет. Ужесточение порога — вопрос конфигурации,
+    когда владелец BI закроет пункт 5, а не повод остановить конвейер сейчас.
+
+    ## `no_data` — не то же самое, что «ноль доехавших» (окно 106, `REQ-3`)
+
+    С окна 106 проба доезда берёт документы из ОКНА «уже обязаны были доехать»
+    (`freshness.propagation_due_by`), а не просто самые свежие — поэтому пустое окно (документов,
+    подходящих под условие, не нашлось) стало реальным, а не только теоретическим исходом. Пустая
+    проба **не блокирует**: подтвердить и опровергнуть доезд было нечем, а не «загрузка встала» — это
+    другое утверждение, и смешивать их значило бы объявлять отказом факт, к состоянию доезда
+    отношения не имеющий (например ту пару, где новых документов в окне закономерно не было). Пустота
+    при этом видна: `status="no_data"` остаётся в `facts["pairs"]` по каждой такой паре, а не
+    растворяется в «всё доехало».
     """
-    bad = [r for r in results if r.documents_with_movements == 0]
-    lagging = [r for r in results if r.status == "lag" and r.documents_with_movements > 0]
     if not results:
         return CheckResult(
             name="propagation",
@@ -256,6 +264,9 @@ def propagation_result(results: tuple[PropagationResult, ...]) -> CheckResult:
             for r in results
         ]
     }
+    bad = [r for r in results if r.documents_checked > 0 and r.documents_with_movements == 0]
+    lagging = [r for r in results if r.status == "lag" and r.documents_with_movements > 0]
+    empty = [r for r in results if r.status == "no_data"]
     if bad:
         detail = "; ".join(
             f"{r.document} → {r.register}: {r.documents_with_movements}/{r.documents_checked} "
@@ -263,17 +274,21 @@ def propagation_result(results: tuple[PropagationResult, ...]) -> CheckResult:
             for r in bad
         )
         return CheckResult(name="propagation", status="failed", detail=detail, facts=facts)
+    notes: list[str] = []
     if lagging:
         lag_detail = "; ".join(
             f"{r.document} → {r.register}: {r.documents_with_movements}/{r.documents_checked}"
             for r in lagging
         )
         logger.warning("Доезд движений: частичный лаг (не блокирует захват) — %s", lag_detail)
+        notes.append(f"частичный лаг раскрыт: {lag_detail}")
+    if empty:
+        empty_detail = "; ".join(f"{r.document} → {r.register}" for r in empty)
+        logger.info("Доезд движений: проба пуста (не блокирует) — %s", empty_detail)
+        notes.append(f"проба пуста (документов в окне нет), не отказ: {empty_detail}")
+    if notes:
         return CheckResult(
-            name="propagation",
-            status="passed",
-            detail=f"остановки нет; частичный лаг раскрыт: {lag_detail}",
-            facts=facts,
+            name="propagation", status="passed", detail="остановки нет; " + "; ".join(notes), facts=facts
         )
     return CheckResult(
         name="propagation",
@@ -283,21 +298,11 @@ def propagation_result(results: tuple[PropagationResult, ...]) -> CheckResult:
     )
 
 
-#: Порог видимости отставания доезда движений, в ЧАСАХ. **Одна копия** (принцип X).
-#:
-#: Откуда 24, а не «на глаз»: BI грузится **ежедневным утренним батчем** — два независимых замера
-#: дали ~08:29 и ~08:29 сутки спустя, часовой каденции на этих таблицах нет
-#: (`docs/data-freshness.md`, «Собрано по плану» и «Остатки планов» — суточная (утро)). Значит сутки —
-#: это ровно один период загрузки: ниже порога отсутствие движения неотличимо от «батч ещё не
-#: проходил», выше — мимо документа прошёл как минимум один полный батч, и это уже не каденция.
-#:
-#: Наблюдённая величина, ради которой порог существует: окно 104 нашло семь планов от 07.09.2026,
-#: отсутствующих в `РазмещениеВПланы.Обороты` и `ОстаткиПланов.Итоги` полностью, причём два
-#: (`4 320 102`, `4 320 103`) лежат в BI с 04.09 10:12:35 — отставание **трёх суток**.
-#:
-#: `AsOfThresholds.warn_hours/error_hours` переиспользовать нельзя: там предмет другой — свежесть
-#: самого `as_of`, то есть возраст данных, а не доезд движений по конкретному документу.
-PROPAGATION_LAG_LIMIT_HOURS = 24.0
+#: `PROPAGATION_LAG_LIMIT_HOURS` — теперь ОДНА копия в `src/db/freshness.py`: она же ограничивает
+#: окно пробы доезда (`propagation_due_by`, окно 106, `REQ-1`), поэтому вторую независимую константу
+#: здесь заводить нельзя (принцип X) — импортирована выше вместе с `server_now`/`snapshot`.
+#: `AsOfThresholds.warn_hours/error_hours` переиспользовать по-прежнему нельзя: там предмет другой —
+#: свежесть самого `as_of`, то есть возраст данных, а не доезд движений по конкретному документу.
 
 
 def propagation_lag_report(
