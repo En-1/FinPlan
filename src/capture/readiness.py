@@ -28,7 +28,13 @@ from src.capture.model import CheckResult, ReadinessVerdict
 from src.config.settings import AsOfThresholds, CaptureProbeSettings
 from src.config.source_registry import REGISTRY, SourceTable
 from src.db.connection import fetch_all
-from src.db.freshness import PROPAGATION_LAG_LIMIT_HOURS, server_now, snapshot, soft_delete_tables
+from src.db.freshness import (
+    PROPAGATION_PROBE_WINDOW_HOURS,
+    TimelinessProbe,
+    server_now,
+    snapshot,
+    soft_delete_tables,
+)
 from src.models.freshness import AsOfDecision, PropagationResult
 
 logger = logging.getLogger("finplan")
@@ -235,13 +241,18 @@ def propagation_result(results: tuple[PropagationResult, ...]) -> CheckResult:
 
     ## `no_data` — не то же самое, что «ноль доехавших» (окно 106, `REQ-3`)
 
-    С окна 106 проба доезда берёт документы из ОКНА «уже обязаны были доехать»
-    (`freshness.propagation_due_by`), а не просто самые свежие — поэтому пустое окно (документов,
-    подходящих под условие, не нашлось) стало реальным, а не только теоретическим исходом. Пустая
-    проба **не блокирует**: подтвердить и опровергнуть доезд было нечем, а не «загрузка встала» — это
-    другое утверждение, и смешивать их значило бы объявлять отказом факт, к состоянию доезда
-    отношения не имеющий (например ту пару, где новых документов в окне закономерно не было). Пустота
-    при этом видна: `status="no_data"` остаётся в `facts["pairs"]` по каждой такой паре, а не
+    Пустая проба **не блокирует**: при `documents_checked == 0` доезд нечем ни подтвердить, ни
+    опровергнуть, а «нечего проверять» и «загрузка встала» — разные утверждения. Смешивать их значило
+    бы объявлять отказом факт, к состоянию доезда отношения не имеющий.
+
+    **Насколько это достижимо — сказано честно** (поправка круга 1, `docs/gates/106-review.md`,
+    should_fix 1; прежняя редакция этого докстринга утверждала обратное). Окно пробы — **полуось**:
+    нижней границы у выборки нет (`freshness._fresh_posted_documents`), поэтому на живой таблице
+    документов `documents_checked == 0` практически недостижимо — замер 2026-09-08 дал от 140 116 до
+    2 140 376 подходящих строк по каждой из четырёх таблиц. Значит эта ветка сегодня — **канарейка, а
+    не рабочий режим**: ноль строк означает не «документов не было», а что проба перестала выбирать —
+    переименованная колонка, сменившийся `Проведен`, промах отсечки. Поэтому пустота идёт в
+    `logger.warning`, а не в `info`, и остаётся видна как `status="no_data"` в `facts["pairs"]`, а не
     растворяется в «всё доехало».
     """
     if not results:
@@ -284,11 +295,18 @@ def propagation_result(results: tuple[PropagationResult, ...]) -> CheckResult:
         notes.append(f"частичный лаг раскрыт: {lag_detail}")
     if empty:
         empty_detail = "; ".join(f"{r.document} → {r.register}" for r in empty)
-        logger.info("Доезд движений: проба пуста (не блокирует) — %s", empty_detail)
+        # Не `info`: на живой таблице пустая выборка практически недостижима (окно — полуось), поэтому
+        # ноль строк означает «проба перестала выбирать», а не «документов не было». См. докстринг.
+        logger.warning(
+            "Доезд движений: проба ПУСТА (не блокирует, но выбирать было нечего) — %s", empty_detail
+        )
         notes.append(f"проба пуста (документов в окне нет), не отказ: {empty_detail}")
     if notes:
         return CheckResult(
-            name="propagation", status="passed", detail="остановки нет; " + "; ".join(notes), facts=facts
+            name="propagation",
+            status="passed",
+            detail="остановки нет; " + "; ".join(notes),
+            facts=facts,
         )
     return CheckResult(
         name="propagation",
@@ -298,16 +316,74 @@ def propagation_result(results: tuple[PropagationResult, ...]) -> CheckResult:
     )
 
 
-#: `PROPAGATION_LAG_LIMIT_HOURS` — теперь ОДНА копия в `src/db/freshness.py`: она же ограничивает
-#: окно пробы доезда (`propagation_due_by`, окно 106, `REQ-1`), поэтому вторую независимую константу
-#: здесь заводить нельзя (принцип X) — импортирована выше вместе с `server_now`/`snapshot`.
-#: `AsOfThresholds.warn_hours/error_hours` переиспользовать по-прежнему нельзя: там предмет другой —
+#: Порог видимости отставания доезда, в ЧАСАХ — **выход** сигнала. Одна копия (принцип X).
+#:
+#: Предмет: «на сколько документ просрочен СВЕРХ обязательного срока, чтобы это уже не объяснялось
+#: каденцией». Отставание меряется от срока (`due_by` пробы своевременности), а не от `as_of`
+#: (решение по кругу 1 окна 106, `must_fix` 2): документ в выборке по построению удовлетворяет
+#: `oldest_missing <= due_by`, поэтому «просрочка сверх срока» начинается с нуля, и граница
+#: достижима с обеих сторон.
+#:
+#: Почему 24: срок уже дал документу один полный период батча (окно пробы). Просрочка ещё на сутки —
+#: это пропущенный ВТОРОЙ батч, каденцией это не объясняется. Наблюдённая величина, ради которой
+#: порог существует: окно 104 нашло планы возраста трёх суток (просрочка ≈ 48 ч > 24).
+#:
+#: **Это НЕ то же число, что `freshness.PROPAGATION_PROBE_WINDOW_HOURS`** (тоже 24), и сводить их
+#: нельзя — ни импортом, ни выводом одной из другой (`2 * ...` — то же сведение в другой форме).
+#: Там вход пробы («с какого возраста спрашивать»), здесь политика допуска («сколько просрочки
+#: терпим»). Круг 1 окна 106 свёл их в одну величину, и `over_limit` стал тавтологией: непусто ровно
+#: когда непусто `pairs`, состояние «отстал, но в пределах допуска» — недостижимо
+#: (`docs/gates/106-review.md`, must_fix 2). Совпадение чисел копией не является.
+#:
+#: `AsOfThresholds.warn_hours/error_hours` (12/24) переиспользовать нельзя: там предмет третий —
 #: свежесть самого `as_of`, то есть возраст данных, а не доезд движений по конкретному документу.
+PROPAGATION_LAG_LIMIT_HOURS = 24.0
+
+
+def timeliness_result(probe: TimelinessProbe) -> CheckResult:
+    """Свести пробу своевременности в **раскрываемый**, а не блокирующий, результат.
+
+    Статус всегда `passed`: право остановить прогон у этой пробы отсутствует по построению (решение
+    по кругу 1 окна 106 — именно попытка сделать её блокирующей дала ложный отказ на здоровых
+    данных). Отсюда результат попадает в `ReadinessVerdict.timeliness`, которое не входит ни в
+    `checks`, ни в `overall`, и дальше — в паспорт через `propagation_lag_report`.
+
+    `due_by` кладётся в `facts` **тем же значением**, которым считалась выборка: сигнал обязан мерить
+    просрочку от того же срока, а не пересчитывать его вторым способом (`REQ-5`).
+    """
+    facts: dict[str, object] = {
+        "due_by": probe.due_by.isoformat(),
+        "window_hours": PROPAGATION_PROBE_WINDOW_HOURS,
+        "pairs": [
+            {
+                "document": r.document,
+                "register": r.register,
+                "arrived": r.documents_with_movements,
+                "checked": r.documents_checked,
+                "status": r.status,
+                "oldest_missing_at": r.oldest_missing.isoformat() if r.oldest_missing else None,
+            }
+            for r in probe.results
+        ],
+    }
+    overdue = [r for r in probe.results if r.oldest_missing is not None]
+    if overdue:
+        detail = "просрочка сверх срока есть: " + "; ".join(
+            f"{r.document} → {r.register}: {r.documents_with_movements}/{r.documents_checked}"
+            for r in overdue
+        )
+    else:
+        detail = f"всё, что обязано было доехать, доехало ({len(probe.results)} пар)"
+    return CheckResult(
+        name="timeliness",
+        status="passed",
+        detail=f"{detail}; срок {probe.due_by.isoformat()}",
+        facts=facts,
+    )
 
 
 def propagation_lag_report(
     readiness: ReadinessVerdict,
-    as_of: datetime,
     limit_hours: float = PROPAGATION_LAG_LIMIT_HOURS,
 ) -> dict[str, object]:
     """Машиночитаемый сигнал «доезд движений отстаёт больше порога» — для УСПЕШНОГО прогона.
@@ -332,16 +408,38 @@ def propagation_lag_report(
     * **не сливает ветви 17 и 18** — слияние потребовало бы одного кода возврата на два разных
       смысла и в объём окна 105 не входит.
 
-    Возвращает `{"limit_hours", "pairs_checked", "pairs", "over_limit"}`: `pairs_checked` — сколько
-    пар описала сама проверка доезда; `pairs` — отставание по каждой паре, где есть недоехавший
-    документ; `over_limit` — те из них, что перешли порог.
+    ## Что читается и от чего меряется (правка круга 1 окна 106)
 
-    **Три разных состояния, и их нельзя путать:** `pairs_checked = 0` — проверка доезда пар не
+    Источник — `readiness.timeliness` (проба СВОЕВРЕМЕННОСТИ), а не блокирующая проба живости:
+    вопрос «доехало ли то, что уже обязано было доехать» задаётся только там. Отставание считается
+    **от срока**: `lag = due_by − oldest_missing`, где `due_by` взят из тех же `facts`, которыми
+    отбиралась выборка. От `as_of` мерить нельзя — выборка по построению даёт
+    `oldest_missing <= due_by`, поэтому лаг от `as_of` был всегда `>= окна`, и при равных числах
+    порога и окна `over_limit` совпадал с `pairs` (`docs/gates/106-review.md`, must_fix 2).
+
+    Возвращает `{"limit_hours", "due_by", "pairs_checked", "pairs", "over_limit"}`: `pairs_checked` —
+    сколько пар описала сама проба; `pairs` — просрочка по каждой паре, где есть недоехавший
+    документ; `over_limit` — те из них, что перешли порог допуска.
+
+    **Три разных состояния, и их нельзя путать:** `pairs_checked = 0` — проба своевременности пар не
     описала (не выполнялась или поля `facts` переименованы), то есть сигнал ВЫКЛЮЧЕН; `pairs = []`
-    при `pairs_checked > 0` — все пары доехали, отставание измерять нечем; `over_limit = []` при
-    непустом `pairs` — отставание есть, но внутри одного периода батча.
+    при `pairs_checked > 0` — всё, что обязано было доехать, доехало; `over_limit = []` при непустом
+    `pairs` — просрочка есть, но внутри допуска. Третье состояние **достижимо** (тест на это
+    обязателен — решение по кругу 1, п. 3).
     """
-    pairs_facts = readiness.propagation.facts.get("pairs")
+    timeliness = readiness.timeliness
+    if timeliness is None:
+        # Проба не выполнялась — сигнал ВЫКЛЮЧЕН, и это говорится вслух, а не выглядит как «доехало».
+        return {
+            "limit_hours": limit_hours,
+            "due_by": None,
+            "pairs_checked": 0,
+            "pairs": [],
+            "over_limit": [],
+        }
+    due_by_raw = timeliness.facts.get("due_by")
+    due_by = datetime.fromisoformat(due_by_raw) if isinstance(due_by_raw, str) else None
+    pairs_facts = timeliness.facts.get("pairs")
     # `pairs_checked` — число пар, которые проверка доезда ВООБЩЕ описала. Без него пустой `pairs`
     # не отличить: «все пары доехали, измерять нечего» и «полей `facts` нет — переименованы или
     # проверка не выполнялась» выглядели бы одинаково, а второе означало бы, что сигнал молча
@@ -349,14 +447,14 @@ def propagation_lag_report(
     # (`MassOracleResult.checked`) — найдено гейтом `review`, круг 1.
     pairs_checked = len(pairs_facts) if isinstance(pairs_facts, list) else 0
     lags: list[tuple[float, dict[str, object]]] = []
-    if isinstance(pairs_facts, list):
+    if isinstance(pairs_facts, list) and due_by is not None:
         for fact in pairs_facts:
             if not isinstance(fact, dict):
                 continue
             oldest = fact.get("oldest_missing_at")
             if not isinstance(oldest, str):
                 continue
-            lag_hours = (as_of - datetime.fromisoformat(oldest)).total_seconds() / 3600
+            lag_hours = (due_by - datetime.fromisoformat(oldest)).total_seconds() / 3600
             lags.append(
                 (
                     lag_hours,
@@ -375,8 +473,8 @@ def propagation_lag_report(
     over_limit = [pair for lag, pair in lags if lag > limit_hours]
     if over_limit:
         logger.warning(
-            "Доезд движений отстаёт больше %.0f ч: %s. Строки, которые 1С показывает как остаток "
-            "планов, попадают в остатки заявок — это загрузка BI, а не расчёт",
+            "Доезд движений просрочен больше %.0f ч сверх срока: %s. Строки, которые 1С показывает "
+            "как остаток планов, попадают в остатки заявок — это загрузка BI, а не расчёт",
             limit_hours,
             "; ".join(
                 f"{p['document']} → {p['register']}: {p['lag_hours']} ч "
@@ -386,6 +484,7 @@ def propagation_lag_report(
         )
     return {
         "limit_hours": limit_hours,
+        "due_by": due_by.isoformat() if due_by is not None else None,
         "pairs_checked": pairs_checked,
         "pairs": pairs,
         "over_limit": over_limit,
@@ -462,14 +561,19 @@ def verdict(
     propagation: CheckResult,
     thresholds: CheckResult,
     decided_at: datetime,
+    timeliness: CheckResult | None = None,
 ) -> ReadinessVerdict:
     """Собрать вердикт. Успешные проверки сохраняются наравне с неуспешными.
 
     «Проверка не проводилась» и «проверка прошла» обязаны различаться в аудите: иначе через месяц по
     метаданным версии нельзя будет сказать, была ли завершённость доказана (принцип V).
+
+    `timeliness` — раскрытие, не гейт: в `overall` не входит (см. `ReadinessVerdict.timeliness`),
+    поэтому её отсутствие вердикт не портит, а её `facts` доезжают до паспорта прогона.
     """
     result = ReadinessVerdict(
-        stability=stability, propagation=propagation, thresholds=thresholds, decided_at=decided_at
+        stability=stability, propagation=propagation, thresholds=thresholds, decided_at=decided_at,
+        timeliness=timeliness,
     )
     if result.overall == "failed":
         logger.warning(

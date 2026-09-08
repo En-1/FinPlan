@@ -44,6 +44,7 @@ from src.capture.readiness import (
     propagation_result,
     stability_probe,
     threshold_result,
+    timeliness_result,
     verdict,
 )
 from src.capture.store import CaptureStore
@@ -51,7 +52,13 @@ from src.capture.validate import assert_valid
 from src.config.settings import AsOfThresholds, CaptureProbeSettings
 from src.config.source_registry import REGISTRY, SourceTable
 from src.models.errors import CaptureNotReadyError
-from src.db.freshness import decide_as_of, propagation_check, server_now, snapshot
+from src.db.freshness import (
+    decide_as_of,
+    propagation_check,
+    propagation_timeliness,
+    server_now,
+    snapshot,
+)
 from src.models.freshness import AsOfDecision, SourceFreshness
 from src.models.tab_row import TabRow
 from src.transform.context import load_context
@@ -158,10 +165,15 @@ def check_readiness(
     stability = stability_probe(conn, probe_settings)
     freshness = snapshot(conn)
     decision = decide_as_of(freshness, "strict", thresholds, period_end=period_end)  # type: ignore[arg-type]
+    # Две пробы доезда, и они НЕ взаимозаменяемы (решение по кругу 1 окна 106):
+    #   * живость — блокирует, население «передний край загрузки», предикат «строка жива»;
+    #   * своевременность — раскрывает, население «старше периода батча», предикат «существовала».
+    # Свести их в одну значило бы вернуть ложный отказ на здоровых данных (резерв 0/20).
     propagation = propagation_result(propagation_check(conn, decision.as_of))
+    timeliness = timeliness_result(propagation_timeliness(conn, decision.as_of))
     thresholds_check = threshold_result(decision, thresholds)
     return (
-        verdict(stability, propagation, thresholds_check, server_now(conn)),
+        verdict(stability, propagation, thresholds_check, server_now(conn), timeliness=timeliness),
         decision,
         freshness,
     )
@@ -331,7 +343,9 @@ def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> 
         # трёхсуточное отставание регистра размещений в нём неотличимо от полного доезда. Версию
         # лаг не отменяет (решение владельца 2026-08-25), поэтому это сигнал в результате, а не
         # отказ, и в ветвь отказа с кодом 18 он не переносится.
-        "propagation_lag": propagation_lag_report(meta.readiness, meta.as_of),
+        # Срок берётся из facts самой пробы своевременности, а не из `meta.as_of`: просрочка мерится
+        # от срока (решение по кругу 1, must_fix 2), и второго измерения того же срока быть не должно.
+        "propagation_lag": propagation_lag_report(meta.readiness),
     }
 
 

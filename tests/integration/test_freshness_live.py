@@ -13,7 +13,13 @@ from src.config.settings import (
 )
 from src.config.source_registry import REGISTRY, snapshot_tables
 from src.db.connection import fetch_all
-from src.db.freshness import decide_as_of, propagation_check, snapshot
+from src.db.freshness import (
+    decide_as_of,
+    propagation_check,
+    propagation_due_by,
+    propagation_timeliness,
+    snapshot,
+)
 
 
 def test_snapshot_covers_whole_registry(conn) -> None:  # type: ignore[no-untyped-def]
@@ -76,49 +82,79 @@ def test_propagation_check_runs_for_every_pair(conn) -> None:  # type: ignore[no
     # Заявки в BI доезжают надёжно — это наблюдалось во всех замерах; если сломается, узнаем здесь.
     zayavka = next(r for r in results if r.document == "Документы.Заявка")
     assert zayavka.documents_checked > 0
-    # REQ-1 (окно 106): окно «уже обязаны были доехать» не вырождается в пустоту на живых данных —
-    # проверено вручную 2026-09-08 (счётчики в окне исчислялись сотнями тысяч строк по каждой из
-    # четырёх таблиц документов); здесь закреплено как регулярный замер, а не разовый.
-    empty = [r for r in results if r.documents_checked == 0]
-    assert not empty, (
-        "пустое окно пробы (REQ-1 требует, чтобы это было видно, а не молчаливым нулём доехавших): "
-        f"{[(r.document, r.register) for r in empty]}"
-    )
 
 
-def test_the_probe_window_is_not_just_a_property_of_sort_order(conn) -> None:  # type: ignore[no-untyped-def]
-    """A/B на одних данных (окно 106, `REQ-2`): старое (без `due_by`) и новое окно берут РАЗНЫЕ документы.
+def test_the_blocking_probe_does_not_fire_on_healthy_data(conn) -> None:  # type: ignore[no-untyped-def]
+    """`must_fix` 1 круга 1: блокирующая проба НЕ обязана краснеть на здоровых данных.
 
-    До окна 106 доля доехавших зависела только от того, какая политика `as_of` выбрана: `latest` брала
-    документы, вставленные секунды назад (свойство сортировки выборки — `docs/backlog.md`, находка
-    окна 105), `strict` — то же самое случайно оказывалось старше суток. Здесь оба окна снимаются на
-    ОДНОЙ живой базе, в один момент, поэтому разница объясняется исключительно границей `due_by`, а не
-    состоянием загрузки или выбором политики.
+    Замер круга 1 (оба гейта независимо): на населении «старше периода батча» с предикатом
+    «жива сейчас» пара резерва давала **0/20** и роняла захват, хотя данные здоровы — те же двадцать
+    документов имели строки в регистре, просто мягко удалённые
+    (`docs/gates/106-verify.md`/`106-review.md`, must_fix 1). Проба живости вернулась на передний край
+    загрузки, и здесь это закреплено на живых данных: ни одна пара не даёт блокирующего нуля.
+
+    Тест **правомерно краснеет**, если загрузка BI действительно встала — это и есть предмет пробы;
+    тогда красное означает состояние источника, а не дефект кода (и об этом же скажет `propagation`
+    в вердикте готовности).
     """
-    from src.db import freshness as freshness_module
+    freshness = snapshot(conn)
+    decision = decide_as_of(freshness, "strict", load_as_of_thresholds())
+    results = propagation_check(conn, decision.as_of)
+    blocking = [r for r in results if r.documents_checked > 0 and r.documents_with_movements == 0]
+    assert not blocking, (
+        "блокирующая проба даёт ноль доехавших: "
+        + "; ".join(
+            f"{r.document} → {r.register}: {r.documents_with_movements}/{r.documents_checked}"
+            for r in blocking
+        )
+    )
 
-    reference = freshness_module.server_now(conn)
-    old_due_by = reference  # эквивалент прежнего поведения: нижней границы не было вовсе (limit=0)
-    new_due_by = freshness_module.propagation_due_by(reference)
-    pair = freshness_module.PROPAGATION_PAIRS[0]
 
-    old_docs = freshness_module._fresh_posted_documents(
-        conn, pair.document, None, old_due_by, pair.sample_size
+def test_liveness_and_timeliness_measure_different_things(conn) -> None:  # type: ignore[no-untyped-def]
+    """A/B на одних данных (окно 106, `REQ-2`): две пробы берут РАЗНЫЕ документы и РАЗНЫЙ предикат.
+
+    Оба прогона идут через **продуктивные** пути (`propagation_check` и `propagation_timeliness`) на
+    одной живой базе в один момент, поэтому разница объясняется самими пробами, а не состоянием
+    загрузки и не выбором политики (`docs/gates/106-verify.md`, must_fix 3: проверка, не проходящая
+    через продуктивный путь, гейтом не является).
+
+    До окна 106 доля доехавших была свойством выбора политики `as_of`: `latest` брала документы,
+    вставленные секунды назад (`0/20` — свойство сортировки, `docs/backlog.md`, находка окна 105),
+    `strict` — то же самое, случайно оказавшееся старше суток.
+    """
+    freshness = snapshot(conn)
+    decision = decide_as_of(freshness, "strict", load_as_of_thresholds())
+
+    liveness = propagation_check(conn, decision.as_of)
+    probe = propagation_timeliness(conn, decision.as_of)
+
+    assert decision.as_of is not None
+    assert probe.due_by == propagation_due_by(decision.as_of), "срок посчитан не тем, чем объявлено"
+    assert len(probe.results) == len(liveness) == 5
+
+    # Население РАЗНОЕ: у своевременности старейший недоехавший (если есть) обязан лежать не новее
+    # срока — это гарантия выборки; у живости такой границы нет вовсе.
+    for r in probe.results:
+        if r.oldest_missing is not None:
+            assert r.oldest_missing <= probe.due_by, (
+                f"{r.document} → {r.register}: проба своевременности взяла документ моложе срока — "
+                "окно не применено"
+            )
+
+    # REQ-1: окно «уже обязаны были доехать» не вырождается в пустоту на живых данных. Замер
+    # 2026-09-08: подходящих строк от 140 116 до 2 140 376 по каждой из четырёх таблиц документов.
+    empty = [r for r in probe.results if r.documents_checked == 0]
+    assert not empty, (
+        "пустое окно пробы своевременности (REQ-1 требует, чтобы это было видно, а не молчаливым "
+        f"нулём доехавших): {[(r.document, r.register) for r in empty]}"
     )
-    new_docs = freshness_module._fresh_posted_documents(
-        conn, pair.document, None, new_due_by, pair.sample_size
-    )
-    assert len(old_docs) == pair.sample_size, "таблица документов пуста или мала — окно нечем сравнивать"
-    assert len(new_docs) == pair.sample_size, (
-        "новое окно пусто на живых данных — REQ-1 требует, чтобы это было ВИДНО, а не пропало молча"
-    )
-    old_newest = max(ins for _, ins in old_docs)
-    new_newest = max(ins for _, ins in new_docs)
-    assert new_newest <= new_due_by, "новое окно обязано лежать внутри границы due_by по построению"
-    assert old_newest > new_due_by, (
-        "старое окно обязано доставать хотя бы один документ МОЛОЖЕ границы due_by — иначе выборки "
-        "совпали бы, и A/B ничего не показывает (документов между due_by и сейчас не нашлось — "
-        "живые данные сегодня слишком редкие для этого зонда)"
+
+    # Предикат РАЗНЫЙ, и на живых данных это видно по паре резерва: «существовала когда-либо»
+    # обязано быть не хуже, чем «жива сейчас», на ОДНОМ и том же вопросе о доезде.
+    arrived_timeliness = {(r.document, r.register): r.documents_with_movements for r in probe.results}
+    assert any(v > 0 for v in arrived_timeliness.values()), (
+        "ни одна пара своевременности не нашла доехавших движений — предикат «существовала» перестал "
+        f"работать: {arrived_timeliness}"
     )
 
 

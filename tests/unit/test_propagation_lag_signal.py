@@ -39,7 +39,10 @@ from src.capture.readiness import PROPAGATION_LAG_LIMIT_HOURS, propagation_lag_r
 from src.capture.service import capture_passport
 from src.config.settings import AsOfThresholds
 
-_AS_OF = datetime(2026, 9, 7, 8, 30, 0)
+#: СРОК доезда (`due_by` пробы своевременности). Просрочка мерится от него, а не от `as_of`
+#: (решение по кругу 1, `must_fix` 2): выборка по построению даёт `oldest_missing <= due_by`,
+#: поэтому «просрочка сверх срока» начинается с нуля и граница достижима с обеих сторон.
+_DUE_BY = datetime(2026, 9, 7, 8, 30, 0)
 
 #: Пара, отставшая на трое суток — ровно то, что замерило окно 104.
 _LAGGING = {
@@ -73,15 +76,24 @@ _ARRIVED = {
 
 
 def _verdict(*pairs: dict[str, object]) -> ReadinessVerdict:
-    """Успешный вердикт готовности с заданными парами доезда — частичный лаг версию не отменяет."""
+    """Успешный вердикт готовности с заданными парами СВОЕВРЕМЕННОСТИ.
+
+    Сигнал читает `readiness.timeliness` (не блокирующую пробу), а не `readiness.propagation`
+    (блокирующую): «доехало ли то, что уже обязано было доехать» задаётся только там — решение по
+    кругу 1 окна 106. Частичная просрочка версию не отменяет (владелец, 2026-08-25).
+    """
     return ReadinessVerdict(
         stability=CheckResult("stability", "passed", "две одинаковые пробы подряд"),
         propagation=CheckResult(
-            "propagation", "passed", "остановки нет; частичный лаг раскрыт",
-            facts={"pairs": list(pairs)},
+            "propagation", "passed", "движения доехали по всем парам",
+            facts={"pairs": []},
         ),
         thresholds=CheckResult("thresholds", "passed", "as_of в пределах порогов"),
-        decided_at=_AS_OF,
+        decided_at=_DUE_BY,
+        timeliness=CheckResult(
+            "timeliness", "passed", "просрочка сверх срока раскрыта",
+            facts={"due_by": _DUE_BY.isoformat(), "pairs": list(pairs)},
+        ),
     )
 
 
@@ -111,7 +123,7 @@ def test_the_limit_is_not_an_as_of_threshold() -> None:
 
 def test_a_three_day_lag_crosses_the_limit() -> None:
     """Наблюдённое трёхсуточное отставание попадает в `over_limit` с посчитанным числом часов."""
-    report = propagation_lag_report(_verdict(_LAGGING), _AS_OF)
+    report = propagation_lag_report(_verdict(_LAGGING))
     over = report["over_limit"]
     assert isinstance(over, list) and len(over) == 1, f"ожидалась одна пара сверх порога, вышло {over}"
     assert over[0]["register"] == "РегистрыНакопления.РазмещениеВПланы.Обороты"
@@ -120,14 +132,22 @@ def test_a_three_day_lag_crosses_the_limit() -> None:
     assert over[0]["oldest_missing_at"] == _LAGGING["oldest_missing_at"]
 
 
-def test_a_lag_inside_one_batch_period_is_not_a_signal() -> None:
-    """Отставание в пределах суток сигналом не является — иначе он звучал бы каждый день.
+def test_the_third_state_is_reachable_pairs_without_over_limit() -> None:
+    """**Анти-вырождение (решение по кругу 1, п. 3): вход, при котором `pairs` непусто, а `over_limit` пуст.**
 
-    Ниже порога отсутствие движения неотличимо от «утренний батч ещё не проходил», и сигнал,
-    звучащий всегда, равен отсутствию сигнала.
+    Именно этого состояния круг 1 лишился молча: пока просрочка мерилась от `as_of`, выборка по
+    построению давала `lag >= окно`, порог был равен окну, и `over_limit` совпадал с `pairs` —
+    сигнал, звучащий всегда, равен отсутствию сигнала (`docs/gates/106-review.md`, must_fix 2).
+
+    Здесь просрочка мерится **от срока**: документ, не доехавший на 4 ч сверх срока, раскрывается в
+    `pairs`, но порога допуска (24 ч) не переходит. Зонды, которые обязаны краснеть здесь: (а) мерить
+    просрочку от `as_of` вместо `due_by`; (б) приравнять порог к окну пробы.
     """
-    report = propagation_lag_report(_verdict(_FRESH_LAG), _AS_OF)
-    assert report["over_limit"] == []
+    report = propagation_lag_report(_verdict(_FRESH_LAG))
+    assert report["over_limit"] == [], (
+        "третье состояние недостижимо: любая просрочка сразу считается сверхпороговой — сигнал "
+        "выродился в тавтологию"
+    )
     pairs = report["pairs"]
     assert isinstance(pairs, list) and len(pairs) == 1, "пара обязана быть РАСКРЫТА, даже не перейдя порог"
     assert pairs[0]["lag_hours"] == pytest.approx(4.0, abs=0.01)
@@ -139,14 +159,14 @@ def test_a_fully_arrived_pair_has_nothing_to_measure() -> None:
     Это важнее, чем выглядит: подстановка нуля вместо «измерять нечего» дала бы пару с нулевым
     отставанием, то есть утверждение о времени там, где времени нет.
     """
-    report = propagation_lag_report(_verdict(_ARRIVED), _AS_OF)
+    report = propagation_lag_report(_verdict(_ARRIVED))
     assert report["pairs"] == []
     assert report["over_limit"] == []
 
 
 def test_mixed_pairs_are_separated_by_the_limit() -> None:
     """Три пары разом: раскрываются обе измеримые, порог переходит одна."""
-    report = propagation_lag_report(_verdict(_LAGGING, _FRESH_LAG, _ARRIVED), _AS_OF)
+    report = propagation_lag_report(_verdict(_LAGGING, _FRESH_LAG, _ARRIVED))
     pairs = report["pairs"]
     over = report["over_limit"]
     assert isinstance(pairs, list) and isinstance(over, list)
@@ -166,7 +186,7 @@ def test_the_boundary_uses_the_raw_lag_not_the_rounded_one() -> None:
     пара НЕ попала бы в `over_limit`. При сравнении по сырому значению (как в коде,
     `src/capture/readiness.py::propagation_lag_report`) `24.000278... > 24.0` истинно — попадает.
     """
-    oldest = (_AS_OF - timedelta(hours=24, seconds=1)).isoformat()
+    oldest = (_DUE_BY - timedelta(hours=24, seconds=1)).isoformat()
     pair = {
         "document": "Документы.План",
         "register": "РегистрыНакопления.РазмещениеВПланы.Обороты",
@@ -175,7 +195,7 @@ def test_the_boundary_uses_the_raw_lag_not_the_rounded_one() -> None:
         "status": "lag",
         "oldest_missing_at": oldest,
     }
-    report = propagation_lag_report(_verdict(pair), _AS_OF)
+    report = propagation_lag_report(_verdict(pair))
     over = report["over_limit"]
     assert isinstance(over, list) and len(over) == 1, (
         "лаг на 1 секунду больше суток обязан попасть в over_limit по сырому значению; "
@@ -190,7 +210,7 @@ def test_the_boundary_uses_the_raw_lag_not_the_rounded_one() -> None:
 
 def _meta(readiness: ReadinessVerdict) -> CaptureMeta:
     return CaptureMeta(
-        as_of=_AS_OF,
+        as_of=_DUE_BY,
         grain="summary",
         as_of_source="max_watermark",
         status="accepted",
@@ -199,7 +219,7 @@ def _meta(readiness: ReadinessVerdict) -> CaptureMeta:
         sources=(),
         checksums={"ФактПлан": Checksum(1, Decimal(1), Decimal("2.5"))},
         readiness=readiness,
-        created_at=_AS_OF,
+        created_at=_DUE_BY,
         created_by="test",
         tool_version="2.5.0",
     )
@@ -225,37 +245,45 @@ def test_the_signal_reads_the_facts_that_the_real_check_produces() -> None:
     """Потребитель и производитель `facts` связаны не литералами теста, а самой проверкой доезда.
 
     Остальные тесты этого файла собирают `facts` руками, теми же строковыми ключами, что и
-    `propagation_result`. Такая пара согласована с собой и молча выключилась бы при переименовании
-    поля: тест остался бы зелёным на своих литералах, а сигнал перестал бы находить `oldest_missing_at`
-    в настоящем вердикте. Здесь `CheckResult` строится **самим** `propagation_result` из
-    `PropagationResult`, то есть проверяется настоящий контракт двух сторон (найдено гейтом `review`
-    окна 105, круг 1).
+    `timeliness_result`. Такая пара согласована с собой и молча выключилась бы при переименовании
+    поля: тест остался бы зелёным на своих литералах, а сигнал перестал бы находить
+    `oldest_missing_at` (или `due_by`) в настоящем вердикте. Здесь `CheckResult` строится **самим**
+    `timeliness_result` из `TimelinessProbe`, то есть проверяется настоящий контракт двух сторон
+    (найдено гейтом `review` окна 105, круг 1; после круга 1 окна 106 производитель — проба
+    СВОЕВРЕМЕННОСТИ, а не блокирующая проба живости).
     """
-    from src.capture.readiness import propagation_result
+    from src.capture.readiness import timeliness_result
+    from src.db.freshness import TimelinessProbe
     from src.models.freshness import PropagationResult
 
-    check = propagation_result(
-        (
-            PropagationResult(
-                document="Документы.План",
-                register="РегистрыНакопления.РазмещениеВПланы.Обороты",
-                documents_checked=20,
-                documents_with_movements=19,
-                oldest_missing=datetime(2026, 9, 4, 10, 12, 35),
+    check = timeliness_result(
+        TimelinessProbe(
+            due_by=_DUE_BY,
+            results=(
+                PropagationResult(
+                    document="Документы.План",
+                    register="РегистрыНакопления.РазмещениеВПланы.Обороты",
+                    documents_checked=20,
+                    documents_with_movements=19,
+                    oldest_missing=datetime(2026, 9, 4, 10, 12, 35),
+                ),
             ),
         )
     )
-    assert check.status == "passed", "частичный лаг версию не отменяет (владелец, 2026-08-25)"
+    assert check.status == "passed", "своевременность не блокирует по построению (решение круга 1)"
     verdict = ReadinessVerdict(
         stability=CheckResult("stability", "passed", "две одинаковые пробы подряд"),
-        propagation=check,
+        propagation=CheckResult("propagation", "passed", "движения доехали", facts={"pairs": []}),
         thresholds=CheckResult("thresholds", "passed", "as_of в пределах порогов"),
-        decided_at=_AS_OF,
+        decided_at=_DUE_BY,
+        timeliness=check,
     )
-    report = propagation_lag_report(verdict, _AS_OF)
-    assert report["pairs_checked"] == 1, "сигнал не нашёл пар в НАСТОЯЩИХ facts проверки доезда"
+    report = propagation_lag_report(verdict)
+    assert report["pairs_checked"] == 1, "сигнал не нашёл пар в НАСТОЯЩИХ facts пробы своевременности"
+    assert report["due_by"] == _DUE_BY.isoformat(), "срок взят не из facts пробы — второе измерение"
     over = report["over_limit"]
     assert isinstance(over, list) and len(over) == 1
+    # Просрочка сверх срока: 2026-09-07 08:30 − 2026-09-04 10:12:35 = 70 ч 17 мин 25 с.
     assert over[0]["lag_hours"] == pytest.approx(70.29, abs=0.01)
 
 
@@ -270,10 +298,32 @@ def test_a_missing_facts_payload_is_not_read_as_everything_arrived() -> None:
         stability=CheckResult("stability", "passed", "две одинаковые пробы подряд"),
         propagation=CheckResult("propagation", "passed", "движения доехали", facts={}),
         thresholds=CheckResult("thresholds", "passed", "as_of в пределах порогов"),
-        decided_at=_AS_OF,
+        decided_at=_DUE_BY,
+        timeliness=CheckResult(
+            "timeliness", "passed", "поля переименованы", facts={"due_by": _DUE_BY.isoformat()}
+        ),
     )
-    assert propagation_lag_report(blind, _AS_OF)["pairs_checked"] == 0
-    assert propagation_lag_report(_verdict(_ARRIVED), _AS_OF)["pairs_checked"] == 1
+    assert propagation_lag_report(blind)["pairs_checked"] == 0
+    assert propagation_lag_report(_verdict(_ARRIVED))["pairs_checked"] == 1
+
+
+def test_a_missing_timeliness_probe_is_not_read_as_everything_arrived() -> None:
+    """Проба своевременности не выполнялась (`timeliness is None`) — сигнал ВЫКЛЮЧЕН, и это видно.
+
+    Третье состояние того же класса, что `pairs_checked = 0`: «пробы не было» обязано отличаться от
+    «всё доехало». Иначе снятие пробы из `check_readiness` прошло бы молча, а паспорт читался бы как
+    подтверждение своевременности.
+    """
+    without = ReadinessVerdict(
+        stability=CheckResult("stability", "passed", "две одинаковые пробы подряд"),
+        propagation=CheckResult("propagation", "passed", "движения доехали", facts={"pairs": []}),
+        thresholds=CheckResult("thresholds", "passed", "as_of в пределах порогов"),
+        decided_at=_DUE_BY,
+    )
+    report = propagation_lag_report(without)
+    assert report["pairs_checked"] == 0, "сигнал обязан сказать «выключен», а не «всё доехало»"
+    assert report["due_by"] is None, "срока нет — его нельзя выдумывать"
+    assert report["pairs"] == [] and report["over_limit"] == []
 
 
 def test_the_signal_reads_already_measured_facts_and_does_not_measure_again() -> None:
@@ -285,10 +335,13 @@ def test_the_signal_reads_already_measured_facts_and_does_not_measure_again() ->
     `exc.codes`, а не разбором текста сообщения.
     """
     verdict = _verdict(_LAGGING)
-    report = propagation_lag_report(verdict, _AS_OF)
-    facts_pairs = verdict.propagation.facts["pairs"]
+    report = propagation_lag_report(verdict)
+    assert verdict.timeliness is not None
+    facts_pairs = verdict.timeliness.facts["pairs"]
     assert isinstance(facts_pairs, list)
     assert report["pairs"][0]["oldest_missing_at"] == facts_pairs[0]["oldest_missing_at"]  # type: ignore[index]
+    # И срок тоже взят из facts, а не пересчитан: второе измерение той же величины разошлось бы молча.
+    assert report["due_by"] == verdict.timeliness.facts["due_by"]
 
 
 def test_the_rejection_summary_stays_out_of_the_lag_branch() -> None:

@@ -254,6 +254,27 @@ def test_verdict_requires_all_three() -> None:
     assert verdict(_check("passed"), _check("passed"), _check("failed"), NOW).overall == "failed"
 
 
+def test_timeliness_can_never_block_the_capture() -> None:
+    """Проба своевременности — раскрытие, а не гейт (решение по кругу 1 окна 106).
+
+    Право остановить прогон осталось только у трёх проверок. Зонд: внести `timeliness` в
+    `ReadinessVerdict.checks` — краснеет здесь. Проверяется на `failed`, потому что именно этот вход
+    отличает «не входит в вердикт» от «входит, но сегодня зелёная»: на `passed` тест прошёл бы и в
+    том случае, если бы проба блокировала.
+    """
+    result = verdict(
+        _check("passed"), _check("passed"), _check("passed"), NOW,
+        timeliness=CheckResult("timeliness", "failed", "просрочка сверх допуска"),  # type: ignore[arg-type]
+    )
+    assert result.overall == "passed", (
+        "своевременность попала в блокирующий вердикт — это ровно тот ложный отказ на здоровых "
+        "данных, из-за которого круг 1 окна 106 дал FAIL"
+    )
+    assert len(result.checks) == 3, "в блокирующем вердикте обязаны быть ровно три проверки"
+    assert result.failures == (), "своевременность не может быть причиной отказа"
+    assert result.timeliness is not None, "но сама проба обязана сохраниться в аудите"
+
+
 def test_verdict_lists_only_failures() -> None:
     result = verdict(_check("failed"), _check("passed"), _check("failed"), NOW)
     assert len(result.failures) == 2

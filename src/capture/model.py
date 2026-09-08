@@ -206,9 +206,18 @@ class ReadinessVerdict:
     propagation: CheckResult
     thresholds: CheckResult
     decided_at: datetime
+    #: Проба СВОЕВРЕМЕННОСТИ доезда — раскрытие, а не гейт (окно 106, решение по кругу 1).
+    #:
+    #: Умышленно НЕ входит в `checks`, `overall` и `failures`: «доехало ли то, что уже обязано было
+    #: доехать» — вопрос, который окно 106 сначала сделало блокирующим и получило ложный отказ на
+    #: здоровых данных (резерв 0/20, `docs/gates/106-review.md`, must_fix 1). Право остановить прогон
+    #: осталось только у трёх проверок выше; отсюда сигнал уходит в паспорт версии
+    #: (`propagation_lag_report`), где ошибка стоит дёшево. `None` — проба не выполнялась.
+    timeliness: CheckResult | None = None
 
     @property
     def checks(self) -> tuple[CheckResult, ...]:
+        """Только БЛОКИРУЮЩИЕ проверки. `timeliness` здесь отсутствует сознательно — см. поле."""
         return (self.stability, self.propagation, self.thresholds)
 
     @property
