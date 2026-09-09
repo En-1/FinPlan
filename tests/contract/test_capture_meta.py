@@ -163,6 +163,52 @@ def test_rows_file_is_gzipped_csv_with_header(tmp_path: Path) -> None:
     assert header.count(";") == 16, "17 колонок контракта"
 
 
+def test_timeliness_survives_a_round_trip(tmp_path: Path) -> None:
+    """Окно 107, `REQ-1`: своевременность сохраняется и восстанавливается — не только пропагация.
+
+    Регрессия окна 106, круг 2 (`docs/gates/106-review.md`, deferred 1): `readiness` в `meta.json`
+    собирался из `meta.readiness.checks`, а `timeliness` в `checks` сознательно не входит (модель,
+    `ReadinessVerdict.timeliness`) — значит поле никогда не попадало в файл, и на повторе с тем же
+    ключом `store.save` возвращал `existing`, прочитанный с диска, у которого `timeliness is None`.
+    """
+    check = CheckResult(
+        name="timeliness",
+        status="passed",
+        detail="просрочка сверх срока есть: Документы.План → …Обороты: 19/20; срок 2026-08-14T08:30:00",
+        facts={"due_by": "2026-08-14T08:30:00", "pairs": [{"document": "Документы.План"}]},
+    )
+    meta = CaptureMeta(**{**_meta().__dict__, "readiness": ReadinessVerdict(
+        stability=CheckResult("stability", "passed", "две одинаковые пробы"),
+        propagation=CheckResult("propagation", "passed", "20/20"),
+        thresholds=CheckResult("thresholds", "passed", "разрыв 319 с"),
+        decided_at=AS_OF,
+        timeliness=check,
+    )})
+    store = LocalCaptureStore(tmp_path)
+    store.save(meta, _rows())
+
+    repeat = store.save(meta, _rows())
+    assert repeat.readiness.timeliness is not None, (
+        "повтор с тем же ключом вернул `existing` без своевременности — паспорт отдал бы «сигнал "
+        "выключен» вместо просрочки"
+    )
+    assert repeat.readiness.timeliness.facts["due_by"] == "2026-08-14T08:30:00"
+    assert repeat.readiness.timeliness.facts["pairs"] == [{"document": "Документы.План"}]
+
+    restored = store.latest("summary")
+    assert restored is not None and restored.readiness.timeliness is not None
+    assert restored.readiness.timeliness.detail == check.detail
+
+
+def test_a_verdict_without_a_timeliness_probe_restores_none(tmp_path: Path) -> None:
+    """Проба не выполнялась (`timeliness=None`) — восстановление не выдумывает её, а не падает."""
+    store = LocalCaptureStore(tmp_path)
+    store.save(_meta(), _rows())
+    restored = store.latest("summary")
+    assert restored is not None
+    assert restored.readiness.timeliness is None
+
+
 def test_saving_the_same_capture_twice_does_not_create_a_second_version(tmp_path: Path) -> None:
     """Идемпотентность по (as_of, grain, отпечаток) — повтор после таймаута безопасен (FR-024)."""
     store = LocalCaptureStore(tmp_path)

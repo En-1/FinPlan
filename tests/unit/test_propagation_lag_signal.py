@@ -206,6 +206,78 @@ def test_the_boundary_uses_the_raw_lag_not_the_rounded_one() -> None:
     assert over[0]["lag_hours"] == 24.0
 
 
+def test_the_boundary_is_strict_lag_exactly_at_the_limit_stays_out() -> None:
+    """Просрочка РОВНО на пороге (24 ч) остаётся ВНЕ `over_limit` — сравнение строгое (окно 107, `REQ-3`).
+
+    До сих пор строгость сравнения (`lag > limit_hours`, а не `lag >= limit_hours`,
+    `src/capture/readiness.py:473`) не проверял ни один тест: мутант `>=` вместо `>` давал
+    **650 passed** (`docs/gates/106-review.md`, deferred 2). Здесь — узкий вход ровно на стыке, без
+    "запаса" в секунду, который использует соседний `test_the_boundary_uses_the_raw_lag_...`.
+    """
+    oldest = (_DUE_BY - timedelta(hours=24)).isoformat()
+    pair = {
+        "document": "Документы.План",
+        "register": "РегистрыНакопления.РазмещениеВПланы.Обороты",
+        "arrived": 19,
+        "checked": 20,
+        "status": "lag",
+        "oldest_missing_at": oldest,
+    }
+    report = propagation_lag_report(_verdict(pair))
+    assert report["over_limit"] == [], (
+        "просрочка ровно на пороге попала в over_limit — граница обязана быть строгой (>), а не >="
+    )
+    pairs = report["pairs"]
+    assert isinstance(pairs, list) and len(pairs) == 1, "пара обязана быть раскрыта, даже не перейдя порог"
+    assert pairs[0]["lag_hours"] == 24.0
+
+
+def test_timeliness_detail_names_the_actually_overdue_pairs() -> None:
+    """`detail` не утверждает «всё доехало», когда `pairs` непусты (окно 107, `REQ-4`).
+
+    Мутант `overdue = []` (`src/capture/readiness.py:369`) не ловился ничем — **650 passed**
+    (`docs/gates/106-review.md`, deferred 3): текст детали не сверялся ни с чем, хотя `facts` при этом
+    были верны. Здесь утверждение о ТЕКСТЕ привязано к тому, есть ли реально недоехавшая пара.
+    """
+    from src.capture.readiness import timeliness_result
+    from src.db.freshness import TimelinessProbe
+    from src.models.freshness import PropagationResult
+
+    overdue_probe = TimelinessProbe(
+        due_by=_DUE_BY,
+        results=(
+            PropagationResult(
+                document="Документы.План",
+                register="РегистрыНакопления.РазмещениеВПланы.Обороты",
+                documents_checked=20,
+                documents_with_movements=19,
+                oldest_missing=datetime(2026, 9, 4, 10, 12, 35),
+            ),
+        ),
+    )
+    overdue_check = timeliness_result(overdue_probe)
+    assert "просрочка сверх срока есть" in overdue_check.detail, (
+        f"пара реально не доехала, но detail этого не говорит: {overdue_check.detail!r}"
+    )
+    assert "всё, что обязано было доехать, доехало" not in overdue_check.detail
+
+    all_arrived_probe = TimelinessProbe(
+        due_by=_DUE_BY,
+        results=(
+            PropagationResult(
+                document="Документы.План",
+                register="РегистрыНакопления.РазмещениеВПланы.Обороты",
+                documents_checked=20,
+                documents_with_movements=20,
+                oldest_missing=None,
+            ),
+        ),
+    )
+    all_arrived_check = timeliness_result(all_arrived_probe)
+    assert "всё, что обязано было доехать, доехало" in all_arrived_check.detail
+    assert "просрочка сверх срока есть" not in all_arrived_check.detail
+
+
 # --- REQ-6: сигнал живёт в паспорте УСПЕШНОГО прогона, на уже снятых полях -------------------------
 
 def _meta(readiness: ReadinessVerdict) -> CaptureMeta:

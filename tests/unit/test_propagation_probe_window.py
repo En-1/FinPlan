@@ -277,6 +277,41 @@ def test_liveness_asks_for_live_rows_and_timeliness_asks_for_ever_existed(
         )
 
 
+def test_the_blocking_probe_does_not_fire_on_a_healthy_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Свойство КОДА живого теста (окно 107, решение владельца 2026-09-09).
+
+    `tests/integration/test_freshness_live.py::test_the_blocking_probe_does_not_fire_on_healthy_data`
+    охраняло два разных утверждения одним прогоном: что МЕХАНИЗМ живости не блокирует на здоровых
+    данных (свойство кода — воспроизводимо на фикстуре) и что живая BI СЕГОДНЯ здорова (свойство
+    данных — воспроизводимо только на живых данных). Здесь — только первое: движения есть у КАЖДОГО
+    документа по КАЖДОЙ паре, блокировки быть не должно. Живой тест остаётся под `data_dependent` и
+    охраняет второе.
+    """
+    from src.capture.readiness import propagation_result
+    from src.config.source_registry import PROPAGATION_PAIRS
+
+    def fake_fetch_all(
+        _conn: object, query: str, _params: tuple[object, ...] = ()
+    ) -> list[object]:
+        # Один и тот же документ на любую пару; движения по нему есть в любом регистре, который
+        # спросят, — ровно то, что живой тест называет «здоровыми данными».
+        if "Ссылка AS ref" in query:
+            return [_DocRow(b"\x01\x02", _NOW - timedelta(hours=30))]
+        return [_DocRow(b"\x01\x02", _NOW)]
+
+    monkeypatch.setattr("src.db.freshness.fetch_all", fake_fetch_all)
+    monkeypatch.setattr("src.db.freshness.server_now", lambda _conn: _NOW)
+
+    results = propagation_check(object(), _NOW)
+    assert len(results) == len(PROPAGATION_PAIRS)
+    check = propagation_result(results)
+    assert check.status != "failed", (
+        f"проба живости упала на фикстуре, где движения есть у всех документов: {check.detail}"
+    )
+
+
 def test_both_probes_compute_arrival_through_one_body() -> None:
     """«Доехало» считается ОДНИМ способом на две пробы (принцип X): общее тело `_probe_pairs`.
 

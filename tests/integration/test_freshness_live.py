@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
+
 from src.config.settings import (
     load_as_of_thresholds,
 )
@@ -84,6 +86,7 @@ def test_propagation_check_runs_for_every_pair(conn) -> None:  # type: ignore[no
     assert zayavka.documents_checked > 0
 
 
+@pytest.mark.data_dependent
 def test_the_blocking_probe_does_not_fire_on_healthy_data(conn) -> None:  # type: ignore[no-untyped-def]
     """`must_fix` 1 круга 1: блокирующая проба НЕ обязана краснеть на здоровых данных.
 
@@ -96,6 +99,13 @@ def test_the_blocking_probe_does_not_fire_on_healthy_data(conn) -> None:  # type
     Тест **правомерно краснеет**, если загрузка BI действительно встала — это и есть предмет пробы;
     тогда красное означает состояние источника, а не дефект кода (и об этом же скажет `propagation`
     в вердикте готовности).
+
+    **Разделение (окно 107, решение владельца 2026-09-09):** это утверждение сидело на двух стульях —
+    свойство МЕХАНИЗМА (живость не блокирует на здоровых данных) и свойство СЕГОДНЯШНИХ ДАННЫХ (BI
+    сейчас здорова). Первое теперь под тестом и без BI —
+    `tests/unit/test_propagation_probe_window.py::test_the_blocking_probe_does_not_fire_on_a_healthy_fixture`.
+    Здесь остаётся второе, поэтому тест — `data_dependent`: он не гейтит MR и красное в нём означает
+    состояние источника, а не код.
     """
     freshness = snapshot(conn)
     decision = decide_as_of(freshness, "strict", load_as_of_thresholds())

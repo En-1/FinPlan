@@ -107,6 +107,12 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
             "overall": meta.readiness.overall,
             "decided_at": meta.readiness.decided_at.isoformat(),
             **{c.name: asdict(c) for c in meta.readiness.checks},
+            # Раскрытие СВОЕВРЕМЕННОСТИ — вне `checks` (модель, `ReadinessVerdict.timeliness`), поэтому
+            # цикл выше его не заносит. Без отдельного ключа повтор `save()` с тем же ключом
+            # (FR-024, `LocalCaptureStore.save`) возвращал бы `existing` с `timeliness=None`, и паспорт
+            # молча переключался бы с «просрочка N ч» на «сигнал ВЫКЛЮЧЕН» (окно 107, `docs/gates/106-review.md`,
+            # deferred 1). `None`, если проба не выполнялась, — так же, как и в самом вердикте.
+            "timeliness": asdict(meta.readiness.timeliness) if meta.readiness.timeliness else None,
         },
     }
 
@@ -122,6 +128,10 @@ def _meta_from_json(data: Any) -> CaptureMeta:
     checks = {
         name: CheckResult(**readiness[name]) for name in ("stability", "propagation", "thresholds")
     }
+    # `.get`, а не `[...]`: версии, снятые до окна 107, ключа "timeliness" не имеют — читать это как
+    # «проба не выполнялась» (`None`), а не падать, той же конвенцией, что и остальные поля ниже.
+    timeliness_data = readiness.get("timeliness")
+    timeliness = CheckResult(**timeliness_data) if timeliness_data is not None else None
     return CaptureMeta(
         capture_id=data["capture_id"],
         as_of=datetime.fromisoformat(data["as_of"]),
@@ -162,6 +172,7 @@ def _meta_from_json(data: Any) -> CaptureMeta:
             propagation=checks["propagation"],
             thresholds=checks["thresholds"],
             decided_at=datetime.fromisoformat(readiness["decided_at"]),
+            timeliness=timeliness,
         ),
     )
 
