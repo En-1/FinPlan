@@ -285,30 +285,43 @@ def test_the_blocking_probe_does_not_fire_on_a_healthy_fixture(
     `tests/integration/test_freshness_live.py::test_the_blocking_probe_does_not_fire_on_healthy_data`
     охраняло два разных утверждения одним прогоном: что МЕХАНИЗМ живости не блокирует на здоровых
     данных (свойство кода — воспроизводимо на фикстуре) и что живая BI СЕГОДНЯ здорова (свойство
-    данных — воспроизводимо только на живых данных). Здесь — только первое: движения есть у КАЖДОГО
-    документа по КАЖДОЙ паре, блокировки быть не должно. Живой тест остаётся под `data_dependent` и
+    данных — воспроизводимо только на живых данных). Живой тест остаётся под `data_dependent` и
     охраняет второе.
+
+    **Форма фикстуры (правка круга 1 гейта `review`): живые данные, на которых держался этот тест,
+    были ЧАСТИЧНЫМ доездом** (`Документы.План` 19/20, а не идеальные 20/20 по каждой паре) — именно
+    «частичный лаг не блокирует» и было свойством, которое живой тест охранял. Прежняя редакция
+    фикстуры отдавала идеальный доезд (1/1), где ветка `lagging` вообще не задействована. Здесь —
+    два документа на пару, движения есть только у одного: `documents_with_movements < documents_checked`,
+    но не ноль.
     """
-    from src.capture.readiness import propagation_result
-    from src.config.source_registry import PROPAGATION_PAIRS
+    _ARRIVED_REF = b"\x01\x02"
+    _LAGGING_REF = b"\x03\x04"
 
     def fake_fetch_all(
         _conn: object, query: str, _params: tuple[object, ...] = ()
     ) -> list[object]:
-        # Один и тот же документ на любую пару; движения по нему есть в любом регистре, который
-        # спросят, — ровно то, что живой тест называет «здоровыми данными».
         if "Ссылка AS ref" in query:
-            return [_DocRow(b"\x01\x02", _NOW - timedelta(hours=30))]
-        return [_DocRow(b"\x01\x02", _NOW)]
+            # Два «свежих проведённых» документа на каждую пару.
+            return [
+                _DocRow(_ARRIVED_REF, _NOW - timedelta(hours=30)),
+                _DocRow(_LAGGING_REF, _NOW - timedelta(hours=29)),
+            ]
+        # Движения есть только у ОДНОГО из двух — частичный доезд, не полный ноль и не идеал.
+        return [_DocRow(_ARRIVED_REF, _NOW)]
 
     monkeypatch.setattr("src.db.freshness.fetch_all", fake_fetch_all)
     monkeypatch.setattr("src.db.freshness.server_now", lambda _conn: _NOW)
 
     results = propagation_check(object(), _NOW)
     assert len(results) == len(PROPAGATION_PAIRS)
-    check = propagation_result(results)
-    assert check.status != "failed", (
-        f"проба живости упала на фикстуре, где движения есть у всех документов: {check.detail}"
+    assert all(r.documents_checked == 2 and r.documents_with_movements == 1 for r in results), (
+        "фикстура обязана воспроизводить ЧАСТИЧНЫЙ доезд (1 из 2 доехало), а не идеальный или нулевой"
+    )
+    check = readiness_module.propagation_result(results)
+    assert check.status == "passed", (
+        f"проба живости заблокировала захват на частичном (не нулевом) лаге — здоровые данные: "
+        f"{check.detail}"
     )
 
 

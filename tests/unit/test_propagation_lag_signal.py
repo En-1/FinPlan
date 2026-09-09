@@ -259,6 +259,9 @@ def test_timeliness_detail_names_the_actually_overdue_pairs() -> None:
     assert "просрочка сверх срока есть" in overdue_check.detail, (
         f"пара реально не доехала, но detail этого не говорит: {overdue_check.detail!r}"
     )
+    assert "Документы.План → РегистрыНакопления.РазмещениеВПланы.Обороты: 19/20" in overdue_check.detail, (
+        f"detail не называет КОНКРЕТНУЮ недоехавшую пару и её числа: {overdue_check.detail!r}"
+    )
     assert "всё, что обязано было доехать, доехало" not in overdue_check.detail
 
     all_arrived_probe = TimelinessProbe(

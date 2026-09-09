@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import json
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -177,13 +178,16 @@ def test_timeliness_survives_a_round_trip(tmp_path: Path) -> None:
         detail="просрочка сверх срока есть: Документы.План → …Обороты: 19/20; срок 2026-08-14T08:30:00",
         facts={"due_by": "2026-08-14T08:30:00", "pairs": [{"document": "Документы.План"}]},
     )
-    meta = CaptureMeta(**{**_meta().__dict__, "readiness": ReadinessVerdict(
-        stability=CheckResult("stability", "passed", "две одинаковые пробы"),
-        propagation=CheckResult("propagation", "passed", "20/20"),
-        thresholds=CheckResult("thresholds", "passed", "разрыв 319 с"),
-        decided_at=AS_OF,
-        timeliness=check,
-    )})
+    meta = replace(
+        _meta(),
+        readiness=ReadinessVerdict(
+            stability=CheckResult("stability", "passed", "две одинаковые пробы"),
+            propagation=CheckResult("propagation", "passed", "20/20"),
+            thresholds=CheckResult("thresholds", "passed", "разрыв 319 с"),
+            decided_at=AS_OF,
+            timeliness=check,
+        ),
+    )
     store = LocalCaptureStore(tmp_path)
     store.save(meta, _rows())
 
@@ -206,6 +210,28 @@ def test_a_verdict_without_a_timeliness_probe_restores_none(tmp_path: Path) -> N
     store.save(_meta(), _rows())
     restored = store.latest("summary")
     assert restored is not None
+    assert restored.readiness.timeliness is None
+
+
+def test_a_pre_107_meta_json_without_the_timeliness_key_at_all_still_reads(tmp_path: Path) -> None:
+    """Совместимость — не с текущим писателем (тот всегда пишет ключ, даже `null`), а с АРХИВОМ.
+
+    Найдено гейтом `review` окна 107: мутант `readiness["timeliness"]` вместо
+    `readiness.get("timeliness")` в `_meta_from_json` давал **669 passed** — предыдущая версия теста
+    проверяла только текущего писателя (ключ всегда есть, со значением `null`), а не артефакт,
+    снятый ДО этого окна, где ключа "timeliness" в `meta.json` нет вовсе. Регресс без `.get` — не
+    потеря сигнала, а `KeyError` на каждом уже лежащем на диске каталоге (`audit_versions`/`latest`).
+    """
+    store = LocalCaptureStore(tmp_path)
+    store.save(_meta(), _rows())
+    meta_file = next(tmp_path.glob("*/meta.json"))
+    data = json.loads(meta_file.read_text(encoding="utf-8"))
+    assert "timeliness" in data["readiness"], "фикстура уже не пишет ключ — тест придётся пересмотреть"
+    del data["readiness"]["timeliness"]
+    meta_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    restored = store.latest("summary")
+    assert restored is not None, "разбор архива без ключа timeliness обязан не падать"
     assert restored.readiness.timeliness is None
 
 

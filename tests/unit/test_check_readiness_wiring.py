@@ -24,7 +24,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -36,6 +36,13 @@ from src.config.settings import AsOfThresholds, CaptureProbeSettings
 from src.db.freshness import TimelinessProbe
 
 _AS_OF = datetime(2026, 9, 7, 8, 53, 58)
+
+#: Намеренно ОТЛИЧАЕТСЯ от `_AS_OF` (найдено гейтом `review`, круг 1): если `server_now` замокан тем
+#: же значением, что и `decision.as_of`, мутант «мерить от `server_now(conn)` вместо `decision.as_of`»
+#: (`src/capture/service.py:173`) проходит молча — `calls["timeliness_as_of"]` совпадает с `_AS_OF` в
+#: обоих случаях. Разные значения делают зонд чувствительным к ОБОИМ вырождениям: `None` и
+#: «серверное сейчас».
+_SERVER_NOW = _AS_OF + timedelta(hours=5)
 
 
 def _patch_everything_but_the_wiring(
@@ -60,7 +67,7 @@ def _patch_everything_but_the_wiring(
         "src.capture.service.threshold_result",
         lambda decision, thresholds: CheckResult("thresholds", "passed", "as_of в пределах порогов"),
     )
-    monkeypatch.setattr("src.capture.service.server_now", lambda conn: _AS_OF)
+    monkeypatch.setattr("src.capture.service.server_now", lambda conn: _SERVER_NOW)
 
     def fake_propagation_timeliness(conn: object, as_of: object) -> TimelinessProbe:
         calls["timeliness_as_of"] = as_of

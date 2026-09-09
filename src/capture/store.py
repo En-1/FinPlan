@@ -112,7 +112,9 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
             # (FR-024, `LocalCaptureStore.save`) возвращал бы `existing` с `timeliness=None`, и паспорт
             # молча переключался бы с «просрочка N ч» на «сигнал ВЫКЛЮЧЕН» (окно 107, `docs/gates/106-review.md`,
             # deferred 1). `None`, если проба не выполнялась, — так же, как и в самом вердикте.
-            "timeliness": asdict(meta.readiness.timeliness) if meta.readiness.timeliness else None,
+            "timeliness": (
+                asdict(meta.readiness.timeliness) if meta.readiness.timeliness is not None else None
+            ),
         },
     }
 
