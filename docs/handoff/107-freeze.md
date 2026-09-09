@@ -3,6 +3,93 @@
 > Файл живёт в `docs/handoff/107-freeze.md`. Вход гейт-прогона `review` (единственный назначенный
 > гейт — `verify` намеренно не запускается, публикуемые числа не меняются).
 > Мандат — [docs/task-spec-timeliness-signal-coverage.md](../task-spec-timeliness-signal-coverage.md).
+> **АКТУАЛЬНОЕ СОСТОЯНИЕ — раздел «ВОЛНА 1» ниже** (вход круга 2, последнего). Блок «Круг 1» сохранён
+> дословно ниже — так, как он был записан перед первым прогоном гейта.
+
+## ВОЛНА 1 — по `FAIL` круга 1 `review`, одна волна, один перезапуск
+
+```text
+ФАЗА: волна правок по FAIL круга 1, завершена; вход круга 2 (ПОСЛЕДНЕГО)
+SHA: 20f1806 (волна); заморозка коммитится следующим docs-only коммитом, src/**/tests/** между
+     ними не меняется
+base: df5373e (реализация круга 1, без изменений — волна правит только тесты + одну строку стиля
+     в store.py)
+РЕШЕНИЕ, ПО КОТОРОМУ СДЕЛАНА ВОЛНА: docs/gates/107-review.md, круг 1 (`FAIL`, 1 must-fix,
+     3 should-fix, 4 nit — все найдены субагентом `code-reviewer`, каждый перепроверен им
+     собственной мутацией).
+ЗАКРЫТО ВОЛНОЙ:
+  must-fix 1 (`tests/unit/test_check_readiness_wiring.py`): `server_now` был замокан ТЕМ ЖЕ
+     значением, что и `decision.as_of` (`_AS_OF`), поэтому мутант «мерить своевременность от
+     `server_now(conn)` вместо `decision.as_of`» (`service.py:173`) проходил молча — **669 passed**
+     на `tests/unit + tests/contract`. Фикс: `server_now` мокан ЗАВЕДОМО другим значением
+     (`_AS_OF + timedelta(hours=5)`). Проверено: тот же мутант теперь красит РОВНО
+     `test_check_readiness_measures_timeliness_at_the_decision_moment` (1 failed / 726 passed),
+     откачен.
+  should-fix 2 (`tests/contract/test_capture_meta.py`): новый тест
+     `test_a_pre_107_meta_json_without_the_timeliness_key_at_all_still_reads` симулирует АРХИВНЫЙ
+     `meta.json` (ключа `"timeliness"` нет вовсе, а не `null`) — прежний тест проверял только
+     текущего писателя, где ключ есть всегда. Мутант `readiness["timeliness"]` вместо
+     `readiness.get("timeliness")` в `_meta_from_json` теперь красит этот тест `KeyError`
+     (1 failed / 14 passed на `test_capture_meta.py`), откачен.
+  should-fix 3 (`tests/unit/test_propagation_lag_signal.py`): добавлено утверждение, что `detail`
+     называет КОНКРЕТНУЮ недоехавшую пару и числа (`"Документы.План → …Обороты: 19/20"`), а не
+     только факт «просрочка есть». Мутант, обезличивающий имена пар в `readiness.py:371-374`
+     (`"неизвестная пара"` вместо `f"{r.document} → {r.register}: …"`), теперь красит ровно этот
+     тест, откачен.
+  should-fix 4 (`tests/unit/test_propagation_probe_window.py`): фикстура
+     `test_the_blocking_probe_does_not_fire_on_a_healthy_fixture` переписана — два документа на
+     пару, движения только у одного (частичный доезд 1/2), как было на живых данных
+     (`Документы.План` 19/20), вместо идеального 1/1, где ветка `lagging` не задействована.
+     Утверждение — позитивное (`check.status == "passed"`), а не `!= "failed"`.
+  nit 5 (`store.py:115`): `if meta.readiness.timeliness else None` → `is not None` (семантика поля
+     — «`None` — проба не выполнялась», не «пустая проба»).
+  nit 6 (`test_propagation_probe_window.py`): снят дублирующий локальный импорт
+     `PROPAGATION_PAIRS` (уже есть на уровне модуля); `propagation_result` берётся через уже
+     импортированный `readiness_module`.
+  nit 8 (`test_capture_meta.py`): `CaptureMeta(**{**_meta().__dict__, ...})` →
+     `dataclasses.replace(_meta(), ...)` — конвенция репозитория (`store.py:258`).
+НЕ ВЗЯТО В ВОЛНУ (сознательно, косметика с риском для чужих тестов):
+  nit 7 — консолидация диспетчера `fetch_all` в фикстуре REQ-5 с существующим хелпером
+     `_capture_queries` (параметризовать `arrived_refs`). Хелпер разделяют пять других тестов
+     файла, которые проверяют только текст SQL, а не значения `PropagationResult` — риск правки
+     общего хелпера превышает выгоду чисто стилистического слияния. Оставлено как есть, названо
+     здесь, а не молчанием.
+ТЕСТЫ (свой прогон, 2026-09-09, чистое дерево):
+  .venv/Scripts/pytest.exe -m "not data_dependent" -q -p no:randomly -rs
+    -> 755 passed / 0 failed / 0 errors / 0 skipped / 49 deselected, 948,28 с
+  .venv/Scripts/pytest.exe -m "data_dependent" -q -p no:randomly -rs
+    -> НЕ ПЕРЕГОНЯЛСЯ волной: ни один файл, помеченный `data_dependent` (`tests/integration/**`), и
+       ни один src-модуль, который они используют, волной не менялся (диф волны — `store.py`
+       (одна строка стиля) + четыре `tests/unit`/`tests/contract` файла). Число круга 1
+       (45 passed / 4 skipped / 0 failed, `docs/handoff/107-freeze.md`, круг 1) остаётся в силе —
+       перегон добавил бы 750+ с без предмета проверки.
+  ruff check src tests -> All checks passed
+  mypy --strict src -> Success, 78 файлов
+СОСТАВ ЧИСЛА (код): 754 круга 1
+      + 1 (tests/contract/test_capture_meta.py::test_a_pre_107_meta_json_without_the_timeliness_key_at_all_still_reads
+           — should-fix 2)
+      = 755. Остальные правки волны меняли СУЩЕСТВУЮЩИЕ тесты (усиливали зонд), новых тестов не
+      добавляли. Проверено `--collect-only` по изменённым файлам.
+СОСТАВ КОММИТА (20f1806): `src/capture/store.py` (nit 5), `tests/contract/test_capture_meta.py`
+     (should-fix 2, nit 8), `tests/unit/test_check_readiness_wiring.py` (must-fix 1),
+     `tests/unit/test_propagation_lag_signal.py` (should-fix 3),
+     `tests/unit/test_propagation_probe_window.py` (should-fix 4, nit 6).
+ЗАКРЫТО: круг 1 review — FAIL (1 must-fix, 3 should-fix, 4 nit; сам код `src/**`, кроме одного
+     стилевого nit, дефекта не содержал — все находки были в силе ЗОНДОВ, не в продуктивном пути).
+     ОДНА волна (`20f1806`), готовится ОДИН перезапуск (круг 2, последний).
+ДАЛЬШЕ: гейт `review`, круг 2, на SHA (после коммита этой заморозки), база диффа — та же `083a0a8`
+     (волна не меняет границу мандата). При `PASS` — маркер `.specify/task-spec.active` снимается,
+     роадмап (строка 107) сворачивается, `docs/backlog.md` не правится. Третий прогон не
+     назначается по правилу окна.
+ГРАБЛИ ВОЛНЫ:
+  1. Мокать `server_now`/`decision.as_of` ОДНИМ И ТЕМ ЖЕ значением в тесте проводки — типовая
+     ловушка: зонд перестаёт различать «взято из decision» и «взято из server_now», хотя обе
+     подмены выглядят настоящими вызовами. Разные значения — минимальная защита от этого класса.
+  2. `code-reviewer` перепроверял КАЖДУЮ находку собственной мутацией, а не утверждением по коду —
+     все 8 (1+3+4) числа выше из его прогона, а не из моего пересказа находок.
+```
+
+## Круг 1 — сохранено дословно
 
 ```text
 ФАЗА: реализация, завершена
