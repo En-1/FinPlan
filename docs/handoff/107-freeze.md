@@ -58,11 +58,16 @@ base: df5373e (реализация круга 1, без изменений — 
   .venv/Scripts/pytest.exe -m "not data_dependent" -q -p no:randomly -rs
     -> 755 passed / 0 failed / 0 errors / 0 skipped / 49 deselected, 948,28 с
   .venv/Scripts/pytest.exe -m "data_dependent" -q -p no:randomly -rs
-    -> НЕ ПЕРЕГОНЯЛСЯ волной: ни один файл, помеченный `data_dependent` (`tests/integration/**`), и
-       ни один src-модуль, который они используют, волной не менялся (диф волны — `store.py`
-       (одна строка стиля) + четыре `tests/unit`/`tests/contract` файла). Число круга 1
-       (45 passed / 4 skipped / 0 failed, `docs/handoff/107-freeze.md`, круг 1) остаётся в силе —
-       перегон добавил бы 750+ с без предмета проверки.
+    -> НЕ ПЕРЕГОНЯЛСЯ волной. **Уточнение по находке круга 2 гейта `review`, should-fix 5:**
+       предыдущая формулировка здесь («ни один src-модуль, который они используют, волной не
+       менялся») была НЕВЕРНА — `src/capture/store.py` волна меняла (`20f1806`), а
+       `tests/integration/test_capture_equals_live.py` (`data_dependent`) импортирует
+       `LocalCaptureStore` именно оттуда. Настоящая причина, по которой перегон не нужен: правка —
+       `is not None` вместо истинностной проверки (nit 5 круга 1) — семантически **no-op**:
+       `CheckResult` (`src/capture/model.py`) — `frozen`-датакласс без `__bool__`/`__len__`, поэтому
+       `if x` и `if x is not None` эквивалентны для любого его экземпляра. Число круга 1
+       (45 passed / 4 skipped / 0 failed, `docs/handoff/107-freeze.md`, круг 1) остаётся в силе не
+       потому, что src не менялся, а потому, что менявшаяся строка не меняет поведение.
   ruff check src tests -> All checks passed
   mypy --strict src -> Success, 78 файлов
 СОСТАВ ЧИСЛА (код): 754 круга 1

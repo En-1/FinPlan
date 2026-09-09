@@ -24,6 +24,29 @@
 
 ## С ИЗМЕРЕННЫМ ЭФФЕКТОМ
 
+### НАЙДЕНО ГЕЙТОМ `REVIEW` ОКНА 107, КРУГ 2 (`PASS`, правка запрещена)
+
+- **`src/capture/service.py:176` — проводка `server_now(conn)` в `decided_at` вердикта не покрыта**
+  (найдено гейтом `review` окна 107, круг 2) · измеренный эффект: мутант
+  `verdict(stability, propagation, thresholds_check, decision.as_of, timeliness=timeliness)` (подмена
+  `decided_at` на `decision.as_of`) даёт **728 passed**, молча · не блокирует: ось `decided_at` не
+  входила в мандат `REQ-2` (там — проводка `timeliness`, не момент решения) · кандидат: одна строка
+  `assert verdict.decided_at == _SERVER_NOW` в
+  `tests/unit/test_check_readiness_wiring.py::test_check_readiness_wires_the_timeliness_probe_into_the_verdict`
+  — оснастка (`_SERVER_NOW`) уже заведена той же волной.
+
+- **`tests/integration/test_freshness_live.py:113` — живой тест держит вторую копию блокирующего
+  правила вместо вызова `propagation_result`** (найдено гейтом `review` окна 107, круг 2) ·
+  измеренный эффект: тест сам вычисляет `documents_checked > 0 and documents_with_movements == 0`,
+  и мутация того же правила в `src/capture/readiness.py` этот тест не покрасит · до окна 107 не
+  входило в предмет; после разведения живости/своевременности (`REQ-5`) копия избыточна · кандидат:
+  переписать на вызов `propagation_result(...).status != "failed"`.
+
+- **`tests/unit/test_propagation_probe_window.py:298-299` — `_ARRIVED_REF`/`_LAGGING_REF` в
+  SCREAMING_SNAKE внутри функции** (найдено гейтом `review` окна 107, круг 2), тогда как аналог в том
+  же файле (`doc_ref`, строка 67) — нижним регистром · эффект не измерен, чистая косметика, `ruff` не
+  ловит · кандидат: `arrived_ref`/`lagging_ref`.
+
 ### НАЙДЕНО ГЕЙТАМИ ОКНА 106, КРУГ 2 (оба `PASS`, правка запрещена — волна израсходована)
 
 - **`ReadinessVerdict.timeliness` не сериализуется и не восстанавливается: на повторе с тем же ключом
@@ -66,7 +89,10 @@
   `timeliness_result`) — оба названных мутанта проверены прогоном и откачены:
   `test_check_readiness_wires_the_timeliness_probe_into_the_verdict` красит снятие `timeliness=`,
   `test_check_readiness_measures_timeliness_at_the_decision_moment` красит подмену `decision.as_of`
-  на `None`.
+  на `None`. **Дополнено кругом 1 гейта `review`** (must-fix): исходная редакция мокала `server_now`
+  тем же значением, что и `decision.as_of`, поэтому подмена на `server_now(conn)` (не только `None`)
+  проходила молча (**669 passed**) — `server_now` в тесте заведомо отличается от `decision.as_of`
+  (`_SERVER_NOW = _AS_OF + timedelta(hours=5)`), и та же строка теперь красит оба вырождения.
 
 - **Строгость границы `over_limit` не покрыта** (`src/capture/readiness.py:473`; найдено гейтом
   `review` окна 106, круг 2) · измеренный эффект: мутант `lag >= limit_hours` вместо `lag >` даёт
