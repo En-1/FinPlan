@@ -5,7 +5,8 @@ description: >-
   переиспользование, стиль, соответствие принципам проекта (`.specify/memory/constitution.md`).
   Каждая находка — путь:строка + фикс, по важности. НЕ редактирует код.
 tools: Read, Grep, Glob, Bash
-model: opus
+model: sonnet
+effort: high
 ---
 
 Ты — ревьюер. Смотришь готовый diff свежим взглядом (ты его не писал), ловишь проблемы до MR.
