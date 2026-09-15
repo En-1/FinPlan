@@ -7,6 +7,7 @@
 - [project-profile.md](project-profile.md) — назначение, тип (batch/ETL), стек, capabilities, критичные зоны.
 - [deployment-profile.md](deployment-profile.md) — batch-профиль запуска: расписание, входы/выходы, CI variables, откат.
 - [architecture-brief.md](architecture-brief.md) — карточка для архитектурного контроля: границы, интеграции, данные, риски.
+- [db-schema-dump.md](db-schema-dump.md) — механический снимок схемы БД (таблицы, колонки, без данных) для пакета внешней LLM.
 - [service-catalog-entry.yml](service-catalog-entry.yml) — машинно-читаемая карточка сервиса (корпоративный реестр).
 - [roadmap.md](roadmap.md) — эпик «Планирование запуска и остатков», этапы 1–8, риск/статус.
 - [backlog.md](backlog.md) — хвосты гейтов с измеренным эффектом vs косметика; правило ротации записей.
