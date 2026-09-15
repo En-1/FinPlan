@@ -89,13 +89,14 @@ function splitCommand(raw) {
     }
     if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
     if ((ch === '&' && raw[i + 1] === '&') || (ch === '|' && raw[i + 1] === '|')) {
-      segments.push(cur); cur = ''; i++; continue;
+      segments.push({ text: cur, pipedOut: false }); cur = ''; i++; continue;
     }
-    if (ch === '|' || ch === ';') { segments.push(cur); cur = ''; continue; }
+    if (ch === '|') { segments.push({ text: cur, pipedOut: true }); cur = ''; continue; }
+    if (ch === ';') { segments.push({ text: cur, pipedOut: false }); cur = ''; continue; }
     cur += ch;
   }
-  segments.push(cur);
-  return segments.map((s) => s.trim()).filter(Boolean);
+  segments.push({ text: cur, pipedOut: false });
+  return segments.map((s) => ({ ...s, text: s.text.trim() })).filter((s) => s.text);
 }
 
 // Снимает 'docker compose ... exec [flags] <svc> ' перед разбором команды. 'cd <dir> && '/'cd <dir>; '
@@ -227,7 +228,13 @@ function collectTargets(toolName, ti, cwd) {
     });
   } else if (toolName === 'Bash') {
     for (const segment of splitCommand(String(ti.command || ''))) {
-      const parsed = parseBashCommand(segment);
+      // Сегмент, отдающий вывод по пайпу, в контекст модели НЕ попадает: виден только вывод
+      // последней ступени конвейера. Поэтому он не проверяется порогом и не кешируется —
+      // иначе `cat big.txt | head -5` получал бы отказ, хотя в контекст уходит пять строк.
+      // Замер: такие конвейеры — 10% всех Bash-команд (841 из 8 423), и ложный отказ на них
+      // стоил бы лишнего обращения к модели, то есть дороже всего, что хук экономит.
+      if (segment.pipedOut) continue;
+      const parsed = parseBashCommand(segment.text);
       if (!parsed || parsed.kind === 'git') continue;
       const absPath = toAbs(cwd, parsed.target);
       if (!absPath) continue;
