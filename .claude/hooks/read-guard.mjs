@@ -22,7 +22,7 @@
 // Если целевой файл команды определить не удалось — не вмешиваемся (умолчание всегда «пропустить»).
 import { readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { join, resolve, dirname, isAbsolute } from 'node:path';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 
 const DEDUP = true;        // выключатель проверки 1 целиком
 const RANGE_LIMIT = 600;   // порог проверки 2, строк; 0 выключает
@@ -30,6 +30,9 @@ const RANGE_LIMIT = 600;   // порог проверки 2, строк; 0 вы�
 // Прямые слеши + буква диска в нижнем регистре — иначе C:/x и c:/x дают разные ключи кэша на Windows.
 const norm = (p) => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `${d.toLowerCase()}:`);
 const toAbs = (cwd, p) => (p ? norm(isAbsolute(p) ? p : resolve(cwd, p)) : null);
+
+// '~' и '~/…' — раскрываются до resolve(); toAbs сам не трогает тильду (resolve() её не понимает).
+const expandHome = (p) => (p === '~' ? homedir() : /^~[/\\]/.test(p) ? join(homedir(), p.slice(2)) : p);
 
 // session_id приходит от харнесса, не от модели, но используется как имя файла — валидируем
 // формат защитно (defense-in-depth): нестандартный id тихо выключает дедупликацию для вызова.
@@ -101,7 +104,11 @@ function splitCommand(raw) {
 
 // Снимает 'docker compose ... exec [flags] <svc> ' перед разбором команды. 'cd <dir> && '/'cd <dir>; '
 // сюда не доходит: splitCommand уже разрезал по && / ; до вызова, так что 'cd <dir>' — это отдельный
-// сегмент (не входит ни в один известный case ниже — тихо пропускается сам).
+// сегмент — разбирается ниже как kind:'cd' и меняет каталог для ПОСЛЕДУЮЩИХ сегментов той же
+// команды (см. collectTargets). Раньше 'cd' тихо пропускался и все относительные пути в составной
+// команде резолвились от каталога СЕССИИ — `cd другой-проект && grep … docs/x.md` вычислял target
+// не в другом проекте, а в исходном, и мог ложно совпасть с уже прочитанным файлом (или тем более
+// с другим сегментом той же команды после `cd` обратно). Найдено 2026-09-15 на реальном инциденте.
 function stripPrefixes(cmd) {
   let s = cmd.trim();
   const dockerRe = /^docker(?:-compose|\s+compose)\b[\s\S]*?\bexec\b(?:\s+-\S+)*\s+\S+\s+/i;
@@ -141,6 +148,12 @@ function parseBashCommand(rawCmd) {
   const nonFlags = rest.filter((t) => !t.startsWith('-'));
 
   switch (cmdName) {
+    case 'cd': {
+      const arg = nonFlags[0];
+      if (arg === '-') return { kind: 'cd', dir: null }; // OLDPWD нам неизвестен — не отслеживаем (безопасный откат: последующие цели просто не проверяются по порогу/дедупу, ложного отказа это не даёт)
+      return { kind: 'cd', dir: arg || '~' }; // без аргумента cd уходит в HOME
+    }
+
     case 'cat':
       return nonFlags.length
         ? { kind: 'cat', target: nonFlags.at(-1), bounded: false, rangeSig: 'full' }
@@ -227,6 +240,9 @@ function collectTargets(toolName, ti, cwd) {
       rangeSig: hasRange ? `range:${ti.offset ?? ''}:${ti.limit ?? ''}` : 'full',
     });
   } else if (toolName === 'Bash') {
+    // curCwd — каталог, от которого резолвятся относительные пути СЛЕДУЮЩЕГО сегмента; сдвигается
+    // сегментом kind:'cd' и переносится на все сегменты после него в той же команде.
+    let curCwd = cwd;
     for (const segment of splitCommand(String(ti.command || ''))) {
       // Сегмент, отдающий вывод по пайпу, в контекст модели НЕ попадает: виден только вывод
       // последней ступени конвейера. Поэтому он не проверяется порогом и не кешируется —
@@ -235,8 +251,16 @@ function collectTargets(toolName, ti, cwd) {
       // стоил бы лишнего обращения к модели, то есть дороже всего, что хук экономит.
       if (segment.pipedOut) continue;
       const parsed = parseBashCommand(segment.text);
-      if (!parsed || parsed.kind === 'git') continue;
-      const absPath = toAbs(cwd, parsed.target);
+      if (!parsed) continue;
+      if (parsed.kind === 'cd') {
+        if (parsed.dir) {
+          const next = toAbs(curCwd, expandHome(parsed.dir));
+          if (next) curCwd = next;
+        }
+        continue;
+      }
+      if (parsed.kind === 'git') continue;
+      const absPath = toAbs(curCwd, parsed.target);
       if (!absPath) continue;
       targets.push({ key: `bash:${parsed.kind}:${absPath}`, absPath, bounded: parsed.bounded, rangeSig: parsed.rangeSig });
     }
