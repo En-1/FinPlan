@@ -1,5 +1,8 @@
 # Стандарт продуктового репозитория
 
+> **КОПИЯ СТАНДАРТА.** Канон — `standarts/docs/process/repository-standard.md`; при расхождении
+> главнее канон. Обновляет мета-чат при раскатке, руками этот файл не правим.
+
 Этот каркас нужен, чтобы и человек, и LLM одинаково понимали, где что лежит.
 
 ## Базовая структура
@@ -11,6 +14,10 @@ docs/
   project-profile.md
   deployment-profile.md
   service-catalog-entry.yml
+  roadmap.md         # эпик -> фичи: риск, статус, порядок, маршрут, окна, модель
+  backlog.md         # отложенные находки: с измеренным эффектом / косметика
+  gates/             # вердикты гейтов: <NNN>-verify.md, <NNN>-review.md
+  handoff/           # артефакты заморозки и передачи между окнами
   runbooks/
 ai/
   constraints.md
@@ -28,6 +35,11 @@ docker-compose.dev.yml
 .gitlab-ci.yml
 CODEOWNERS
 ```
+
+`roadmap.md`, `backlog.md`, `gates/` и `handoff/` появляются по ходу работы, а не при инициализации, но
+место у них фиксированное: на них ссылаются правила процесса, и искать их в другом месте никто не будет.
+Смысл каждого — [quality-gates.md](quality-gates.md) и
+[../../templates/agent-workflow.template.md](../../templates/agent-workflow.template.md).
 
 ## Раскладка исходного кода
 
@@ -80,7 +92,7 @@ docs/
 - `docs/project-profile.md`
 - `docs/deployment-profile.md`
 - `docs/service-catalog-entry.yml`
-- `docs/architecture-brief.md` — короткий обзорный документ для архитектурного контроля и надзора (см. [templates/architecture-brief-template.md](../../templates/architecture-brief-template.md)).
+- `docs/architecture-brief.md` — короткий обзорный документ для архитектурного контроля и надзора (см. [templates/architecture-brief-template.md](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/architecture-brief-template.md)).
 - `src/` (или `<под-проект>/src/` для монорепо)
 - `tests/`
 

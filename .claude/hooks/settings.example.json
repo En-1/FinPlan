@@ -4,8 +4,38 @@
       {
         "matcher": "Edit|Write",
         "hooks": [
-          { "type": "command", "command": "node .claude/hooks/guard-src.mjs" },
-          { "type": "command", "command": "node .claude/hooks/secret-scan.mjs" }
+          {
+            "type": "command",
+            "command": "node .claude/hooks/guard-src.mjs"
+          },
+          {
+            "type": "command",
+            "command": "node .claude/hooks/secret-scan.mjs"
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .claude/hooks/read-guard.mjs"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .claude/hooks/task-spec-complete.mjs"
+          },
+          {
+            "type": "command",
+            "command": "node .claude/hooks/process-set-budget.mjs"
+          }
         ]
       }
     ]

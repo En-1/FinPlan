@@ -37,7 +37,8 @@
 
 - [risk-classification.md](process/risk-classification.md) — как определять риск.
 - [delivery-lifecycle.md](process/delivery-lifecycle.md) — маршрут по шагам.
-- [quality-gates.md](process/quality-gates.md) — обязательные проверки.
+- [quality-gates.md](process/quality-gates.md) — обязательные проверки (зеркало стандарта).
+- [gate-lessons.md](gate-lessons.md) — уроки гейт-прогонов ФинПлана (вынесены из quality-gates 2026-09-17).
 - [testing-baseline.md](process/testing-baseline.md) — команды тестов/`typecheck:strict`, **golden-master**, покрытие по риску.
 - [environments.md](process/environments.md) — среды dev/test/prod и Docker.
 - [repository-standard.md](process/repository-standard.md) — стандарт структуры репозитория.
