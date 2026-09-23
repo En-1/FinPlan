@@ -76,8 +76,11 @@ _ROWS_PATH = "/api/v1/fin-plan/capture/batches/rows"
 #: Разделитель провода — запятая (замер: `;` даёт `header_mismatch`).
 _DELIMITER = ","
 
-#: Сколько первых полей общи обеим гранулярностям (замер: сервис ждёт ровно 9 колонок в `summary`).
-_SHARED_COLUMN_COUNT = 9
+#: Сколько первых полей общи обеим гранулярностям. Было 9 (замер: сервис ждал ровно 9 колонок в
+#: `summary`); окно 110 (Э1-Б) добавляет `mass_fine_g` десятым общим полем — соседи приняли эту меру
+#: «в той же строке, что лигатурная масса» для ОБЕИХ гранулярностей (F8.4,
+#: docs/issues/draft-f8-3-otvet-i-f8-4.md), не только для `detail`.
+_SHARED_COLUMN_COUNT = 10
 
 #: Колонки провода **выведены** из `_FIELDS`, а не переписаны рядом: по `_FIELDS` считается отпечаток,
 #: и два независимых списка разъехались бы молча — тело уехало бы в одном порядке, а отпечаток был бы
@@ -190,12 +193,17 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
     """
     total_qty = sum((c.sum_qty_pcs for c in meta.checksums.values()), Decimal(0))
     total_mass = sum((c.sum_mass_g for c in meta.checksums.values()), Decimal(0))
+    # Окно 110 (Э1-Б, F8.4): контрольная сумма по mass_fine_g — рядом с существующими, тем же путём.
+    total_mass_fine = sum((c.sum_mass_fine_g for c in meta.checksums.values()), Decimal(0))
     return {
         "as_of": meta.as_of.isoformat(timespec="microseconds"),
         "grain": meta.grain,
         "fingerprint": meta.fingerprint,
         "row_count": meta.row_count,
-        "checksums": {"qty_pcs": normalize(total_qty), "mass_g": normalize(total_mass)},
+        "checksums": {
+            "qty_pcs": normalize(total_qty), "mass_g": normalize(total_mass),
+            "mass_fine_g": normalize(total_mass_fine),
+        },
         "loaded_by": meta.created_by,
         "source_diagnostics": {
             "as_of_source": meta.as_of_source,
@@ -232,6 +240,7 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
                     "row_count": c.row_count,
                     "qty_pcs": normalize(c.sum_qty_pcs),
                     "mass_g": normalize(c.sum_mass_g),
+                    "mass_fine_g": normalize(c.sum_mass_fine_g),
                 }
                 for source, c in sorted(meta.checksums.items())
             },

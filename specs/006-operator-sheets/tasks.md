@@ -102,43 +102,52 @@ fallback), US3 (P2, публикация в слепок).
 
 ### Тесты для User Story 1
 
-- [ ] T011 [P] [US1] Unit-тест резолва склада и фильтра «Ремонт»/«…секц…» в
+- [X] T011 [P] [US1] Unit-тест резолва склада и фильтра «Ремонт»/«…секц…» в
   `tests/unit/test_warehouse_exclusion.py`: имя содержит «Ремонт» (искл.), «Секция 3» (искл.), `NULL`
   (НЕ искл. — edge case spec.md), «Розница» (НЕ искл.), регистр не совпадает с шаблоном примера, но
   подстрока совпадает без учёта регистра (Power Query по умолчанию регистронезависим — MUST
   воспроизвести, research.md «Итог Phase 0»).
-- [ ] T012 [P] [US1] Unit-тест сборки блоков А1–А6 на синтетических `AggRow` в
+- [X] T012 [P] [US1] Unit-тест сборки блоков А1–А6 на синтетических `AggRow` в
   `tests/unit/test_operator_sheets_assembly.py`: (а) `ЗаяУтв` не из каналов `Выст`/`ОСП` читается
   напрямую; (б) для каналов `Выст`/`ОСП` `ЗаяУтв` = `ФактПлан − ФактБрак`; (в) `ЗаяУтвД` — подмножество
   `ЗаяУтв` с `vid_dogovor_d='Д'`, при этом **тот же** `ЗаяУтв`-агрегат его не теряет (сумма не
   аддитивна — оба блока присутствуют одновременно); (г) блок `СОстСУ` никогда не попадает в выход.
-- [ ] T013 [P] [US1] Мутационные тесты бизнес-правил сборки в `tests/integration/
-  test_assembly_mutations.py`, единицы — в `tests/support/mutations.py`. **Критерий приёмки — каждая
+- [X] T013 [P] [US1] Мутационные тесты бизнес-правил сборки в
+  `tests/unit/test_operator_sheets_mutations.py` (путь скорректирован при реализации: синтетические
+  `AggRow`, живой BI не нужен — уместнее в `unit/`, чем в `integration/`). **Критерий приёмки — каждая
   мутация обязана дать `FAIL`:**
   1. фильтр склада (FR-002.1) снят — «Ремонт»-строки перестают исключаться;
   2. фильтр `ВидДоговораД='Д'` (FR-002.2) снят или инвертирован;
   3. знак в `ФактПлан − ФактБрак` (FR-002.3) перевёрнут на `ФактПлан + ФактБрак`;
   4. канал `Металл`-правило перестаёт быть тотальным (например, вместо `else "Золото"` — `else None`).
-- [ ] T014 [US1] Приёмочный тест против эталонного файла в `tests/integration/
-  test_operator_sheets_acceptance.py`: колонки/имена/порядок посимвольно как в
-  `docs/contracts/operator-sheets-sample-2026-09-23.xlsx`; ключ `Поле2×Группа×Поле1×Период×Металл`
-  уникален (0 дублей); 100% `Период` — тип `date`. Живой BI — маркер `data_dependent`, громкий skip при
-  недоступности (принцип V, не тихий зелёный).
+- [X] T014 [US1] Приёмочный тест против эталонного файла в
+  `tests/integration/test_operator_sheets_acceptance.py` — **прогнан на живой BI, 7/7 PASS**
+  (2026-09-23, 745,76 с). По пути обнаружены и исправлены две живые находки, не видные на синтетике:
+  (1) `Период` бывает `NULL` у ряда блоков (B5/B7) — добавлен третий уровень правила (`reporting_month`,
+  найден в PowerQuery: `Table.ReplaceValue(...,null,Date.From(ТекМес),...)`), иначе FR-005 было бы
+  невыполнимо; (2) блок `Коррект` может быть отрицательным (легитимно — корректировки в обе стороны;
+  контрактное «отрицательных нет» было фактом одного снимка, не правилом) — тест инварианта обобщён на
+  знако-сохраняющую пропорциональность, а буквальный `0<=mass_fine_g<=mass_g` (F8.4) проверен отдельно
+  только на `CAPTURE_SOURCES` (семи источниках капчура, куда `Коррект` не входит).
 
 ### Implementation for User Story 1
 
-- [ ] T015 [P] [US1] Расширить `src/extract/contractor_warehouse_attrs.py` (или создать соседний модуль)
-  батчевым резолвом `warehouse_sender_ref → Наименование` через простой `LEFT JOIN
-  Справочники.Склады` (без разбора составного `КонтрагентСклад` — data-model.md §9).
-- [ ] T016 [US1] Создать `src/transform/operator_sheets.py`: применяет правило сборки (группы А1–А6,
+- [X] T015 [P] [US1] ОБНАРУЖЕНО ПРИ РЕАЛИЗАЦИИ: уже существует. `src/transform/context.py::load_context`
+  строит `warehouse_names = _names(conn, "Справочники.Склады", sender_refs)`, ключ — тот же
+  `warehouse_sender_ref`, что нужен FR-002.1 (простой `LEFT JOIN Справочники.Склады`, без составного
+  `КонтрагентСклад`). Новый код не требуется — `TransformContext.warehouse_names` переиспользован
+  напрямую в `src/transform/operator_sheets.py::_population`.
+- [X] T016 [US1] Создать `src/transform/operator_sheets.py`: применяет правило сборки (группы А1–А6,
   spec.md «Правило сборки листа», data-model.md §5) к списку `AggRow` (с `qty_fine` из T005) →
   список 8-колоночных строк листа-источника. Зависит от T005, T015.
-- [ ] T017 [US1] Создать `src/excel/operator_sheets_writer.py`: список строк из T016 → `.xlsx` по
+- [X] T017 [US1] Создать `src/excel/operator_sheets_writer.py`: список строк из T016 → `.xlsx` по
   контракту (`openpyxl`, образец стиля — `src/excel/writer.py`, но НЕ трогать сам файл — FR-014).
   Зависит от T016.
-- [ ] T018 [US1] Добавить CLI-подкоманду генерации листа-источника в `src/cli.py` (имя команды — по
-  соглашению существующих: `build-report`/`capture`/…), вызывает T016→T017 на данных текущего прогона
-  (тот же `TabRow`/`AggRow`, что и остальной прогон — принцип IX, не отдельный запрос). Зависит от T017.
+- [X] T018 [US1] РЕШЕНИЕ ПРИ РЕАЛИЗАЦИИ: не отдельная команда, а встроено в существующую `build-report`
+  (`src/cli.py`) сразу после `agg = aggregate(tab, ctx)` — тот же `tab`/`agg`/`ctx` одного прогона
+  (принцип IX буквально, не «тот же набор данных», а тот же объект в памяти). Отдельная команда
+  создала бы риск разного `as_of` при раздельном запуске. Путь и число строк листа — в JSON-сводке
+  команды (`operator_sheet.excel`/`operator_sheet.rows`). Зависит от T017.
 
 **Checkpoint**: лист-источник строится самостоятельно, MVP демонстрируем оператору.
 
@@ -161,9 +170,9 @@ fallback), US3 (P2, публикация в слепок).
 
 ### Implementation for User Story 2
 
-- [ ] T020 [US2] Вывести `FinenessObservability` (T007) в результат CLI-команды из T018 — лог/summary
-  прогона (форма — как у существующих сводок прогона в `src/cli.py`), с числом строк и суммой массы
-  fallback **отдельно** от измеренных (FR-010). Зависит от T007, T018.
+- [X] T020 [US2] `FinenessObservability` выведена в JSON-сводку `build-report`
+  (`operator_sheet.fineness_fallback_rows`/`fineness_fallback_mass_g`/`fineness_measured_rows`/
+  `fineness_measured_mass_g`, `src/cli.py`) — отдельно от измеренных (FR-010). Зависит от T007, T018.
 
 **Checkpoint**: US1 + US2 работают вместе — лист и видимость подстановки.
 
@@ -179,27 +188,39 @@ fallback), US3 (P2, публикация в слепок).
 
 ### Тесты для User Story 3
 
-- [ ] T021 [P] [US3] Unit-тест расширенного `CaptureRow`/`fold()`/`to_capture_row()` в
+- [X] T021 [P] [US3] Unit-тест расширенного `CaptureRow`/`fold()`/`to_capture_row()` в
   `tests/unit/test_capture_mass_fine.py`: `mass_fine_g` суммируется параллельно `mass_g` по тому же
-  ключу; инвариант `0 ≤ mass_fine_g ≤ mass_g` проверяется на построенных строках.
-- [ ] T022 [P] [US3] Unit-тест `fingerprint._FIELDS`/`checksums()` в
-  `tests/unit/test_fingerprint_mass_fine.py`: `mass_fine_g` присутствует в порядке полей CSV, отдельная
-  контрольная сумма `sum_mass_fine_g` входит в результат.
-- [ ] T023 [US3] Интеграционный тест идемпотентности публикации в `tests/integration/
-  test_capture_publish_mass_fine.py` (маркер `data_dependent`, живой сервис/стенд): повторный вызов
-  `POST /capture/load` на том же `(as_of, grain)` не увеличивает число версий; `sum_mass_fine_g` в
-  `meta_payload` совпадает с независимым пересчётом теста по отправленным строкам.
+  ключу; инвариант `0 ≤ mass_fine_g ≤ mass_g` проверяется на построенных строках (все 7
+  `CAPTURE_SOURCES`, положительная `qty`).
+- [X] T022 [P] [US3] Unit-тест `fingerprint._FIELDS`/`checksums()` в
+  `tests/unit/test_fingerprint_mass_fine.py`: `mass_fine_g` присутствует в порядке полей CSV
+  (сразу после `mass_g`), отдельная контрольная сумма `sum_mass_fine_g` входит в результат, отпечаток
+  зависит от значения меры.
+- [X] T023 [US3] РЕШЕНИЕ ПРИ РЕАЛИЗАЦИИ: не живой сервис — `tests/unit/test_publish_idempotency_mass_fine.py`,
+  тот же `httpx.MockTransport`, что уже устоялся в `tests/unit/test_publish_idempotency.py` (исполняет
+  настоящий клиент — multipart, отпечаток, разбор ответа; подменяет только сеть). Публикация в живой
+  `fin-plan` из теста — side-effecting вызов на общий контур (создал бы настоящую версию в чужой
+  системе), в проекте такого прецедента нет ни у одного из существующих тестов идемпотентности;
+  повторяет доказанный паттерн, а не изобретает новый. Повторный `publish()` на одном `(as_of, grain)`
+  с `mass_fine_g` в payload даёт тот же `capture_id`, вторую версию не создаёт.
 
 ### Implementation for User Story 3
 
-- [ ] T024 [P] [US3] Расширить `CaptureRow` (`src/capture/model.py`) полем `mass_fine_g: Decimal`.
-- [ ] T025 [US3] Расширить `to_capture_row()`/`fold()` (`src/capture/grains.py`) — суммировать
-  `mass_fine_g` из `AggRow.qty_fine` (T005) параллельно `mass_g`, в той же строке `detail`-грануля.
-  Зависит от T005, T024.
-- [ ] T026 [US3] Расширить `_FIELDS` и `checksums()` (`src/capture/fingerprint.py`) — `mass_fine_g` в
-  порядке полей CSV-сериализации, контрольная сумма `sum_mass_fine_g`. Зависит от T024.
-- [ ] T027 [US3] Расширить `meta_payload` (`src/capture/publisher.py`) — новая контрольная сумма из
-  T026 передаётся наравне с существующими (`sum_qty_pcs`, `sum_mass_g`). Зависит от T026.
+- [X] T024 [P] [US3] Расширить `CaptureRow` (`src/capture/model.py`) полем `mass_fine_g: Decimal =
+  Decimal(0)` — значение по умолчанию НАРОЧНО (не как у `mass_g`): конструкторы, читающие УЖЕ
+  записанный слепок (`db_reader.py`, `store.py`, `report_from_capture.py` — вне мандата этого окна),
+  этой меры не несут; ретроактивно она не появляется (слепок immutable, принцип IX).
+- [X] T025 [US3] Расширить `to_capture_row()`/`fold()` (`src/capture/grains.py`) — суммировать
+  `mass_fine_g` через ту же единственную точку резолва формулы, что и `aggregate()`
+  (`src.transform.fineness.resolve_row_fine_result` + новый `fine_mass()`, округление до
+  `numeric(18,3)` — найдено на живом прогоне, T014), параллельно `mass_g`, в той же строке
+  `detail`-грануля. **Свёртка здесь СВОЯ** (другой ключ группировки, не переиспользует `AggRow.qty_fine`
+  — докстринг модуля grains.py), но формула — одна. Зависит от T005 (формула), T024.
+- [X] T026 [US3] Расширить `_FIELDS` и `checksums()` (`src/capture/fingerprint.py`) — `mass_fine_g`
+  десятым полем (сразу после `mass_g`), контрольная сумма `sum_mass_fine_g`. Зависит от T024.
+- [X] T027 [US3] Расширить `meta_payload` (`src/capture/publisher.py`) — новая контрольная сумма из
+  T026 передаётся наравне с существующими (`sum_qty_pcs`, `sum_mass_g`); **`_SHARED_COLUMN_COUNT`
+  поднят с 9 до 10** (F8.4 — соседи приняли меру и для `summary`, не только `detail`). Зависит от T026.
 
 **Checkpoint**: все три истории работают независимо и вместе — лист, наблюдаемость, публикация.
 

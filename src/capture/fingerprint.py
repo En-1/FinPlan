@@ -49,6 +49,7 @@ _FIELDS: tuple[str, ...] = (
     "use_flag",
     "qty_pcs",
     "mass_g",
+    "mass_fine_g",
     "request_ref",
     "request_name",
     "plan_ref",
@@ -113,6 +114,7 @@ def checksums(rows: list[CaptureRow]) -> dict[str, Checksum]:
             row_count=len(source_rows),
             sum_qty_pcs=sum((r.qty_pcs for r in source_rows), Decimal(0)),
             sum_mass_g=sum((r.mass_g for r in source_rows), Decimal(0)),
+            sum_mass_fine_g=sum((r.mass_fine_g for r in source_rows), Decimal(0)),
         )
         for source, source_rows in sorted(by_source(rows).items())
     }

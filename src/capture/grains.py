@@ -43,6 +43,7 @@ from src.models.tab_row import TabRow
 from src.transform.aggregate import as_date, month_start
 from src.transform.channel import classify_channel
 from src.transform.context import TransformContext
+from src.transform.fineness import fine_mass, resolve_row_fine_result
 from src.transform.launch import compute_birom
 
 logger = logging.getLogger("finplan")
@@ -167,6 +168,10 @@ def to_capture_row(
     # (`'00000'`, контракт §4.4). Пустым наименование быть не может — сервис отклоняет его у всех строк,
     # поэтому равенство с пустой ячейкой эталона недостижимо при любом значении; пустая ячейка в
     # конечном отчёте — вопрос представления, а не хранения.
+    # Окно 110 (Э1-Б): та же единственная точка резолва формулы, что использует `aggregate()`
+    # (`src/transform/aggregate.py::_row_fine_mass`) — свёртка здесь СВОЯ (другой ключ группировки,
+    # см. докстринг модуля), но ФОРМУЛА одна, не переизобретается.
+    mass_fine_g = fine_mass(row.qty, resolve_row_fine_result(row, ctx).fraction)
     common = CaptureRow(
         period=period,
         channel=channel,
@@ -177,6 +182,7 @@ def to_capture_row(
         use_flag=use_flag,
         qty_pcs=row.qty_pcs,
         mass_g=row.qty,
+        mass_fine_g=mass_fine_g,
     )
     if grain == "summary":
         return (common, from_plan)
@@ -265,6 +271,7 @@ def fold(
                 existing,
                 qty_pcs=existing.qty_pcs + capture_row.qty_pcs,
                 mass_g=existing.mass_g + capture_row.mass_g,
+                mass_fine_g=existing.mass_fine_g + capture_row.mass_fine_g,
             )
     result = list(acc.values())
     empty_group_rows = sum(1 for r in result if r.analytic_group_code == EMPTY_GROUP_CODE)

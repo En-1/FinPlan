@@ -379,8 +379,11 @@ def build_report_cmd(
     from src.reconcile.request_balances_check import check_request_balances
     from src.transform.aggregate import aggregate
     from src.transform.context import load_context
+    from src.transform.fineness import compute_fineness_observability
+    from src.transform.operator_sheets import build_operator_sheet_rows
     from src.transform.report import build_report as build_report_rows
     from src.transform.sources import build_tab
+    from src.excel.operator_sheets_writer import write_operator_sheet_xlsx
 
     configure_logging()
     period = PeriodParams(
@@ -542,6 +545,12 @@ def build_report_cmd(
     )
     recon = reconcile_launch(agg, golden_path)
 
+    # Окно 110 (Э1-Б): лист-источник + mass_fine_g — из ТОГО ЖЕ `agg`/`ctx`/`tab` этого прогона
+    # (принцип IX: тот же as_of, не отдельный запрос). Отчёт этапа 2 (выше) не трогается — FR-014.
+    operator_sheet_rows = build_operator_sheet_rows(agg, ctx, reporting_month=period.date1)
+    operator_sheet_path = write_operator_sheet_xlsx(operator_sheet_rows, out_dir, run_metadata.run_id)
+    fineness_obs = compute_fineness_observability(tab, ctx)
+
     freshness_sections = render_all(
         decision, propagation, row_violations,
         error_hours=thresholds.error_hours, warn_hours=thresholds.warn_hours, result_valid=True,
@@ -559,6 +568,15 @@ def build_report_cmd(
                 "tab_rows": len(tab),
                 "launch_rows": len(report_rows),
                 "excel": xlsx_path,
+                "operator_sheet": {
+                    "excel": operator_sheet_path,
+                    "rows": len(operator_sheet_rows),
+                    # FR-010: наблюдаемость fallback — строки/масса по подстановке ОТДЕЛЬНО от измеренных.
+                    "fineness_fallback_rows": fineness_obs.fallback_rows,
+                    "fineness_fallback_mass_g": str(fineness_obs.fallback_mass_g),
+                    "fineness_measured_rows": fineness_obs.measured_rows,
+                    "fineness_measured_mass_g": str(fineness_obs.measured_mass_g),
+                },
                 **run_metadata.as_of_dict(),
                 "request_balances_check": (
                     {

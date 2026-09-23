@@ -22,7 +22,7 @@ from src.transform.channel import (
     is_ruchnik,
 )
 from src.transform.context import TransformContext
-from src.transform.fineness import resolve_row_fine_result
+from src.transform.fineness import fine_mass, resolve_row_fine_result
 from src.transform.launch import compute_birom
 
 logger = logging.getLogger("finplan")
@@ -76,7 +76,7 @@ def _row_fine_mass(r: TabRow, ctx: TransformContext) -> Decimal:
     """Масса в чистоте одной строки `#таб` (окно 110, Э1-Б) — обёртка над единственной точкой резолва
     (`src.transform.fineness.resolve_row_fine_result`), которую делит с `compute_fineness_observability()`.
     """
-    return r.qty * resolve_row_fine_result(r, ctx).fraction
+    return fine_mass(r.qty, resolve_row_fine_result(r, ctx).fraction)
 
 
 def aggregate(rows: list[TabRow], ctx: TransformContext) -> list[AggRow]:

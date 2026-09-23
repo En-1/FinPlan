@@ -13,7 +13,7 @@ from src.transform.aggregate import AggRow
 def _agg(source: str, qty: int, channel: str = "Остатки ОСП", birom: int = 1) -> AggRow:
     return AggRow(
         channel=channel, analytic_group_ref=None, source=source, qty_pcs=Decimal(qty), qty=Decimal(qty),
-        birom=birom, reserve=Decimal(0), vid_dogovor_d="0", pole3=None, actuality_month=None,
+        qty_fine=Decimal(0), birom=birom, reserve=Decimal(0), vid_dogovor_d="0", pole3=None, actuality_month=None,
         ruchnik=0, period=date(2026, 5, 1), plan_ref=None, cw_field3_ref=None, request_ref=None,
         auto_placement=None, auto_reservation=None, warehouse_sender_ref=None,
     )

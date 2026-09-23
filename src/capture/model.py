@@ -125,6 +125,12 @@ class CaptureRow:
     mass_g: Decimal
 
     request_ref: bytes | None = None
+    #: Окно 110 (Э1-Б): масса в чистоте. Инвариант приёма (соседи, F8.4): 0 <= mass_fine_g <= mass_g.
+    #: Значение по умолчанию (не `mass_g`-обязательное поле) НАРОЧНО: конструкторы, читающие УЖЕ
+    #: записанный слепок (`db_reader.py`, `store.py`, `report_from_capture.py`) не несут этой меры —
+    #: она появляется только в НОВЫХ захватах этого окна; ретроактивно её в старых строках нет и не
+    #: будет (слепок immutable, принцип IX). `Decimal(0)` — нейтральный элемент суммы, не «измерено 0».
+    mass_fine_g: Decimal = Decimal(0)
     request_name: str | None = None
     plan_ref: bytes | None = None
     plan_name: str | None = None
@@ -182,6 +188,9 @@ class Checksum:
     row_count: int
     sum_qty_pcs: Decimal
     sum_mass_g: Decimal
+    #: Окно 110 (Э1-Б). Значение по умолчанию — по той же причине, что у `CaptureRow.mass_fine_g`:
+    #: старые версии (до этого окна) этой меры не несут, ретроактивно она не появляется.
+    sum_mass_fine_g: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)

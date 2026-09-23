@@ -161,7 +161,7 @@ def test_rows_file_is_gzipped_csv_with_header(tmp_path: Path) -> None:
     raw = gzip.decompress(next(tmp_path.glob("*/rows.csv.gz")).read_bytes()).decode("utf-8-sig")
     header = raw.splitlines()[0]
     assert header.startswith("period;channel;analytic_group_code")
-    assert header.count(";") == 16, "17 колонок контракта"
+    assert header.count(";") == 17, "18 колонок контракта (окно 110: +mass_fine_g)"
 
 
 def test_timeliness_survives_a_round_trip(tmp_path: Path) -> None:

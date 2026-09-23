@@ -46,9 +46,12 @@ from src.capture.publisher import (
 AS_OF = datetime(2026, 8, 14, 9, 0, 42)
 
 #: Заголовки, которые сервис перечисляет в диагностике `header_mismatch` (замер 2026-08-18).
+#: Окно 110 (Э1-Б, F8.4, docs/issues/draft-f8-3-otvet-i-f8-4.md): `mass_fine_g` принято сервисом
+#: десятым ОБЩИМ полем (в той же строке, что `mass_g`, для ОБЕИХ гранулярностей) — заголовок обновлён
+#: вместе с контрактом, не является регрессией по формату провода.
 SERVICE_SUMMARY_HEADER = (
     "period,channel,analytic_group_code,analytic_group_name,source_code,"
-    "contract_type_d,use_flag,qty_pcs,mass_g"
+    "contract_type_d,use_flag,qty_pcs,mass_g,mass_fine_g"
 )
 SERVICE_DETAIL_HEADER = (
     SERVICE_SUMMARY_HEADER
@@ -146,19 +149,20 @@ def test_detail_header_is_exactly_what_the_service_expects() -> None:
 
 
 def test_summary_omits_dimension_columns_entirely() -> None:
-    """`summary` едет 9 колонками, а не 17 с пустым хвостом.
+    """`summary` едет 10 колонками (окно 110: `mass_fine_g` десятой — F8.4), а не 18 с пустым хвостом.
 
     Пустой хвост означал бы `0x00…00`-подобное «значение есть, оно пустое», тогда как на этой
     гранулярности измерений нет вовсе (`NULL` в `capture_row`). Различить два смысла в CSV можно
     только составом заголовка.
     """
     columns = header_of(rows_csv([summary_row()], "summary")).split(",")
-    assert len(columns) == 9
+    assert len(columns) == 10
     assert not set(columns) & set(DETAIL_ONLY_COLUMNS)
 
 
 def test_detail_carries_all_seventeen_columns() -> None:
-    assert len(header_of(rows_csv([detail_row()], "detail")).split(",")) == 17
+    """Имя теста сохранено историческим (было 17 до окна 110) — сейчас 18 колонок (+ `mass_fine_g`)."""
+    assert len(header_of(rows_csv([detail_row()], "detail")).split(",")) == 18
     assert DETAIL_COLUMNS == SUMMARY_COLUMNS + DETAIL_ONLY_COLUMNS
 
 
@@ -166,7 +170,7 @@ def test_delimiter_is_comma_not_semicolon() -> None:
     """Точка с запятой (наш локальный формат) даёт `header_mismatch` — замер 2026-08-18."""
     text = rows_csv([summary_row()], "summary")
     assert ";" not in header_of(text)
-    assert header_of(text).count(",") == 8
+    assert header_of(text).count(",") == 9
 
 
 def test_row_has_the_same_column_count_as_the_header() -> None:
@@ -284,8 +288,9 @@ def test_meta_carries_every_field_the_service_requires() -> None:
 def test_checksums_are_totals_as_strings_not_per_source_numbers() -> None:
     """Сервис требует итоговый объект и строковые меры: литерал JSON — `float` и теряет точность."""
     checksums = meta_payload(meta_for("summary"))["checksums"]
-    assert set(checksums) == {"qty_pcs", "mass_g"}
-    assert checksums == {"qty_pcs": "11.500", "mass_g": "22.750"}
+    # Окно 110 (Э1-Б, F8.4): `mass_fine_g` — третья контрольная сумма, рядом с существующими.
+    assert set(checksums) == {"qty_pcs", "mass_g", "mass_fine_g"}
+    assert checksums == {"qty_pcs": "11.500", "mass_g": "22.750", "mass_fine_g": "0.000"}
     assert all(isinstance(v, str) for v in checksums.values())
 
 

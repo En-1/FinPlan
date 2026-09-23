@@ -23,7 +23,7 @@ def _ctx() -> TransformContext:
 def _agg(channel: str, source: str, birom: int, period: date) -> AggRow:
     return AggRow(
         channel=channel, analytic_group_ref=AG, source=source, qty_pcs=Decimal(3), qty=Decimal("2.490"),
-        birom=birom, reserve=Decimal(0), vid_dogovor_d="0", pole3=None, actuality_month=None, ruchnik=0,
+        qty_fine=Decimal(0), birom=birom, reserve=Decimal(0), vid_dogovor_d="0", pole3=None, actuality_month=None, ruchnik=0,
         period=period, plan_ref=None, cw_field3_ref=CW, request_ref=None,
         auto_placement=None, auto_reservation=None, warehouse_sender_ref=None,
     )

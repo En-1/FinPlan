@@ -12,7 +12,7 @@ docs/contracts/operator-sheets-sample-powerquery-2026-09-23.txt). Более р�
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING, Literal
 
 from src.config.resolved_params import (
@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 Metal = Literal["Золото", "Серебро"]
 
 _ONE_HUNDRED = Decimal("100")
+#: Точность хранения меры — `numeric(18,3)`, как у `mass_g` (contract §4.1, `fingerprint.normalize`).
+_MASS_SCALE = Decimal("0.001")
 
 
 def metal_from_group_name(group_name: str) -> Metal:
@@ -62,6 +64,18 @@ def fine_fraction(soderzhanie: Decimal | None, metal: Metal) -> FineResult:
 
     fallback = FALLBACK_GOLD_FRACTION if metal == "Золото" else FALLBACK_SILVER_FRACTION
     return FineResult(fraction=fallback, is_fallback=True)
+
+
+def fine_mass(qty: Decimal, fraction: Decimal) -> Decimal:
+    """`qty × fraction`, округлённое до `numeric(18,3)` (найдено на живом прогоне, T014, 2026-09-23).
+
+    `fraction` — `Содержание / 100`, `Содержание` — `numeric(6,2)`, поэтому доля несёт до 4 знаков
+    после запятой; произведение с `qty` (до 3 знаков) даёт больше 3 знаков почти всегда —
+    `fingerprint.normalize()` отклоняет такое значение как несовместимое с колонкой БД. Единственная
+    точка умножения+округления — чтобы `aggregate()` и `grains.py` (два места суммирования одной
+    формулы, research.md R8/R9) не расходились в способе округления.
+    """
+    return (qty * fraction).quantize(_MASS_SCALE, rounding=ROUND_HALF_UP)
 
 
 def resolve_row_fine_result(r: "TabRow", ctx: "TransformContext") -> FineResult:

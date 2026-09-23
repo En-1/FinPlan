@@ -212,6 +212,10 @@ _DIMENSION: tuple[SourceTable, ...] = (
         "Справочники.АналитическиеГруппы", "dimension", ("ctx",), dynamic_name=True,
         note="имя таблицы подставляется динамически в src/transform/context.py::_names",
     ),
+    SourceTable(
+        "Справочники.КлассификаторПроб", "dimension", ("ctx",),
+        note="окно 110 (Э1-Б): проба номенклатуры (mass_fine_g) — src/extract/nomenclature.py",
+    ),
 )
 
 REGISTRY: tuple[SourceTable, ...] = _FACT + _DIMENSION
