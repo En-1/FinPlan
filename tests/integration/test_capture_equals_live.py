@@ -119,11 +119,18 @@ def test_row_counts_match(saved_capture) -> None:  # type: ignore[no-untyped-def
 
 
 def test_measures_survive_serialization_exactly(saved_capture) -> None:  # type: ignore[no-untyped-def]
-    """Меры проходят `CSV.gz` без потери разрядов — иначе регистр молча округлял бы массу."""
+    """Меры проходят `CSV.gz` без потери разрядов — иначе регистр молча округлял бы массу.
+
+    `mass_fine_g` (окно 110, Э1-Б) добавлена сюда по находке `/speckit-verify` (2026-09-24):
+    `store._record_to_row` не читал эту меру обратно, хотя `write_rows_csv_gz` её уже писал — round-trip
+    молча терял опубликованное число (маскировалось тем, что этот модуль сегодня скипается по
+    свежести `as_of`, поэтому и код-набор, и набор данных оставались зелёными).
+    """
     store, meta, live_rows = saved_capture
     restored = store.rows(meta)
     assert sum(r.qty_pcs for r in restored) == sum(r.qty_pcs for r in live_rows)
     assert sum(r.mass_g for r in restored) == sum(r.mass_g for r in live_rows)
+    assert sum(r.mass_fine_g for r in restored) == sum(r.mass_fine_g for r in live_rows)
 
 
 def test_fingerprint_matches_after_round_trip(saved_capture) -> None:  # type: ignore[no-untyped-def]

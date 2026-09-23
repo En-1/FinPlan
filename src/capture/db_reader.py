@@ -64,7 +64,7 @@ ORDER BY as_of DESC, loaded_at DESC
 
 _ROWS_SQL = f"""
 SELECT period, channel, analytic_group_code, analytic_group_name, source_code,
-       contract_type_d, use_flag, qty_pcs, mass_g,
+       contract_type_d, use_flag, qty_pcs, mass_g, mass_fine_g,
        request_ref, request_name, plan_ref, plan_name, cw_ref, cw_name,
        nomenclature_ref, plan_type_name
 FROM {ROW_TABLE}
@@ -243,6 +243,10 @@ def _row_from_db(row: pyodbc.Row, grain: Grain) -> CaptureRow:
         # двоичную погрешность в меру, которая обязана совпадать с захватом побитово.
         qty_pcs=Decimal(str(row.qty_pcs)),
         mass_g=Decimal(str(row.mass_g)),
+        # Окно 110 (Э1-Б): колонка существует в живой БД (`describe_table` capture_row, 2026-09-24,
+        # numeric(18,3) NULL) — старые версии (до этого окна) её не писали, отсюда `NULL`→`Decimal(0)`.
+        # Найдено гейтом /speckit-verify: без этого поля round-trip терял опубликованную меру молча.
+        mass_fine_g=Decimal(str(row.mass_fine_g)) if row.mass_fine_g is not None else Decimal(0),
         request_ref=ref(row.request_ref),
         request_name=text(row.request_name),
         plan_ref=ref(row.plan_ref),

@@ -200,6 +200,10 @@ def _record_to_row(record: dict[str, str], grain: Grain) -> CaptureRow:
         use_flag=record["use_flag"] == "1",
         qty_pcs=Decimal(record["qty_pcs"]),
         mass_g=Decimal(record["mass_g"]),
+        # Окно 110 (Э1-Б): без этого поля round-trip терял опубликованную меру молча — запись есть
+        # (write_rows_csv_gz идёт по _FIELDS, где mass_fine_g уже есть), чтение отставало (найдено
+        # гейтом /speckit-verify, замерено расхождением отпечатка ДО/ПОСЛЕ сериализации).
+        mass_fine_g=Decimal(record["mass_fine_g"]) if record.get("mass_fine_g") else Decimal(0),
         request_ref=ref(record["request_ref"]),
         request_name=text(record["request_name"]),
         plan_ref=ref(record["plan_ref"]),

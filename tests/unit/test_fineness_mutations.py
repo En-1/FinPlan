@@ -81,6 +81,54 @@ def test_class3_fallback_disabled_reddens(monkeypatch: pytest.MonkeyPatch) -> No
     )
 
 
+def test_class5_upper_bound_removed_reddens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR-016: верхняя граница `<= 100` снята — мусорная проба (>100) обязана перестать давать fallback.
+
+    Найдено на `/speckit-verify` (2026-09-24): этот класс уже краснел на обычных юнит-тестах
+    (`test_fineness.py::test_upper_bound_over_100_is_fallback`), но не имел ВЫДЕЛЕННОГО мутационного
+    теста, хотя FR-016 называет его отдельным пунктом.
+    """
+
+    def mutated_fine_fraction(soderzhanie: Decimal | None, metal: fineness.Metal) -> fineness.FineResult:
+        if soderzhanie is not None and soderzhanie > fineness.FINENESS_LOWER_BOUND:  # верхняя граница СНЯТА
+            return fineness.FineResult(fraction=soderzhanie / fineness._ONE_HUNDRED, is_fallback=False)
+        fallback = fineness.FALLBACK_GOLD_FRACTION if metal == "Золото" else fineness.FALLBACK_SILVER_FRACTION
+        return fineness.FineResult(fraction=fallback, is_fallback=True)
+
+    original = fineness.fine_fraction
+    monkeypatch.setattr(fineness, "fine_fraction", mutated_fine_fraction)
+    assert fineness.fine_fraction is not original, "мутация не применилась (FR-017)"
+
+    mutated_result = fineness.fine_fraction(Decimal("150"), "Золото")
+    assert mutated_result.is_fallback is False, (
+        "FAIL ожидался: без верхней границы мусорная проба (150) обязана трактоваться как измеренная"
+    )
+    assert mutated_result.fraction == Decimal("1.5"), "доля > 1 — физически невозможное значение"
+
+
+def test_class6_metal_substring_case_insensitive_reddens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR-016/FR-006.1: проверка подстроки «Серебро» ослаблена до регистронезависимой.
+
+    Корректное поведение — регистрозависимое (research.md, уточнено на `/speckit-verify`, 2026-09-24:
+    Power Query `Text.Contains` без `Comparer.OrdinalIgnoreCase` — ordinal, регистрозависимое сравнение
+    по умолчанию). Мутация воспроизводит более раннюю (ошибочную) версию этого же кода.
+    """
+    from src.transform import fineness as fineness_module
+
+    def mutated_metal_from_group_name(group_name: str) -> fineness.Metal:
+        return "Серебро" if "серебро" in group_name.lower() else "Золото"
+
+    original = fineness_module.metal_from_group_name
+    monkeypatch.setattr(fineness_module, "metal_from_group_name", mutated_metal_from_group_name)
+    assert fineness_module.metal_from_group_name is not original, "мутация не применилась (FR-017)"
+
+    mutated_result = fineness_module.metal_from_group_name("серебро цепи")
+    assert mutated_result == "Серебро", (
+        "FAIL ожидался: ослабленная проверка обязана совпасть на строчном «серебро», "
+        "тогда как корректное поведение (регистрозависимое) даёт «Золото»"
+    )
+
+
 def test_class4_fallback_metals_swapped_reddens(monkeypatch: pytest.MonkeyPatch) -> None:
     """Класс 4: `FALLBACK_GOLD_FRACTION`/`FALLBACK_SILVER_FRACTION` переставлены местами."""
     gold_before = fineness.FALLBACK_GOLD_FRACTION

@@ -52,16 +52,20 @@ class OperatorSheetRow:
 
 
 def is_warehouse_excluded(warehouse_name: str | None) -> bool:
-    """FR-002.1: `СкладОтправитель`, содержащий «емонт» или «секц» (без учёта регистра), исключается.
+    """FR-002.1: `СкладОтправитель`, содержащий подстроку «емонт» или «секц», исключается.
 
     `None`/неразрешённое имя склада — строка НЕ исключается (edge case spec.md: фильтр не применяется,
-    а не трактуется как ошибка). Power Query по умолчанию регистронезависим (`Text.Contains`) —
-    воспроизводим явно, не полагаясь на совпадение регистра источника.
+    а не трактуется как ошибка). Регистрозависимо буквально — PowerQuery оператора вызывает
+    `Text.Contains([СкладОтправитель], "емонт")` без явного `Comparer.OrdinalIgnoreCase`, а
+    `Text.Contains` в Power Query M по умолчанию — ordinal, регистрозависимое сравнение (уточнено на
+    `/speckit-verify`, 2026-09-24; более ранний докстринг утверждал обратное — фактическая ошибка).
+    Подстроки в самом запросе — строчными («емонт», «секц»), поэтому «Ремонт» (со строчным «емонт»
+    после заглавной «Р») совпадает, а «Секция» (заглавная «С») — НЕТ, совпадает только «секция» со
+    строчной.
     """
     if warehouse_name is None:
         return False
-    lowered = warehouse_name.lower()
-    return "емонт" in lowered or "секц" in lowered
+    return "емонт" in warehouse_name or "секц" in warehouse_name
 
 
 def _group_name(agg: AggRow, ctx: TransformContext) -> str:

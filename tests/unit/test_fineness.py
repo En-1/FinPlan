@@ -23,10 +23,12 @@ class TestMetalFromGroupName:
         assert metal_from_group_name("_Комплектующие") == "Золото"
         assert metal_from_group_name("Бриллианты") == "Золото"
 
-    def test_case_insensitive(self) -> None:
-        """Power Query по умолчанию регистронезависим — воспроизводим явно (research.md, Итог Phase 0)."""
-        assert metal_from_group_name("серебро цепи") == "Серебро"
-        assert metal_from_group_name("СЕРЕБРО АКЦИЯ") == "Серебро"
+    def test_case_sensitive(self) -> None:
+        """Регистрозависимо буквально (`Text.Contains` без `OrdinalIgnoreCase` — уточнено на
+        `/speckit-verify`, 2026-09-24; более ранняя формулировка ошибочно утверждала обратное)."""
+        assert metal_from_group_name("серебро цепи") == "Золото"  # строчное "серебро" НЕ совпадает
+        assert metal_from_group_name("СЕРЕБРО АКЦИЯ") == "Золото"  # заглавное тоже НЕ совпадает
+        assert metal_from_group_name("Серебро Акция") == "Серебро"  # точный регистр источника
 
     def test_total_function_never_none(self) -> None:
         assert metal_from_group_name("") == "Золото"
