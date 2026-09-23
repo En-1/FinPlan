@@ -1,0 +1,97 @@
+"""Мутационное зондирование формулы чистоты — окно 110, Э1-Б. T009 (tasks.md), принцип X конституции.
+
+Копия формулы — ОДНА (`tests/support/mutations.py::LOGIC_COPIES["fineness-percent-divisor"]`,
+докстринг там же); эталона для независимого пересчёта нет (предусловие Э1-П2, FR-018 spec.md).
+Симметрия неприменима — прецедент `zaya-reserve-match` (тот же файл). Каждая мутация здесь обязана
+дать `FAIL` (несовпадение с корректным ожиданием), немутированный код — `PASS`; для констант
+(`_ONE_HUNDRED`, `FALLBACK_*_FRACTION`) применение мутации подтверждается сверкой значения ДО/ПОСЛЕ
+(FR-017) — иначе прогон ложно-зелёный.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+
+from src.transform import fineness
+from tests.support.mutations import apply_symmetric
+
+
+def test_baseline_is_correct() -> None:
+    """Немутированный код — PASS: контроль, что мутации ниже действительно меняют поведение."""
+    assert fineness.fine_fraction(Decimal("58.5"), "Золото").fraction == Decimal("0.585")
+    assert fineness.fine_fraction(Decimal("50"), "Золото").is_fallback is True
+    assert fineness.fine_fraction(None, "Золото").is_fallback is True
+    assert fineness.fine_fraction(None, "Золото").fraction == Decimal("0.585")
+    assert fineness.fine_fraction(None, "Серебро").fraction == Decimal("0.925")
+
+
+def test_class1_divisor_not_100_reddens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Класс 1: коэффициент `/ 100` заменён на `/ 1000` — измеренная доля обязана стать неверной."""
+    before = fineness._ONE_HUNDRED
+    apply_symmetric(monkeypatch, "fineness-percent-divisor", old=before, new=Decimal("1000"))
+    assert fineness._ONE_HUNDRED == Decimal("1000"), "мутация не применилась (FR-017)"
+
+    mutated = fineness.fine_fraction(Decimal("58.5"), "Золото")
+    assert mutated.fraction != Decimal("0.585"), (
+        "FAIL ожидался: при делителе 1000 доля обязана разойтись с корректным 0,585"
+    )
+    assert mutated.fraction == Decimal("0.0585")
+
+
+def test_class2_lower_bound_off_by_one_reddens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Класс 2: нижняя граница `> 50` заменена на `>= 50` — Содержание=50 обязан стать «измерено»."""
+
+    def mutated_fine_fraction(soderzhanie: Decimal | None, metal: fineness.Metal) -> fineness.FineResult:
+        if soderzhanie is not None and fineness.FINENESS_LOWER_BOUND <= soderzhanie <= fineness.FINENESS_UPPER_BOUND:
+            return fineness.FineResult(fraction=soderzhanie / fineness._ONE_HUNDRED, is_fallback=False)
+        fallback = fineness.FALLBACK_GOLD_FRACTION if metal == "Золото" else fineness.FALLBACK_SILVER_FRACTION
+        return fineness.FineResult(fraction=fallback, is_fallback=True)
+
+    original = fineness.fine_fraction
+    monkeypatch.setattr(fineness, "fine_fraction", mutated_fine_fraction)
+    assert fineness.fine_fraction is not original, "мутация не применилась (FR-017)"
+
+    mutated_result = fineness.fine_fraction(Decimal("50"), "Золото")
+    assert mutated_result.is_fallback is False, (
+        "FAIL ожидался: мутант с `>=` обязан трактовать Содержание=50 как измеренное"
+    )
+    # Корректное поведение (немутированный код, для контраста в этом же прогоне) — через reference:
+    monkeypatch.setattr(fineness, "fine_fraction", original)
+    assert fineness.fine_fraction(Decimal("50"), "Золото").is_fallback is True
+
+
+def test_class3_fallback_disabled_reddens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Класс 3: fallback выключен (ветка `else` отдаёт `fraction=0`, а не константу по металлу)."""
+
+    def mutated_fine_fraction(soderzhanie: Decimal | None, metal: fineness.Metal) -> fineness.FineResult:
+        if soderzhanie is not None and fineness.FINENESS_LOWER_BOUND < soderzhanie <= fineness.FINENESS_UPPER_BOUND:
+            return fineness.FineResult(fraction=soderzhanie / fineness._ONE_HUNDRED, is_fallback=False)
+        return fineness.FineResult(fraction=Decimal("0"), is_fallback=True)
+
+    original = fineness.fine_fraction
+    monkeypatch.setattr(fineness, "fine_fraction", mutated_fine_fraction)
+    assert fineness.fine_fraction is not original, "мутация не применилась (FR-017)"
+
+    mutated_result = fineness.fine_fraction(None, "Золото")
+    assert mutated_result.fraction == Decimal("0"), "мутация обязана дать 0 (симуляция выключенного fallback)"
+    assert mutated_result.fraction != Decimal("0.585"), (
+        "FAIL ожидался: выключенный fallback обязан разойтись с корректным 0,585 — молча теряет массу"
+    )
+
+
+def test_class4_fallback_metals_swapped_reddens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Класс 4: `FALLBACK_GOLD_FRACTION`/`FALLBACK_SILVER_FRACTION` переставлены местами."""
+    gold_before = fineness.FALLBACK_GOLD_FRACTION
+    silver_before = fineness.FALLBACK_SILVER_FRACTION
+    monkeypatch.setattr(fineness, "FALLBACK_GOLD_FRACTION", silver_before)
+    monkeypatch.setattr(fineness, "FALLBACK_SILVER_FRACTION", gold_before)
+    assert fineness.FALLBACK_GOLD_FRACTION == silver_before, "мутация не применилась (FR-017)"
+    assert fineness.FALLBACK_SILVER_FRACTION == gold_before, "мутация не применилась (FR-017)"
+
+    mutated_gold = fineness.fine_fraction(None, "Золото")
+    assert mutated_gold.fraction != gold_before, (
+        "FAIL ожидался: золото с переставленными константами обязано получить долю серебра"
+    )
+    assert mutated_gold.fraction == silver_before

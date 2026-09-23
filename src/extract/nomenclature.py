@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from decimal import Decimal
 
 import pyodbc
 
@@ -142,4 +143,57 @@ def extract_nomenclature_attrs(
                 rarus_group_name=row.rarus_group_name,
             )
     logger.info("Выгружено расширенной номенклатуры (#Ном): %d", len(result))
+    return result
+
+
+# --- Окно 110 (Э1-Б): проба номенклатуры для mass_fine_g ----------------------------------------------
+# `Справочники.КлассификаторПроб.Содержание` (numeric(6,2)) хранит ПРОЦЕНТ напрямую — подтверждено
+# прямым замером BI 2026-09-23 (specs/006-operator-sheets/research.md R1). Атрибутивный LEFT JOIN —
+# принцип IX конституции: не отсекается по as_of, отсутствие пробы не должно выбрасывать факт (TabRow).
+# `Справочники.Номенклатура` не фильтруется по AdmDeleted — колонки нет (describe_table, 2026-09-23).
+# `Справочники.КлассификаторПроб` фильтруется по ПометкаУдаления — у него нет AdmDeleted, но есть эта
+# колонка (describe_table, 2026-09-23).
+NOMENCLATURE_FINENESS_QUERY = """
+SELECT
+    n.Ссылка       AS nomenclature_ref,
+    kp.Содержание  AS soderzhanie
+FROM bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] AS n
+LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.КлассификаторПроб] AS kp
+    ON kp.Ссылка = n.ОсновнаяПроба AND kp.ПометкаУдаления = 0x00
+WHERE n.Ссылка IN ({placeholders})
+"""
+
+
+@dataclass(frozen=True)
+class NomenclatureFineness:
+    """Проба номенклатуры (`Содержание`, процент) — вход формулы `mass_fine_g` (окно 110)."""
+
+    nomenclature_ref: bytes
+    soderzhanie: Decimal | None  # NULL: ОсновнаяПроба не задана, либо классификатор мягко-удалён
+
+
+def extract_nomenclature_fineness(
+    conn: pyodbc.Connection, nomenclature_refs: set[bytes]
+) -> dict[bytes, NomenclatureFineness]:
+    """Проба (`Содержание`, %) по набору GUID номенклатуры. Ключ результата — nomenclature_ref (bytes).
+
+    Номенклатура вне набора (GUID отсутствует в результате) трактуется вызывающим кодом как
+    «пробы нет» — тот же путь, что и `soderzhanie is None` (fallback, research.md R1/R2).
+    """
+    refs = [r for r in nomenclature_refs if r is not None]
+    if not refs:
+        return {}
+
+    result: dict[bytes, NomenclatureFineness] = {}
+    for start in range(0, len(refs), _BATCH_SIZE):
+        chunk = refs[start : start + _BATCH_SIZE]
+        placeholders = ", ".join("?" for _ in chunk)
+        query = NOMENCLATURE_FINENESS_QUERY.format(placeholders=placeholders)
+        for row in fetch_all(conn, query, tuple(chunk)):
+            soderzhanie = Decimal(str(row.soderzhanie)) if row.soderzhanie is not None else None
+            result[bytes(row.nomenclature_ref)] = NomenclatureFineness(
+                nomenclature_ref=bytes(row.nomenclature_ref),
+                soderzhanie=soderzhanie,
+            )
+    logger.info("Выгружено проб номенклатуры: %d (из запрошенных %d)", len(result), len(refs))
     return result

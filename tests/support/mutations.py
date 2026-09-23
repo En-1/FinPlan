@@ -38,6 +38,7 @@ from src.capture import model, publisher
 from src.config import onec_conventions, resolved_params
 from src.extract.sources import balances_src, fact_plan, plan_balances_src, requests_src
 from src.reconcile import balance_terms, mass_oracle
+from src.transform import fineness
 
 if TYPE_CHECKING:  # pragma: no cover — только для аннотаций
     import pytest
@@ -311,6 +312,15 @@ LOGIC_COPIES: dict[str, tuple[tuple[ModuleType, str], ...]] = {
     ),
     # Следующие фичи класса «нарушение гранулярности» добавляют свои единицы ЗДЕСЬ, не трогая
     # механизм ниже.
+
+    # Окно 110 (Э1-Б): формула чистоты `mass_fine_g`. **Копия ОДНА** (эталона для независимого
+    # пересчёта нет — предусловие Э1-П2, FR-018 spec.md), симметрия неприменима по той же причине,
+    # что и `zaya-reserve-match` выше: другого читателя `Содержание`/`Справочники.Номенклатура.
+    # ОсновнаяПроба` в проекте нет. Появится независимый пересчёт (например, при получении эталона
+    # владельца) — вторая копия дописывается сюда.
+    "fineness-percent-divisor": (
+        (fineness, "_ONE_HUNDRED"),
+    ),
 }
 
 

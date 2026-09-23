@@ -11,6 +11,8 @@ binary(16) без doslovnogo hex-парсинга на стороне SQL).
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 
 def _guid(hex_str: str) -> bytes:
     """0x-hex-строка (как из sys.fn_varbintohexstr) → bytes(16) для параметра pyodbc."""
@@ -123,3 +125,20 @@ RESERVE_MATCH_DEFAULT = "ka"
 #: Допустимые режимы сопоставления резерва. Живут в слое конфигурации, а не в `balances_src`, чтобы
 #: валидация настройки не тянула в `settings` драйвер БД (и не создавала цикл импортов).
 RESERVE_MATCH_MODES: tuple[str, ...] = ("ka", "bridge")
+
+# --- Окно 110 (Э1-Б): формула чистоты `mass_fine_g` ---
+# `Справочники.КлассификаторПроб.Содержание` (`numeric(6,2)`) хранит ПРОЦЕНТ напрямую — подтверждено
+# прямым замером BI 2026-09-23 (classificatoru с именем «585» соответствует Содержание=58.5, «925»→92.5,
+# «999»→99.9). Порог отнесения к основной пробе — контракт (docs/contracts/operator-sheets-v1.md):
+# номинал `> 500 ‰` ⇔ `Содержание > 50`. Верхняя граница — физический предел `≤ 1000 ‰` ⇔
+# `Содержание ≤ 100`; вне (0, 100] — мусорные записи классификатора (16 активных, 4 живые номенклатуры
+# на них ссылаются, замер 2026-09-23) — решение владельца (/speckit-clarify, 2026-09-23): тот же
+# fallback, без отдельной категории ошибки (specs/006-operator-sheets/research.md R1, R2).
+FINENESS_LOWER_BOUND = Decimal("50")
+FINENESS_UPPER_BOUND = Decimal("100")
+
+# Fallback по металлу СТРОКИ листа/капчура (металл строки — вывод из имени группы, FR-006.1 —
+# НЕ Справочники.Номенклатура.ОсновнойМеталл; см. research.md R3). Значения — контракт
+# docs/contracts/operator-sheets-v1.md: 58,5 % для золота, 92,5 % для серебра.
+FALLBACK_GOLD_FRACTION = Decimal("0.585")
+FALLBACK_SILVER_FRACTION = Decimal("0.925")

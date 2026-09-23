@@ -22,7 +22,7 @@ fallback), US3 (P2, публикация в слепок).
 
 **Purpose**: именованные константы, на которые опираются все истории — до того, как их начнут читать.
 
-- [ ] T001 Добавить константы `FINENESS_LOWER_BOUND` (`Decimal("50")`), `FINENESS_UPPER_BOUND`
+- [X] T001 Добавить константы `FINENESS_LOWER_BOUND` (`Decimal("50")`), `FINENESS_UPPER_BOUND`
   (`Decimal("100")`), `FALLBACK_GOLD_FRACTION` (`Decimal("0.585")`),
   `FALLBACK_SILVER_FRACTION` (`Decimal("0.925")`) в `src/config/resolved_params.py`, по образцу
   `CONTRACT_TYPE_WITH_TOLLER` — одна именованная копия с обоснованием числом в комментарии (research.md
@@ -40,37 +40,39 @@ fallback), US3 (P2, публикация в слепок).
 
 **⚠️ CRITICAL**: ни одна история не начинается, пока эта фаза не закрыта.
 
-- [ ] T002 [P] Расширить `src/extract/nomenclature.py`: батчевый `LEFT JOIN`
+- [X] T002 [P] Расширить `src/extract/nomenclature.py`: батчевый `LEFT JOIN`
   `Справочники.Номенклатура.ОсновнаяПроба → Справочники.КлассификаторПроб.Содержание` по набору
   `nomenclature_ref` прогона (образец — существующий `NOMENCLATURE_EXT_QUERY`; data-model.md §2).
   Фильтр `Справочники.КлассификаторПроб.ПометкаУдаления = 0x00` — обязателен (у `Справочники.Номенклатура`
   колонки `AdmDeleted` нет, фильтровать нечем, подтверждено `describe_table` 2026-09-23).
-- [ ] T003 [P] Создать `src/transform/fineness.py`: чистая функция `metal_from_group_name(group_name:
+- [X] T003 [P] Создать `src/transform/fineness.py`: чистая функция `metal_from_group_name(group_name:
   str) -> Literal["Золото","Серебро"]` — `"Серебро"`, если подстрока «Серебро» в имени группы, иначе
   `"Золото"` (research.md R3; data-model.md §4). Тотальная функция, без BI-вызовов, без исключений.
-- [ ] T004 [US зависимость: после T003] Добавить в `src/transform/fineness.py` функцию `fine_fraction
+- [X] T004 [US зависимость: после T003] Добавить в `src/transform/fineness.py` функцию `fine_fraction
   (soderzhanie: Decimal | None, metal: Literal["Золото","Серебро"]) -> FineResult` (`fraction: Decimal,
   is_fallback: bool`) по правилу data-model.md §3 (константы из T001). Чистая функция, без BI-вызовов —
   тестируется на синтетических значениях.
-- [ ] T005 Расширить `AggRow` (`src/transform/aggregate.py`) полем `qty_fine: Decimal`; расширить
+- [X] T005 Расширить `AggRow` (`src/transform/aggregate.py`) полем `qty_fine: Decimal`; расширить
   `aggregate()` — для каждой входной `TabRow` вычислять `qty_fine = qty × fine_fraction(проба этой
   номенклатуры из T002, metal_from_group_name(резолвленное имя группы этой строки)).fraction` и
   суммировать в аккумулятор **по существующему ключу группировки**, без изменения самого ключа
   (data-model.md §1, research.md R8). Зависит от T002, T003, T004.
-- [ ] T006 Добавить инвариант `qty_fine ≤ qty` как проверку сразу после сборки каждой `AggRow`
+- [X] T006 Добавить инвариант `qty_fine ≤ qty` как проверку сразу после сборки каждой `AggRow`
   (`src/transform/aggregate.py`) — нарушение MUST логироваться как дефект расчёта, не молча
   игнорироваться (data-model.md §1, принцип III «передать пригодно»). Зависит от T005.
-- [ ] T007 [P] Собрать `FinenessObservability` (счётчики `fallback_rows`, `fallback_mass_g`,
+- [X] T007 [P] Собрать `FinenessObservability` (счётчики `fallback_rows`, `fallback_mass_g`,
   `measured_rows`, `measured_mass_g`) как побочный результат прохода T005 — возвращается вызывающему
   коду, не печатается здесь (data-model.md §6). Зависит от T005.
 
 ### Тесты для Foundational (мутационное зондирование формулы — критерий приёмки ниже)
 
-- [ ] T008 [P] Unit-тесты `fine_fraction()`/`metal_from_group_name()` в `tests/unit/test_fineness.py`:
+- [X] T008 [P] Unit-тесты `fine_fraction()`/`metal_from_group_name()` в `tests/unit/test_fineness.py`:
   граница `Содержание = 50` (fallback, не измерено), `Содержание = 50.01` (измерено), `Содержание = 100`
   (измерено), `Содержание = 100.01` (fallback), `Содержание = 0`/`NULL` (fallback), металл по группе
   `"Серебро Акция"` → `Серебро`, `"Цепи"` → `Золото`.
-- [ ] T009 [P] Мутационные тесты формулы в `tests/integration/test_fineness_mutations.py`, единицы
+- [X] T009 [P] Мутационные тесты формулы в `tests/unit/test_fineness_mutations.py` (перенесено из
+  `tests/integration/` — формула чистая, BI не требуется, детерминированный тест уместнее в unit),
+  единицы
   регистрируются в `tests/support/mutations.py` (`LOGIC_COPIES`, образец — фича 005, не новый механизм).
   **Критерий приёмки — каждая из четырёх мутаций обязана дать `FAIL`, немутированный код — `PASS`,
   применение мутации подтверждено сверкой изменённого текста (FR-017):**
@@ -80,7 +82,7 @@ fallback), US3 (P2, публикация в слепок).
   4. `FALLBACK_GOLD_FRACTION`/`FALLBACK_SILVER_FRACTION` переставлены местами — `FAIL`.
   Копия формулы — **одна** (эталона для независимого пересчёта нет, FR-018) — симметрия неприменима,
   явно пометить в докстринге теста, не подразумевать.
-- [ ] T010 [P] Тест инварианта `qty_fine ≤ qty` в `tests/unit/test_aggregate_fine.py`: синтетический
+- [X] T010 [P] Тест инварианта `qty_fine ≤ qty` в `tests/unit/test_aggregate_fine.py`: синтетический
   `TabRow` с завышенной пробой (`Содержание = 150`) обязан уйти в fallback (T006/T004), не превысить
   `qty` — красный до T004/T005/T006, зелёный после.
 

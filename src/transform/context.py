@@ -19,7 +19,12 @@ from src.db.connection import fetch_all
 from src.db.cutoff import as_of_clause
 from src.extract.contractor_warehouse_attrs import KsAttr, extract_contractor_warehouse_attrs
 from src.extract.hierarchies import extract_contractor_channel_membership
-from src.extract.nomenclature import NomenclatureAttrs, extract_nomenclature_attrs
+from src.extract.nomenclature import (
+    NomenclatureAttrs,
+    NomenclatureFineness,
+    extract_nomenclature_attrs,
+    extract_nomenclature_fineness,
+)
 from src.extract.shish import ChannelFlags, build_channel_flags, extract_shish
 from src.models.tab_row import TabRow
 
@@ -78,6 +83,8 @@ class TransformContext:
     shish: dict[bytes, bytes]                     # склад → головной контрагент ШиШ
     nom_attrs: dict[bytes, NomenclatureAttrs]     # номенклатура → #Ном (для «Ручник»)
     warehouse_names: dict[bytes, str]             # склад-отправитель → наименование (для Биром)
+    #: Окно 110 (Э1-Б): проба номенклатуры (`Содержание`) — вход формулы `mass_fine_g`.
+    nom_fineness: dict[bytes, NomenclatureFineness] = field(default_factory=dict)
     analytic_group_names: dict[bytes, str] = field(default_factory=dict)  # для отчёта
     plan_vidplana_names: dict[bytes, str] = field(default_factory=dict)   # план → имя ВидПлана
     cw_names: dict[bytes, str] = field(default_factory=dict)              # КС1 → наименование (отчёт)
@@ -148,6 +155,7 @@ def load_context(
     nom_attrs = extract_nomenclature_attrs(conn, nom_refs)
     warehouse_names = _names(conn, "Справочники.Склады", sender_refs)
     analytic_group_names = _names(conn, "Справочники.АналитическиеГруппы", ag_refs)
+    nom_fineness = extract_nomenclature_fineness(conn, nom_refs)
 
     # ВидПлана-наименование и дата окончания отгрузки читаются РАЗНЫМИ запросами, хотя обе величины лежат
     # в `Документы.План`. Причина — разное отношение к отсечке, а не небрежность:
@@ -201,14 +209,14 @@ def load_context(
     )
 
     logger.info(
-        "Контекст: КС=%d, флагов=%d, ШиШ=%d, ном=%d, складов=%d, аналгрупп=%d, планов=%d",
+        "Контекст: КС=%d, флагов=%d, ШиШ=%d, ном=%d, складов=%d, аналгрупп=%d, планов=%d, проб=%d",
         len(ks_attr), len(channel_flags), len(shish), len(nom_attrs),
-        len(warehouse_names), len(analytic_group_names), len(plan_vidplana_names),
+        len(warehouse_names), len(analytic_group_names), len(plan_vidplana_names), len(nom_fineness),
     )
     return TransformContext(
         ks_attr=ks_attr, channel_flags=channel_flags, shish=shish, nom_attrs=nom_attrs,
         warehouse_names=warehouse_names, analytic_group_names=analytic_group_names,
         plan_vidplana_names=plan_vidplana_names, cw_names=cw_names,
         request_names=request_names, plan_names=plan_names,
-        plan_shipping_end=plan_shipping_end,
+        plan_shipping_end=plan_shipping_end, nom_fineness=nom_fineness,
     )
