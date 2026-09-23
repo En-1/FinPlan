@@ -82,6 +82,18 @@ def fine_mass(qty: Decimal, fraction: Decimal) -> Decimal:
     return (qty * fraction).quantize(_MASS_SCALE, rounding=ROUND_HALF_UP)
 
 
+def group_name_of(analytic_group_ref: bytes | None, ctx: "TransformContext") -> str:
+    """Резолв имени аналитической группы по ссылке — общая точка для `fineness.py`/`operator_sheets.py`
+
+    (найдено на `/speckit-review`: тот же паттерн `ref → имя` был продублирован в
+    `operator_sheets.py::_group_name` буквально — вынесено сюда, откуда оба места и так импортируют).
+    Нерезолвленная/отсутствующая ссылка — пустая строка (`metal_from_group_name("")` тотально даёт
+    `"Золото"`, не исключение).
+    """
+    ref = bytes(analytic_group_ref) if analytic_group_ref else None
+    return ctx.analytic_group_names.get(ref, "") if ref else ""
+
+
 def resolve_row_fine_result(r: "TabRow", ctx: "TransformContext") -> FineResult:
     """Доля чистоты одной строки `#таб` — единственное место, где металл/проба строки резолвятся.
 
@@ -90,9 +102,7 @@ def resolve_row_fine_result(r: "TabRow", ctx: "TransformContext") -> FineResult:
     (принцип X: копия — одна, симметрия неприменима без независимого пересчёта, но и дублирования тоже
     нет).
     """
-    group_ref = bytes(r.analytic_group_ref) if r.analytic_group_ref else None
-    group_name = ctx.analytic_group_names.get(group_ref, "") if group_ref else ""
-    metal = metal_from_group_name(group_name)
+    metal = metal_from_group_name(group_name_of(r.analytic_group_ref, ctx))
 
     nom_ref = bytes(r.nomenclature_ref) if r.nomenclature_ref else None
     fineness = ctx.nom_fineness.get(nom_ref) if nom_ref else None

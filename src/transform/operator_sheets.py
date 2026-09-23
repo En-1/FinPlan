@@ -18,7 +18,7 @@ from decimal import Decimal
 from src.transform.aggregate import AggRow
 from src.transform.channel import CH_EXHIBITION, CH_OSP
 from src.transform.context import TransformContext
-from src.transform.fineness import Metal, metal_from_group_name
+from src.transform.fineness import Metal, group_name_of, metal_from_group_name
 
 logger = logging.getLogger("finplan")
 
@@ -69,8 +69,9 @@ def is_warehouse_excluded(warehouse_name: str | None) -> bool:
 
 
 def _group_name(agg: AggRow, ctx: TransformContext) -> str:
-    ref = bytes(agg.analytic_group_ref) if agg.analytic_group_ref else None
-    return ctx.analytic_group_names.get(ref, "") if ref else ""
+    """Тонкая обёртка над общей `fineness.group_name_of` (найдено на `/speckit-review`: тот же паттерн
+    `ref → имя` был продублирован здесь и в `fineness.py::resolve_row_fine_result` буквально)."""
+    return group_name_of(agg.analytic_group_ref, ctx)
 
 
 def _population(agg_rows: list[AggRow], ctx: TransformContext, reporting_month: date) -> list[AggRow]:

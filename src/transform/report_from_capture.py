@@ -77,6 +77,10 @@ def to_summary_rows(rows: list[CaptureRow], grain: Grain) -> list[CaptureRow]:
             use_flag=row.use_flag,
             qty_pcs=row.qty_pcs,
             mass_g=row.mass_g,
+            # Окно 110 (Э1-Б, найдено на /speckit-review): mass_fine_g — ОБЩЕЕ поле (десятое,
+            # publisher._SHARED_COLUMN_COUNT), не detail-only измерение — свёртка обязана его
+            # переносить/суммировать, а не молча оставлять на дефолте Decimal(0).
+            mass_fine_g=row.mass_fine_g,
         )
         key = plain.summary_key
         existing = acc.get(key)
@@ -87,6 +91,7 @@ def to_summary_rows(rows: list[CaptureRow], grain: Grain) -> list[CaptureRow]:
                 existing,
                 qty_pcs=existing.qty_pcs + plain.qty_pcs,
                 mass_g=existing.mass_g + plain.mass_g,
+                mass_fine_g=existing.mass_fine_g + plain.mass_fine_g,
             )
         )
     return list(acc.values())

@@ -358,6 +358,7 @@ def build_report_cmd(
     Артефакты публикуются ТОЛЬКО если все проверки пройдены (принцип V).
     """
     from src.config.settings import load_report_output_dir
+    from src.excel.operator_sheets_writer import write_operator_sheet_xlsx
     from src.excel.writer import write_report_xlsx
     from src.reconcile.balance_terms import (
         fetch_balance_terms,
@@ -383,7 +384,6 @@ def build_report_cmd(
     from src.transform.operator_sheets import build_operator_sheet_rows
     from src.transform.report import build_report as build_report_rows
     from src.transform.sources import build_tab
-    from src.excel.operator_sheets_writer import write_operator_sheet_xlsx
 
     configure_logging()
     period = PeriodParams(
