@@ -22,7 +22,8 @@ fallback), US3 (P2, публикация в слепок).
 
 **Purpose**: именованные константы, на которые опираются все истории — до того, как их начнут читать.
 
-- [X] T001 Добавить константы `FINENESS_LOWER_BOUND` (`Decimal("50")`), `FINENESS_UPPER_BOUND`
+- [X] T001 Добавить константы `FINENESS_LOWER_BOUND` (`Decimal("50")` — **значение на момент окна
+  110; понижено до `Decimal("0")` окном 113, `research.md` R11**), `FINENESS_UPPER_BOUND`
   (`Decimal("100")`), `FALLBACK_GOLD_FRACTION` (`Decimal("0.585")`),
   `FALLBACK_SILVER_FRACTION` (`Decimal("0.925")`) в `src/config/resolved_params.py`, по образцу
   `CONTRACT_TYPE_WITH_TOLLER` — одна именованная копия с обоснованием числом в комментарии (research.md

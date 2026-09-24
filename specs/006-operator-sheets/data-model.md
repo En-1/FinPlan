@@ -70,7 +70,7 @@ else:
 
 | Имя | Значение | Смысл |
 |---|---|---|
-| `FINENESS_LOWER_BOUND` | `Decimal("50")` | нижняя граница (строго `>`), проба `500 ‰` |
+| `FINENESS_LOWER_BOUND` | `Decimal("0")` (было `50` до окна 113 — `research.md` R11, `docs/handoff/113-freeze.md`) | нижняя граница (строго `>`), «пробы нет» (`0`/`NULL`) |
 | `FINENESS_UPPER_BOUND` | `Decimal("100")` | верхняя граница (нестрого `≤`), проба `1000 ‰` |
 | `FALLBACK_GOLD_FRACTION` | `Decimal("0.585")` | 58,5 % — fallback для `Золото` |
 | `FALLBACK_SILVER_FRACTION` | `Decimal("0.925")` | 92,5 % — fallback для `Серебро` |
