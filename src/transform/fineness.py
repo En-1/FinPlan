@@ -60,8 +60,15 @@ def fine_fraction(soderzhanie: Decimal | None, metal: Metal) -> FineResult:
 
     `Содержание` уже хранит процент напрямую (замер BI 2026-09-23, research.md R1) — доля = `/100`,
     без дополнительного перевода в промилле. Основная проба — строго `FINENESS_LOWER_BOUND <
-    Содержание <= FINENESS_UPPER_BOUND`; вне диапазона (`0`, `NULL`, `<= 50`, `> 100`) — fallback по
-    металлу СТРОКИ (не номенклатуры, см. `metal_from_group_name`).
+    Содержание <= FINENESS_UPPER_BOUND`; вне диапазона (`0`, `NULL`, `> 100`) — fallback по металлу
+    СТРОКИ (не номенклатуры, см. `metal_from_group_name`).
+
+    Нижняя граница (`FINENESS_LOWER_BOUND`) с окна 113 — `0`, не `50`: любая измеренная ПОЛОЖИТЕЛЬНАЯ
+    проба (375, 417, 585, 925 ‰ — что угодно из живого классификатора) считается основной, а не только
+    проба `> 500 ‰`. Прежний порог `> 50` (research.md R1/R2) отправлял ЛЕГИТИМНЫЕ низкие пробы
+    (375 ‰ и ниже — реальная, не мусорная, запись классификатора) в fallback золота (58,5 %), завышая
+    их чистоту вместо использования настоящей более низкой измеренной пробы — подтверждено первым
+    внешним эталоном чистоты (research.md R11, docs/contracts/operator-sheets-fineness-reference-2026-09-24.xlsx).
     """
     if soderzhanie is not None and FINENESS_LOWER_BOUND < soderzhanie <= FINENESS_UPPER_BOUND:
         return FineResult(fraction=soderzhanie / _ONE_HUNDRED, is_fallback=False)
