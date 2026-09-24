@@ -547,7 +547,7 @@ def build_report_cmd(
 
     # Окно 110 (Э1-Б): лист-источник + mass_fine_g — из ТОГО ЖЕ `agg`/`ctx`/`tab` этого прогона
     # (принцип IX: тот же as_of, не отдельный запрос). Отчёт этапа 2 (выше) не трогается — FR-014.
-    operator_sheet_rows = build_operator_sheet_rows(agg, ctx, reporting_month=period.date1)
+    operator_sheet_rows = build_operator_sheet_rows(agg, ctx, reporting_month=period.date3)
     operator_sheet_path = write_operator_sheet_xlsx(operator_sheet_rows, out_dir, run_metadata.run_id)
     fineness_obs = compute_fineness_observability(tab, ctx)
 
