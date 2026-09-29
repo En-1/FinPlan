@@ -23,11 +23,13 @@ default:
   tags:
     - int_service
 
-# Guard: host-мутирующие job'ы (run_batch/observe) идут ТОЛЬКО в upstream-проекте (namespace орг-группы).
-# На личных форках (personal namespace) — пропускаются: форк не запускает прогон на общем раннере/проде.
-# TODO: подставить namespace орг-группы upstream (gitlab.karatov.co/<group>).
+# Guard: host-мутирующие job'ы (run_batch/observe/watchdog) идут ТОЛЬКО в upstream-проекте.
+# Fail-safe по умолчанию: job включается, лишь когда в проекте задана переменная
+# FINPLAN_UPSTREAM_NAMESPACE (обычная, не секрет) и она равна namespace проекта. В форке переменной нет —
+# job выключен; ничего подставлять в файл не нужно (раньше тут стоял плейсхолдер, из-за которого правило
+# было истинно ВЕЗДЕ и job'ы не шли даже в upstream). Проверка правила — tests/unit/test_ci_config.py.
 .fork_guard: &fork_guard
-  if: '$CI_PROJECT_NAMESPACE != "CHANGE_ME_UPSTREAM_NAMESPACE"'
+  if: '$FINPLAN_UPSTREAM_NAMESPACE == null || $FINPLAN_UPSTREAM_NAMESPACE == "" || $CI_PROJECT_NAMESPACE != $FINPLAN_UPSTREAM_NAMESPACE'
   when: never
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -77,37 +79,59 @@ greenfield:
 # ─────────────────────────────────────────────────────────────────────────────
 run_batch:
   stage: run_batch
+  # Не более одного прогона за раз: выборки из 1С идут минутами, второй пайплайн ждёт очереди.
+  resource_group: finplan_capture
+  timeout: 3h
   needs:
     - job: test
       optional: true
   rules:
     - *fork_guard
-    # По расписанию (Settings -> CI/CD -> Schedules), ветка main:
+    # Сторожевое расписание (SCHEDULE_KIND=watchdog) выгрузку не запускает.
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_KIND == "watchdog"'
+      when: never
+    # Расписание выгрузки (07:30, SCHEDULE_KIND=capture), ветка main:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == "main"'
       when: on_success
     # Ручной запуск из main:
     - if: '$CI_COMMIT_BRANCH == "main"'
       when: manual
     - when: never
+  # 30 — версия принята, но момент закрытия батча вышел за наблюдаемое окно: жёлтый, а не красный.
+  allow_failure:
+    exit_codes: 30
+  cache:
+    key: finplan-sync-journal
+    paths:
+      - out/sync-journal.jsonl
   script:
-    - |
-      # Fail-fast по обязательным кредам до прогона.
-      for v in MSSQL_HOST MSSQL_USER MSSQL_PASSWORD MSSQL_DATABASE; do
-        eval "val=\$$v"
-        if [ -z "$val" ]; then echo "$v не задан. Settings -> CI/CD -> Variables (Protected/Masked)." >&2; exit 1; fi
-      done
-      # TODO(/speckit-plan этап 1): реальный прогон выгрузки/трансформации/записи.
-      if [ -x scripts/ci/run-batch.sh ]; then
-        scripts/ci/run-batch.sh
-      else
-        echo "run_batch не подключён: создайте scripts/ci/run-batch.sh (1С -> Excel -> mcp-БД) на /speckit-plan." >&2
-        exit 1
-      fi
+    - bash scripts/ci/run-batch.sh
   artifacts:
     when: always
     paths:
-      - output/
+      - out/
     expire_in: 30 days
+
+# ─────────────────────────────────────────────────────────────────────────────
+# watchdog: сторож. Отдельное расписание (SCHEDULE_KIND=watchdog) ПОСЛЕ дедлайна выгрузки (07:30 + 2 ч
+# ожидания -> ставить на 12:00). Красный (код 31), если расписание не ходило, нет свежего принятого
+# захвата, встала загрузка BI (проба живости) или просрочка доезда сверх порога (проба своевременности).
+# ─────────────────────────────────────────────────────────────────────────────
+watchdog:
+  stage: observe
+  needs: []
+  cache:
+    key: finplan-sync-journal
+    paths:
+      - out/sync-journal.jsonl
+    policy: pull
+  rules:
+    - *fork_guard
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_KIND == "watchdog" && $CI_COMMIT_BRANCH == "main"'
+      when: always
+    - when: never
+  script:
+    - bash scripts/ci/watchdog.sh
 
 # ─────────────────────────────────────────────────────────────────────────────
 # observe: пост-прогонная сверка (число строк/контрольные суммы; для этапов 6–8 — vs golden-master).
@@ -119,6 +143,8 @@ observe:
       optional: true
   rules:
     - *fork_guard
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_KIND == "watchdog"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == "main"'
       when: on_success
     - when: never
