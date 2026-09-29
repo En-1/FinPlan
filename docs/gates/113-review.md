@@ -52,7 +52,7 @@ suite: `tests/unit/test_fineness.py` + `test_fineness_mutations.py` → `26 pass
 
 ## Правки после `PASS`
 
-Пусто.
+- 2026-09-29 (окно 114, сведение SHA `22c0280`→`ba3caaa` для кода 113): `git show ba3caaa -- src/ tests/` — одна строка комментария в `src/config/resolved_params.py:146` (`0,4691…0,5449` → `0,4689…0,5448`), поведение не затронуто; самотест `test_fineness.py` + `test_fineness_mutations.py` на `ba3caaa` — `26 passed`, как у ревьюера. `bc8eda3` окна 112 в предмет этого гейта не входит (свой `PASS`, `112-verify.md`).
 
 ## Критерии приёмки из спеки
 
