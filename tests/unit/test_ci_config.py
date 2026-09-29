@@ -109,6 +109,20 @@ def test_run_batch_cannot_overlap_and_moment_signal_is_not_red() -> None:
 def test_watchdog_is_blocking_red_and_shares_the_journal_cache() -> None:
     assert "allow_failure" not in CI["watchdog"]
     assert CI["watchdog"]["cache"]["key"] == CI["run_batch"]["cache"]["key"]
+    # без when: always кэш не сохраняется у job с кодом 30/17 — именно там журнал и нужен (ревью 109, M1)
+    assert CI["run_batch"]["cache"]["when"] == "always"
+
+
+def test_run_batch_timeout_covers_arrival_probe_and_capture() -> None:
+    assert CI["run_batch"]["timeout"] == "4h"  # 120 мин ожидания + 45 мин пробы + сборка + запас
+
+
+def test_schedule_without_kind_runs_nothing() -> None:
+    up = {"CI_PROJECT_NAMESPACE": "org", "FINPLAN_UPSTREAM_NAMESPACE": "org"}
+    bare = {"CI_PIPELINE_SOURCE": "schedule", "CI_COMMIT_BRANCH": "main"}
+    assert not job_runs("watchdog", {**up, **bare})
+    scheduled = [r for r in CI["run_batch"]["rules"] if "schedule" in r.get("if", "") and r.get("when") != "never"]
+    assert scheduled and all('$SCHEDULE_KIND == "capture"' in r["if"] for r in scheduled)
 
 
 def test_run_batch_script_fails_before_the_run_on_empty_credentials(tmp_path) -> None:
@@ -124,3 +138,4 @@ def test_run_batch_script_fails_before_the_run_on_empty_credentials(tmp_path) ->
     )
     assert proc.returncode == 1
     assert "MSSQL_HOST" in proc.stderr and "CAPTURE_DATE1" in proc.stderr
+    assert "FINPLAN_REGISTER_HOST" in proc.stderr  # читается после ожидания батча — падать надо до него

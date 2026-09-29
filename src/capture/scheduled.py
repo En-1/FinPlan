@@ -39,7 +39,7 @@ from datetime import datetime, time as dtime
 from pathlib import Path
 from typing import Any
 
-from src.capture.model import CheckResult, CheckStatus, ReadinessVerdict
+from src.capture.model import CheckResult, ReadinessVerdict
 from src.capture.readiness import Probe, propagation_lag_report, propagation_result, take_probe, timeliness_result
 from src.config.source_registry import non_rollbackable_tables
 
@@ -68,10 +68,6 @@ DEFAULT_WINDOW_TO = dtime(9, 15)
 #: сторож (`watchdog`) увидит отсутствие свежей успешной записи.
 DEFAULT_ARRIVAL_DEADLINE_MINUTES = 120.0
 DEFAULT_ARRIVAL_INTERVAL_SECONDS = 60.0
-
-#: Возраст последней записи журнала, после которого расписание считается остановившимся. Сутки — период
-#: расписания, плюс 6 часов на дрейф старта и на ожидание батча до дедлайна.
-DEFAULT_WATCHDOG_MAX_AGE_HOURS = 30.0
 
 
 # ── окно момента и сигнал ────────────────────────────────────────────────────────────────────────
@@ -108,6 +104,8 @@ def load_sync_window() -> SyncWindow:
 
 def classify_moment(moment: datetime, window: SyncWindow) -> Deviation:
     """Сравнить время суток момента закрытия батча с наблюдаемым окном."""
+    # Секунды округляются вверх: 08:31:41 → 08:32. Погрешность до минуты на границе окна осознанно
+    # игнорируется — окно задано с запасом ~15 мин и точности до секунды не обещает.
     minutes = moment.hour * 60 + moment.minute + (1 if moment.second else 0)
     lo = window.start.hour * 60 + window.start.minute
     hi = window.end.hour * 60 + window.end.minute
@@ -235,13 +233,16 @@ def build_record(
         }
     if meta is not None:
         stability = meta.readiness.stability.facts
-        deviation = classify_moment(meta.as_of, window)
+        # `as_of` — момент закрытия батча ТОЛЬКО при правиле `max_non_rollbackable` (по агрегатам). При
+        # другом источнике момента (`latest` и т.п.) он таковым не является: сигнал к нему не применяется.
+        by_batch = meta.as_of_source == "max_non_rollbackable"
+        deviation = classify_moment(meta.as_of, window) if by_batch else Deviation("not_applicable", 0)
         record.update(
             capture_id=meta.capture_id,
             grain=meta.grain,
             as_of=meta.as_of.isoformat(),
             as_of_source=meta.as_of_source,
-            batch_closed_at=meta.as_of.isoformat(),
+            batch_closed_at=meta.as_of.isoformat() if by_batch else None,
             measured_by={
                 "arrival": "MAX(AdmInserted) не-откатываемых агрегатов >= начало серверных суток",
                 "stability": {
@@ -272,46 +273,42 @@ def evaluate_watchdog(
     records: list[dict[str, Any]],
     now: datetime,
     *,
-    max_age_hours: float,
     liveness: CheckResult,
     lag: dict[str, Any],
 ) -> WatchdogVerdict:
     """Свести «расписание ходит» (журнал) и две пробы окна 106 в один вердикт.
 
-    * **расписание ходит** — возраст последней записи журнала против `max_age_hours`; пустой журнал —
-      красный, а не «пока нет данных» (тихий зелёный у сторожа хуже красного).
+    * **расписание ходит** — есть запись журнала за сегодняшнюю дату сервера; пустой журнал — красный, а не
+      «пока нет данных» (тихий зелёный у сторожа хуже красного).
     * **живость** (`propagation_check`) — загрузчик BI пишет вообще; блокирующая проба окна 106.
     * **своевременность** (`propagation_timeliness` → `propagation_lag_report`) — сверх порога просрочки
       нет; раскрывающая проба окна 106. Здесь она красит сторож, но захват не останавливает.
-    * **свежий успех** — последняя запись со статусом `ok`/`moment_signal` не старше `max_age_hours`.
+    * **свежий успех** — за сегодня есть запись `ok`/`moment_signal`.
     """
     checks: list[CheckResult] = []
-    if not records:
-        checks.append(CheckResult("schedule_alive", "failed", "журнал пуст: расписание не ходило или журнал потерян"))
-    else:
-        last = datetime.fromisoformat(records[-1]["recorded_at"])
-        age_h = (now - last).total_seconds() / 3600
-        status: CheckStatus = "passed" if age_h <= max_age_hours else "failed"
-        checks.append(
-            CheckResult(
-                "schedule_alive", status,
-                f"последняя запись {last.isoformat()}, возраст {age_h:.1f} ч (допуск {max_age_hours:g} ч)",
-                facts={"age_hours": round(age_h, 2)},
-            )
+    today = now.date().isoformat()
+    todays = [r for r in records if r.get("run_date") == today]
+    last_txt = records[-1]["recorded_at"] if records else "нет записей"
+    # Сверяем ДАТУ, а не возраст в часах: сторож идёт в 12:00, вчерашний прогон к этому часу старше
+    # 26 ч, и допуск «30 ч» пропускал бы пропущенный день (ревью 109, круг 1, S1). Пустой журнал —
+    # красный, а не «пока нет данных».
+    checks.append(
+        CheckResult(
+            "schedule_alive", "passed" if todays else "failed",
+            f"записей за {today}: {len(todays)}; последняя запись журнала: {last_txt}"
+            + ("" if records else " — журнал пуст: расписание не ходило или журнал потерян"),
+            facts={"records_today": len(todays)},
         )
-        good = [r for r in records if r.get("status") in ("ok", "moment_signal")]
-        if good:
-            good_at = datetime.fromisoformat(good[-1]["recorded_at"])
-            good_h = (now - good_at).total_seconds() / 3600
-            checks.append(
-                CheckResult(
-                    "fresh_success", "passed" if good_h <= max_age_hours else "failed",
-                    f"последний принятый захват {good_at.isoformat()}, возраст {good_h:.1f} ч",
-                    facts={"age_hours": round(good_h, 2)},
-                )
-            )
-        else:
-            checks.append(CheckResult("fresh_success", "failed", "в журнале нет ни одного принятого захвата"))
+    )
+    good = [r for r in todays if r.get("status") in ("ok", "moment_signal")]
+    checks.append(
+        CheckResult(
+            "fresh_success", "passed" if good else "failed",
+            f"принятых захватов за {today}: {len(good)}"
+            + ("" if good else " (нет ни одного: не пришёл батч, отказ захвата или расписание не ходило)"),
+            facts={"accepted_today": len(good)},
+        )
+    )
     checks.append(liveness)
     over = lag.get("over_limit") or []
     checks.append(
@@ -387,6 +384,8 @@ def run(env: dict[str, str] | None = None) -> int:
         append_record(journal, build_record(recorded_at=now, status="not_arrived", arrival=arrival, window=window))
         return EXIT_NOT_ARRIVED
 
+    store = LocalCaptureStore(load_capture_dir())
+    before = store.latest(grain)  # type: ignore[arg-type]
     rc = subprocess.run(argv, check=False).returncode  # noqa: S603 — argv собран из своих констант и env
     if rc != 0:
         append_record(
@@ -395,13 +394,22 @@ def run(env: dict[str, str] | None = None) -> int:
         )
         return rc
 
-    meta = LocalCaptureStore(load_capture_dir()).latest(grain)  # type: ignore[arg-type]
+    meta = store.latest(grain)  # type: ignore[arg-type]
     if meta is None:
-        raise SystemExit("захват принят, но в локальном каталоге нет версии — журнал не может быть записан")
+        append_record(
+            journal,
+            build_record(recorded_at=now, status="capture_failed", arrival=arrival, window=window, capture_exit_code=1),
+        )
+        print("захват принят, но в каталоге нет версии — журнал без момента", file=sys.stderr)
+        return 1
+    version_is_new = before is None or (before.capture_id, before.as_of) != (meta.capture_id, meta.as_of)
     record = build_record(
         recorded_at=now, status="ok", arrival=arrival, window=window, meta=meta, capture_exit_code=0
     )
-    if record["deviation"]["status"] != "within":
+    # Идемпотентный повтор (`UNIQUE(as_of, grain)`) возвращает уже существующую версию: журнал берёт
+    # «последнюю в каталоге», поэтому честно помечаем, создал ли её ЭТОТ прогон.
+    record["version_is_new"] = version_is_new
+    if record["deviation"]["status"] not in ("within", "not_applicable"):
         record["status"] = "moment_signal"
     append_record(journal, record)
     if record["status"] == "moment_signal":
@@ -417,7 +425,6 @@ def run(env: dict[str, str] | None = None) -> int:
 
 
 def watchdog(env: dict[str, str] | None = None) -> int:
-    from src.capture.store import LocalCaptureStore  # noqa: PLC0415,F401
     from src.config.settings import load_mssql_settings, load_retry_settings  # noqa: PLC0415
     from src.db.connection import get_connection  # noqa: PLC0415
     from src.db.freshness import server_now  # noqa: PLC0415
@@ -434,7 +441,6 @@ def watchdog(env: dict[str, str] | None = None) -> int:
         liveness, lag = probe_bi_for_watchdog(conn, as_of)
     verdict = evaluate_watchdog(
         records, now,
-        max_age_hours=float(env.get("WATCHDOG_MAX_AGE_HOURS", DEFAULT_WATCHDOG_MAX_AGE_HOURS)),
         liveness=liveness, lag=lag,
     )
     for c in verdict.checks:

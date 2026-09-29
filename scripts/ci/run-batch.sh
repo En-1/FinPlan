@@ -8,10 +8,19 @@ cd "$(dirname "$0")/../.."
 
 # Fail-fast: без кредов и периодов падаем ДО ожидания, а не через два часа.
 missing=""
-for v in MSSQL_HOST MSSQL_USER MSSQL_PASSWORD CAPTURE_DATE1 CAPTURE_DATE2 CAPTURE_DATE3 \
+for v in MSSQL_HOST MSSQL_USER MSSQL_PASSWORD FINPLAN_REGISTER_HOST FINPLAN_REGISTER_USER FINPLAN_REGISTER_PASSWORD CAPTURE_DATE1 CAPTURE_DATE2 CAPTURE_DATE3 \
          CAPTURE_SHIPPING_END1 CAPTURE_SHIPPING_END2; do
   if [ -z "${!v:-}" ]; then missing="$missing $v"; fi
 done
+# Публикация в сервис fin-plan (CAPTURE_PUBLISH=1); без неё слепок остаётся локально в out/captures.
+if [ "${CAPTURE_PUBLISH:-0}" = "1" ]; then
+  if [ -z "${FINPLAN_SERVICE_URL:-}" ]; then missing="$missing FINPLAN_SERVICE_URL"; fi
+  if [ -z "${FINPLAN_SERVICE_TOKEN:-}" ]; then
+    for v in FINPLAN_SERVICE_USER FINPLAN_SERVICE_PASSWORD; do
+      if [ -z "${!v:-}" ]; then missing="$missing $v"; fi
+    done
+  fi
+fi
 if [ -n "$missing" ]; then
   echo "Не заданы переменные:$missing. Settings -> CI/CD -> Variables (MSSQL_* Protected/Masked)." >&2
   exit 1

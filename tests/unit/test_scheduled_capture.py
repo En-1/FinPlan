@@ -184,11 +184,12 @@ OK_LAG = {"limit_hours": 24.0, "over_limit": [], "pairs_checked": 4}
 
 
 def _records(last: datetime) -> list[dict]:
-    return [{"recorded_at": last.isoformat(), "status": "ok", "as_of": last.isoformat()}]
+    return [{"recorded_at": last.isoformat(), "run_date": last.date().isoformat(), "status": "ok",
+             "as_of": last.isoformat()}]
 
 
 def test_watchdog_green_when_schedule_ran_recently() -> None:
-    v = s.evaluate_watchdog(_records(D.replace(hour=8, minute=35)), D.replace(hour=12), max_age_hours=30,
+    v = s.evaluate_watchdog(_records(D.replace(hour=8, minute=35)), D.replace(hour=12),
                             liveness=OK_LIVE, lag=OK_LAG)
     assert not v.red
 
@@ -196,24 +197,50 @@ def test_watchdog_green_when_schedule_ran_recently() -> None:
 def test_watchdog_turns_red_when_schedule_did_not_run_for_n_hours() -> None:
     # подмена «расписание не ходило 48 часов»: журнал тот же, «сейчас» уехало вперёд
     v = s.evaluate_watchdog(_records(D.replace(hour=8, minute=35)), D.replace(day=1, month=10, hour=8),
-                            max_age_hours=30, liveness=OK_LIVE, lag=OK_LAG)
+                            liveness=OK_LIVE, lag=OK_LAG)
     assert v.red
     assert {c.name for c in v.checks if c.status == "failed"} == {"schedule_alive", "fresh_success"}
 
 
 def test_watchdog_red_on_empty_journal_not_silent_green() -> None:
-    assert s.evaluate_watchdog([], D, max_age_hours=30, liveness=OK_LIVE, lag=OK_LAG).red
+    assert s.evaluate_watchdog([], D, liveness=OK_LIVE, lag=OK_LAG).red
 
 
 def test_watchdog_red_on_dead_liveness_and_on_overdue_lag() -> None:
     recs = _records(D.replace(hour=8, minute=35))
     dead = CheckResult("propagation", "failed", "0 из 20")
-    assert s.evaluate_watchdog(recs, D.replace(hour=12), max_age_hours=30, liveness=dead, lag=OK_LAG).red
+    assert s.evaluate_watchdog(recs, D.replace(hour=12), liveness=dead, lag=OK_LAG).red
     lag = {"limit_hours": 24.0, "over_limit": [{"document": "X"}], "pairs_checked": 4}
-    assert s.evaluate_watchdog(recs, D.replace(hour=12), max_age_hours=30, liveness=OK_LIVE, lag=lag).red
+    assert s.evaluate_watchdog(recs, D.replace(hour=12), liveness=OK_LIVE, lag=lag).red
 
 
 def test_watchdog_red_when_only_failures_recorded_recently() -> None:
-    recs = [{"recorded_at": D.replace(hour=9).isoformat(), "status": "not_arrived"}]
-    v = s.evaluate_watchdog(recs, D.replace(hour=12), max_age_hours=30, liveness=OK_LIVE, lag=OK_LAG)
+    recs = [{"recorded_at": D.replace(hour=9).isoformat(), "run_date": D.date().isoformat(), "status": "not_arrived"}]
+    v = s.evaluate_watchdog(recs, D.replace(hour=12), liveness=OK_LIVE, lag=OK_LAG)
     assert v.red and [c.name for c in v.checks if c.status == "failed"] == ["fresh_success"]
+
+
+def test_watchdog_red_at_noon_when_only_yesterday_ran() -> None:
+    # вчерашний прогон в 08:35 к 12:00 сегодня старше 27 ч: допуск «в часах» это пропускал (ревью 109, S1)
+    yesterday = _records(datetime(2026, 9, 28, 8, 35))
+    v = s.evaluate_watchdog(yesterday, D.replace(hour=12), liveness=OK_LIVE, lag=OK_LAG)
+    assert v.red and {c.name for c in v.checks if c.status == "failed"} == {"schedule_alive", "fresh_success"}
+
+
+def test_non_batch_as_of_source_does_not_signal() -> None:
+    meta = _meta(D.replace(hour=23, minute=0))
+    meta.as_of_source = "latest"
+    rec = s.build_record(recorded_at=D, status="ok", arrival=_arrival(), window=WINDOW, meta=meta)
+    assert rec["batch_closed_at"] is None and rec["deviation"]["status"] == "not_applicable"
+
+
+def test_capture_argv_flags_exist_in_real_cli() -> None:
+    from click.testing import CliRunner
+
+    from src.cli import cli
+
+    env = {"CAPTURE_DATE1": "a", "CAPTURE_DATE2": "b", "CAPTURE_DATE3": "c",
+           "CAPTURE_SHIPPING_END1": "d", "CAPTURE_SHIPPING_END2": "e", "CAPTURE_PUBLISH": "1"}
+    flags = {x for x in s.capture_argv(env) if x.startswith("--")}
+    help_text = CliRunner().invoke(cli, ["capture", "--help"]).output
+    assert flags and all(f in help_text for f in flags)

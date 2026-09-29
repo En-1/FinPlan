@@ -81,7 +81,8 @@ run_batch:
   stage: run_batch
   # Не более одного прогона за раз: выборки из 1С идут минутами, второй пайплайн ждёт очереди.
   resource_group: finplan_capture
-  timeout: 3h
+  # Ожидание прихода (120 мин) + проба стабильности (45 мин) + сборка захвата и публикация + запас.
+  timeout: 4h
   needs:
     - job: test
       optional: true
@@ -90,8 +91,9 @@ run_batch:
     # Сторожевое расписание (SCHEDULE_KIND=watchdog) выгрузку не запускает.
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_KIND == "watchdog"'
       when: never
-    # Расписание выгрузки (07:30, SCHEDULE_KIND=capture), ветка main:
-    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == "main"'
+    # Расписание выгрузки (07:30, SCHEDULE_KIND=capture), ветка main. Без SCHEDULE_KIND расписание
+    # ничего не запускает (виден пустой пайплайн), а не молча запускает не то:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_KIND == "capture" && $CI_COMMIT_BRANCH == "main"'
       when: on_success
     # Ручной запуск из main:
     - if: '$CI_COMMIT_BRANCH == "main"'
@@ -100,8 +102,10 @@ run_batch:
   # 30 — версия принята, но момент закрытия батча вышел за наблюдаемое окно: жёлтый, а не красный.
   allow_failure:
     exit_codes: 30
+  # when: always — иначе кэш не сохраняется у job с кодом 30/17/иным ненулевым, а журнал нужен именно там.
   cache:
     key: finplan-sync-journal
+    when: always
     paths:
       - out/sync-journal.jsonl
   script:
