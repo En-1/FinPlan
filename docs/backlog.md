@@ -1222,3 +1222,18 @@
   поведение было и раньше. Ревью 109, N6.
 - **Не покрыты тестами** `main()`, `watchdog()`, `probe_bi_for_watchdog` (сигнатуры сверены чтением с
   `freshness`/`readiness`); интеграционной пробы на живой BI нет. Ревью 109, N8.
+
+## Из окна 109, круг 2 ревью (PASS) — остаток одной пачкой
+
+- **should_fix (поведение CI): расписание без `SCHEDULE_KIND` на `main` проваливается в правило `when: manual`** —
+  `run_batch` появится ручной блокирующей кнопкой, а не «пустым пайплайном», как сказано в комментарии
+  `.gitlab-ci.yml:94-101`. Фикс: перед ручным правилом `- if: '$CI_PIPELINE_SOURCE == "schedule"'` → `when: never`;
+  в `test_schedule_without_kind_runs_nothing` — `assert not job_runs("run_batch", …)`.
+- **should_fix (тесты):** не покрыты ветки `run()` — `meta is None` (rc 1, `capture_failed`), `version_is_new`,
+  `not_applicable` не даёт код 30 (через `_patch_run`).
+- **should_fix:** в ветке `meta is None` `capture_exit_code=1`, хотя `finplan capture` вернул 0 — писать реальный `rc`
+  и поле причины.
+- **should_fix:** `Deviation.signal` для `not_applicable` возвращает True — `status in ("early","late")`.
+- **nit:** `before = store.latest(grain)` читает до захвата (битая meta уронит процесс до журнала; в CI каталог не
+  кэшируется, `version_is_new` там всегда True); `records[-1]["recorded_at"]` → `.get`; длинная строка списка
+  переменных в `run-batch.sh:11`.

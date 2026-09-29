@@ -35,8 +35,8 @@
   `SYNC_WINDOW_FROM/TO`, когда журнал накопит данные.
 - **Момент закрытия батча в журнале = `as_of` версии** (правило — `as_of_source`); чем измерено — приход
   (`arrival`) и проба стабильности (`measured_by.stability`: число проб, первая/последняя).
-- **Сторож красный при:** пустом журнале (не тихий зелёный), последней записи старше 30 ч, отсутствии принятого
-  захвата свежее 30 ч, `propagation_check` (живость, `checked>0 и arrived==0`), `over_limit` сигнала
+- **Сторож красный при:** пустом журнале (не тихий зелёный), отсутствии записи за сегодняшнюю дату сервера, отсутствии
+  принятого захвата за сегодня (сверяется дата, а не возраст в часах: в 12:00 вчерашний прогон старше 26 ч), `propagation_check` (живость, `checked>0 и arrived==0`), `over_limit` сигнала
   отставания (`propagation_lag_report`, своевременность). Отдельное расписание `SCHEDULE_KIND=watchdog`.
 - **Коды 30 и 31** выбраны потому, что 19/20/21 уже заняты (`publisher`, `settings`, `granularity_gate`).
 - **Зависимость `pyyaml`** добавлена в `requirements-dev.txt` (тест читает `.gitlab-ci.yml`); установлена в `.venv`.
@@ -90,3 +90,10 @@
 
 Удалить `scripts/ci/run-batch.sh`, `watchdog.sh`, `src/capture/scheduled.py`, тесты, вернуть `.gitlab-ci.yml`
 к прежней редакции — на `finplan capture` (ручной запуск) это не влияет: `cli.py` не менялся.
+
+## Правки круга 1 ревью (`docs/gates/109-review.md`)
+
+`cache: when: always` у `run_batch` (M1); сторож по дате (S1); fail-fast включает `FINPLAN_REGISTER_*` и, при
+`CAPTURE_PUBLISH=1`, `FINPLAN_SERVICE_*` (S2); `timeout: 4h` (S3); `version_is_new` в журнале (S5);
+`SCHEDULE_KIND=capture` обязателен явно (N2). **Для доставки слепка в `app_fin_plan_db` нужен `CAPTURE_PUBLISH=1`**
+— по умолчанию слепок остаётся в `out/captures` (S6, в backlog). Остаток ревью — в `docs/backlog.md`.
