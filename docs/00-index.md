@@ -22,6 +22,8 @@
 - [agent-workflow](../templates/agent-workflow.template.md) — памятка: оркестрация агентов, окна и пороги контекста, точки фиксации, закрытый мандат, гигиена контекста.
 - [gate-verdict](../templates/gate-verdict-template.md) — формат вердикта гейта → `docs/gates/<NNN>-<gate>.md`.
 - [handoff](../templates/handoff-template.md) — заморозка и передача состояния окна → `docs/handoff/<NNN>-freeze.md`.
+- [phase-opening-prompt](../templates/phase-opening-prompt.md) — стартовый промпт фазы — вход следующего окна при плановом разрезе (`docs/handoff/<NNN>-opening.md`); пишется тем же коммитом, что и заморозка.
+- [process/model-and-effort.md](process/model-and-effort.md) — почему модели такие, кто и когда переключает, цена переключения, что наследуют субагенты.
 - [planning-chat-prompt](../templates/planning-chat-prompt.md) — стартовый промпт планирующего чата и правила его ротации.
 - [planning-handoff-template](../templates/planning-handoff-template.md) — канон структуры записки передачи.
 
