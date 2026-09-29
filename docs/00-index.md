@@ -25,6 +25,7 @@
 - [phase-opening-prompt](../templates/phase-opening-prompt.md) — стартовый промпт фазы — вход следующего окна при плановом разрезе (`docs/handoff/<NNN>-opening.md`); пишется тем же коммитом, что и заморозка.
 - [process/model-and-effort.md](process/model-and-effort.md) — почему модели такие, кто и когда переключает, цена переключения, что наследуют субагенты.
 - [process/discrepancy-triage.md](process/discrepancy-triage.md) — разбор расхождения с владельцем, исправление в том же окне, реестр допущений расчёта ([шаблон реестра](../templates/calc-assumptions-template.md), [стартовый промпт](../templates/discrepancy-triage-prompt.md)).
+- [calc-assumptions.md](calc-assumptions.md) — **реестр допущений расчёта**: пороги, fallback, умолчания, фильтры, округления с `файл:строка` и статусом; вход окна «разбор расхождения» и сверка `verify`. Сверху — 13 строк «владельцу посмотреть».
 - [planning-chat-prompt](../templates/planning-chat-prompt.md) — стартовый промпт планирующего чата и правила его ротации.
 - [planning-handoff-template](../templates/planning-handoff-template.md) — канон структуры записки передачи.
 
