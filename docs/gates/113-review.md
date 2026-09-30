@@ -67,3 +67,5 @@ suite: `tests/unit/test_fineness.py` + `test_fineness_mutations.py` → `26 pass
 ## Архив
 
 (круг 1 — первый; архива нет)
+
+- 2026-09-30 (окно 115, сведение SHA `ba3caaa`→`76fdb7f` для кода 113): `git diff ba3caaa HEAD` по файлам предмета (`src/cli.py`, `src/config/resolved_params.py`, `src/transform/fineness.py`, `tests/unit/test_fineness*.py`, `test_reporting_month_wiring.py`) — пусто; между ними только новые файлы окна 109 (`src/capture/scheduled.py` и тесты), предмета не касаются; самотест `test_fineness.py` + `test_fineness_mutations.py` — `26 passed`.
