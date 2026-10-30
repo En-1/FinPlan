@@ -1,6 +1,6 @@
 # Карта скиллов для разработки с ИИ
 
-Документ описывает, какие Claude-скиллы подключать к проекту, в каком порядке и для чего.
+Документ описывает, какие скиллы подключать к проекту, в каком порядке и для чего. Канон называет скиллы **по имени, без слэш-префиксов** (правило нейтральных имён); платформенная привязка — каталоги и способ вызова у конкретного агента — в [agent-platforms.md](agent-platforms.md).
 
 Скиллы делятся на три группы:
 
@@ -47,31 +47,36 @@ Spec-kit из коробки умеет экспортировать задач�
 
 ## Кодовые гейты перед MR (всегда)
 
-| Скилл | Назначение |
-|---|---|
-| `speckit-verify` | Независимая проверка изменения vs spec (запускает субагента `verifier`): трасса REQ→код→проверка, прогон проверок проекта; блок MR при FAIL. |
-| `speckit-review` | Ревью diff перед MR (запускает субагента `code-reviewer`): баги / безопасность / принципы; блок MR при must-fix. |
+Гейты — **рецепты** (`.goose/recipes/`): параметры, модель, состав расширений и делегирование
+субагентам задаются рецептом, гейт работает в изолированной сессии. Вызов — рецептом
+`speckit-verify` / `speckit-review` или словами «прогони гейт verify».
 
-Скиллы устанавливаются всегда; **прогоняются — по предмету изменения**: проверка расчёта нужна только
+| Рецепт | Назначение |
+|---|---|
+| `speckit-verify` | Независимая проверка изменения vs spec (делегирует субагента `verifier`): трасса REQ→код→проверка, прогон проверок проекта; дополнительно прогоняет наблюдательные скрипты плагина standards-hooks (CLI-режим `--gate`) и возвращает их замечания модели — компенсация наблюдательности PostToolUse; блок MR при FAIL. |
+| `speckit-review` | Ревью diff перед MR (делегирует субагента `code-reviewer`): баги / безопасность / принципы; блок MR при must-fix. |
+
+Гейты устанавливаются всегда; **прогоняются — по предмету изменения**: проверка расчёта нужна только
 когда меняются числа, ревью — когда менялся код. Маршрут —
-[risk-classification.md](risk-classification.md); цикл, предел двух прогонов и формат вердикта —
+[risk-classification.md](risk-classification.md); цикл, предел трёх прогонов и формат вердикта —
 [quality-gates.md](quality-gates.md).
 
 ## Агенты (всегда)
 
-Копируются из `agents/` в `.claude/agents/` (см. [../../agents/README.md](../../agents/README.md)). Вызываются оркестратором; проверяющих запускают гейты выше.
+Живут в `.agents/agents/` канона стандарта и копируются в проект как есть (фронтматтер
+`name`/`description`/`model`; см. [../../.agents/agents/README.md](../../.agents/agents/README.md)). Вызываются оркестратором; проверяющих запускают гейты выше.
 
-| Агент | Роль |
-|---|---|
-| `explorer` | read-only разведка кода (карта `путь:строка`); перед `/speckit-plan` |
-| `verifier` | независимая проверка изменения vs spec (через `/speckit-verify`) |
-| `code-reviewer` | ревью diff перед MR (через `/speckit-review`) |
+| Агент | Модель | Роль |
+|---|---|---|
+| `explorer` | glm-5.3-flash | read-only разведка кода (карта `путь:строка`); перед планированием (`speckit-plan`) |
+| `verifier` | glm-5.3 | независимая проверка изменения vs spec (запускается гейтом `verify`) |
+| `code-reviewer` | glm-5.3 | ревью diff перед MR (запускается гейтом `review`) |
 
-Доменные/стек-агенты (напр. финансовый `formula-verifier`) — по ситуации, в проектном `.claude/agents/`.
+Доменные/стек-агенты (напр. финансовый `formula-verifier`) — по ситуации, в проектном `.agents/agents/`.
 
 ## Хуки-энфорсмент (всегда)
 
-Копируются из `hooks/` в `.claude/hooks/`, подключаются в `.claude/settings.json` (см. [../../hooks/README.md](../../hooks/README.md)).
+Подключаются плагином в `.agents/plugins/` (события и структура — [agent-platforms.md](agent-platforms.md); состав и сборка — [../../.agents/plugins/standards-hooks/README.md](../../.agents/plugins/standards-hooks/README.md)).
 
 | Хук | Что делает |
 |---|---|
@@ -82,11 +87,14 @@ Spec-kit из коробки умеет экспортировать задач�
 
 ## Поиск существующих сервисов (всегда)
 
-Дублирование проверяется **по репозиторию проекта** (`src/`, `tests/`, `specs/`) внутри `/speckit-plan` phase 0.
+Любая новая возможность или внешняя интеграция сначала проверяется в GitLab и в каталоге сервисов — см. [service-discovery.md](service-discovery.md). Используются два MCP, развёрнутых на сервере компании, см. [mcp-installation.md](mcp-installation.md).
 
-Каталоги сервисов (Service Catalog / GitLab MCP) в этом проекте **не используются** — решение
-владельца 2026-08-26. Их отсутствие не является ошибкой, не требует объявления пробела в
-`research.md` и не должно упоминаться в отчётах.
+| Инструмент | Назначение |
+|---|---|
+| **GitLab MCP** | Поиск по проектам, файлам, issues и MR в GitLab. Находит упоминания возможности даже в репозиториях, в которых запись `docs/service-catalog-entry.yml` ещё не заполнена. |
+| **Service Catalog MCP** | Поиск по агрегированному индексу: `capabilities`, `keywords`, `tags`. Читает `docs/service-catalog-entry.yml` из каждого проекта в GitLab. |
+
+Триггер вызова — автоматический: внутри `speckit-plan` phase 0 при обнаружении новой интеграции и внутри `speckit-clarify` при вопросе о внешней возможности.
 
 ## Специализированные скиллы по стеку (по ситуации)
 
@@ -126,32 +134,32 @@ Spec-kit из коробки умеет экспортировать задач�
 | Шаг | Скилл | Зачем |
 |---|---|---|
 | Инициализация git | `speckit-git-initialize` | Создать репозиторий и первый коммит. |
-| Фиксация принципов | `/speckit-constitution` | Цели, non-negotiable правила, governance. |
+| Фиксация принципов | `speckit-constitution` | Цели, non-negotiable правила, governance. |
 
 ### При старте новой фичи
 
 | Шаг | Скилл | Зачем |
 |---|---|---|
 | Создать рабочую ветку (опц.) | `speckit-git-feature` | Ветка внутри форка; в модели двух контуров можно работать прямо в `main` форка. |
-| Черновик спеки | `/speckit-specify «описание»` | Превратить идею в spec.md. |
-| Опрос пробелов | `/speckit-clarify` | До 5 точечных вопросов, ответы в spec. |
-| План и research | `/speckit-plan` | `research.md` с выбором стека + `data-model.md` + `contracts/`. |
-| Разбиение на задачи | `/speckit-tasks` | `tasks.md` с зависимостями. |
-| Проверка качества требований | `/speckit-checklist` | Для среднего и высокого риска. |
-| Экспорт задач в GitLab | `/gitlab-issue` | По каждой задаче из `tasks.md`. |
+| Черновик спеки | `speckit-specify «описание»` | Превратить идею в spec.md. |
+| Опрос пробелов | `speckit-clarify` | До 5 точечных вопросов, ответы в spec. |
+| План и research | `speckit-plan` | `research.md` с выбором стека + `data-model.md` + `contracts/`. |
+| Разбиение на задачи | `speckit-tasks` | `tasks.md` с зависимостями. |
+| Проверка качества требований | `speckit-checklist` | Для среднего и высокого риска. |
+| Экспорт задач в GitLab | `gitlab-issue` | По каждой задаче из `tasks.md`. |
 
 ### При разработке задачи
 
 | Шаг | Скилл | Зачем |
 |---|---|---|
-| Исполнение | `/speckit-implement` | Следование `tasks.md` с учётом spec и plan. |
+| Исполнение | `speckit-implement` | Следование `tasks.md` с учётом spec и plan. |
 | Работа со стеком | Стековые скиллы | `cc-skills-golang`, `db-migrations`, `grpc-proto`, `kafka-patterns`, `mantinedev`, `cc-1c-skills` — только те, что активны в `project-profile.md`. |
 
 ### Перед Merge Request
 
 | Шаг | Скилл | Зачем |
 |---|---|---|
-| Кросс-проверка артефактов | `/speckit-analyze` | Согласованность `spec ↔ plan ↔ tasks`. |
+| Кросс-проверка артефактов | `speckit-analyze` | Согласованность `spec ↔ plan ↔ tasks`. |
 | Самопроверка ИИ | — | По [ai/self-checks.md](../../ai/self-checks.md) — без скилла, ручной проход. |
 | Валидация имени ветки | `speckit-git-validate` | Ветка соответствует соглашению. |
 | Авто-коммит (опционально) | `speckit-git-commit` | Настраивается как хук `after_*` в `git-config.yml`. |
@@ -175,12 +183,12 @@ Spec-kit из коробки умеет экспортировать задач�
 
 ```
 1. specify init .                     (spec-kit + ядровые скиллы)
-2. /speckit-constitution              → цели, принципы, границы проекта
+2. speckit-constitution              → цели, принципы, границы проекта
 3. Первая фича:
-   /speckit-specify «описание»        → specs/NNN-*/spec.md
-   /speckit-clarify                   → до 5 вопросов, ответы в spec
-   /speckit-plan                      → research.md (выбор стека), data-model, contracts
-   /speckit-tasks                     → tasks.md
+   speckit-specify «описание»         → specs/NNN-*/spec.md
+   speckit-clarify                    → до 5 вопросов, ответы в spec
+   speckit-plan                       → research.md (выбор стека), data-model, contracts
+   speckit-tasks                      → tasks.md
    /gitlab-issue ... (по каждой)      → задачи в GitLab
 4. Дальше — наш стандарт:
    - task-spec (на основе tasks.md)
@@ -191,9 +199,16 @@ Spec-kit из коробки умеет экспортировать задач�
 
 ## Где скиллы физически живут
 
-- **Ядро spec-kit и git-обвязка** — разворачиваются в `.specify/` и подпапках скиллов автоматически командой `specify init .`.
-- **`gitlab-issue` и стековые скиллы** — копируются из общей библиотеки скиллов (каталог с базовыми скиллами на машине разработчика) в `.claude/skills/` конкретного проекта. Обычно достаточно скопировать только нужные для выбранного стека.
-- **Агенты и хуки** — копируются из `agents/` и `hooks/` стандарта в `.claude/agents/` и `.claude/hooks/`; хуки подключаются в `.claude/settings.json` (см. `agents/README.md`, `hooks/README.md`).
+- **Канон goose — `.agents/skills/` репозитория стандарта** (фронтматтер `name`+`description`, тела
+  вендоренного spec-kit с патчами — [DIVERGENCE](../../.agents/skills/DIVERGENCE.md)). В проект
+  копируются целиком: `cp -r .agents/skills/* <проект>/.agents/skills/`. Команда `specify init .`
+  разворачивает `.specify/` (шаблоны, скрипты), но кладёт скиллы в платформенную структуру (у Claude Code — `.claude/skills/`; канон goose — `.agents/skills/`) —
+  после ре-инита применить патчи DIVERGENCE и перенести тела в `.agents/skills/`.
+- **Гейт-рецепты** — `.goose/recipes/` канона (`speckit-verify.yaml`, `speckit-review.yaml`), копируются в
+  `<проект>/.goose/recipes/`.
+- **Агенты и хуки** — `.agents/agents/` и плагин `.agents/plugins/standards-hooks/` канона, копируются
+  как есть (структура плагина — [agent-platforms.md](agent-platforms.md); см. [`.agents/agents/README.md`](../../.agents/agents/README.md),
+  [`.agents/plugins/standards-hooks/README.md`](../../.agents/plugins/standards-hooks/README.md)).
 - **Результаты работы скиллов** (spec.md, plan.md, tasks.md, research.md) — коммитятся в репозиторий проекта и проходят стандартный MR-процесс.
 
 ## Правила подключения

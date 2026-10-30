@@ -1,7 +1,7 @@
 # Тестовая база (testing baseline)
 
 Минимальные конвенции по тестам и проверкам, на которые опираются Definition of Done и опциональные
-стек-хуки ([`hooks/posttool-check.mjs`](../../.claude/hooks/posttool-check.mjs)). Стек-специфика (конкретные
+стек-хуки ([`posttool-check.mjs`](../../.agents/plugins/standards-hooks/scripts/posttool-check.mjs)). Стек-специфика (конкретные
 фреймворки) — в стек-паке проекта; здесь — общие правила и **стабильные имена команд**, чтобы CI, DoD и
 хуки ссылались на одно и то же.
 
@@ -146,7 +146,7 @@ CI-стадии `check`/`test` (`lint`/`typecheck:strict`/тесты) включ
 
 ## Связь со стек-хуками
 
-Опциональные PostToolUse-хуки ([`hooks/posttool-check.mjs`](../../.claude/hooks/posttool-check.mjs)) запускают
+Опциональные PostToolUse-хуки ([`posttool-check.mjs`](../../.agents/plugins/standards-hooks/scripts/posttool-check.mjs)) запускают
 эти же команды сразу после правки:
 
 - авто-`typecheck:strict` после правок `src/**`;
