@@ -1,5 +1,8 @@
 # Готовность проекта
 
+> **КОПИЯ СТАНДАРТА.** Канон — `standarts/templates/project-readiness.md`; при расхождении
+> главнее канон. Обновляет мета-чат при раскатке, руками этот файл не правим.
+
 Проектный чек-лист, по которому архитектор и ревьюер сверяют состояние репозитория **перед запуском работы** и **перед первым релизом**. Per-релизный чек-лист — отдельный, [release-readiness.md](release-readiness.md). Этот чек-лист — про сам репозиторий и его документы.
 
 Каждый пункт должен быть подтверждён артефактом (файл, ссылка, вывод команды). Молчаливые галочки не принимаются — см. [self-checks.md](../ai/self-checks.md).
@@ -15,14 +18,14 @@
 - [ ] Миграции, seed и import не запускаются в `CMD` основного app-контейнера.
 - [ ] `.gitlab-ci.yml` валиден. Для **внутреннего контура** во всех runner-job'ах присутствует `tags: [int_service]`.
 - [ ] `CODEOWNERS` заполнен.
-- [ ] `AGENTS.md` или `CLAUDE.md` есть и ссылается на `ai/constraints.md`, `ai/self-checks.md`, `templates/task-spec.md`.
+- [ ] `AGENTS.md` (+ `.goosehints` для goose) есть и ссылается на `ai/constraints.md`, `ai/self-checks.md`, `templates/task-spec.md`.
 
 ## Документы для каталога и архитектуры
 
 - [ ] `docs/service-catalog-entry.yml` заполнен: технические поля (`capabilities`, `keywords`, `tags`, `dependencies`, `repository`, endpoints) **и** бизнес-смысл (`description`, `business_value`, `audience`, `use_cases`, `functional_scope`, `out_of_scope`, `owner`).
 - [ ] `docs/project-profile.md` заполнен, в том числе `capabilities_provided` и `capabilities_consumed`.
 - [ ] `docs/deployment-profile.md` заполнен: среды, БД в `prod`, владельцы выкладки, план отката, наблюдаемость.
-- [ ] `docs/architecture-brief.md` заполнен и согласован архитектором (см. [architecture-brief-template.md](architecture-brief-template.md)). Раздел «Открытые вопросы для архитектора» пуст или эскалирован.
+- [ ] `docs/architecture-brief.md` заполнен и согласован архитектором (см. [architecture-brief-template.md](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/architecture-brief-template.md)). Раздел «Открытые вопросы для архитектора» пуст или эскалирован.
 
 ## Дедупликация возможностей через MCP
 
@@ -38,7 +41,7 @@
 - [ ] Линтеры и `typecheck:strict` подключены и **зелёные** локально и в CI (конвенции — [testing-baseline.md](../docs/process/testing-baseline.md)).
 - [ ] Покрытие тестами соответствует уровню риска проекта (см. [risk-classification.md](../docs/process/risk-classification.md)).
 - [ ] Контрактные тесты для публичных API есть (если применимо).
-- [ ] Команды локальных проверок описаны в README или в `CLAUDE.md`/`AGENTS.md`.
+- [ ] Команды локальных проверок описаны в README или в `AGENTS.md`.
 
 ## Безопасность
 

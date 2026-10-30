@@ -1,5 +1,8 @@
 # Среды разработки и релиза
 
+> **КОПИЯ СТАНДАРТА.** Канон — `standarts/docs/process/environments.md`; при расхождении
+> главнее канон. Обновляет мета-чат при раскатке, руками этот файл не правим.
+
 Документ описывает три среды — `dev`, `test`, `prod` — и правила их использования.
 
 ## Политика: минимум ПО на машине
@@ -20,7 +23,7 @@ flowchart LR
         IDE["IDE"]
         GitCli["Git"]
         DockerPC["Docker или корпоративная<br/>контейнерная среда"]
-        ClaudePC["Claude Code<br/>ядровые + стек-скиллы"]
+        AgentPC["goose (агент)<br/>ядровые + стек-скиллы"]
         SpecKit["spec-kit CLI"]
         subgraph DevStack["docker compose dev"]
             AppDev["app:dev"]
@@ -77,8 +80,8 @@ flowchart LR
 docker compose -f docker-compose.dev.yml up -d
 ```
 
-- Шаблон compose: [docker-compose.dev.template.yml](../../templates/docker-compose.dev.template.yml).
-- Переменные окружения: `.env` (локально), шаблон — [env.example.template](../../templates/env.example.template).
+- Шаблон compose: [docker-compose.dev.template.yml](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/docker-compose.dev.template.yml).
+- Переменные окружения: `.env` (локально), шаблон — [env.example.template](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/env.example.template).
 - Тестовые БД: PostgreSQL 16 и ClickHouse 24 как базовый стек.
 - Если проекту не нужна одна из БД — уберите соответствующий сервис из compose.
 - Остановка и очистка состояния — `docker compose down -v`.

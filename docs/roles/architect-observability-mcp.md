@@ -1,5 +1,8 @@
 # Раздел архитектора: MCP для наблюдаемости
 
+> **КОПИЯ СТАНДАРТА.** Канон — `standarts/docs/roles/architect-observability-mcp.md`; при расхождении
+> главнее канон. Обновляет мета-чат при раскатке, руками этот файл не правим.
+
 Документ фиксирует архитектурную схему для MCP, через которые ИИ-агент может читать сигналы наблюдаемости: метрики, логи, трейсы, дашборды и алерты. Это дополняет общий стандарт [observability.md](../process/observability.md) и эксплуатационный runbook [mcp-installation.md](../process/mcp-installation.md).
 
 ## Задача архитектора
@@ -34,7 +37,7 @@
 ```mermaid
 flowchart LR
     subgraph Client["ПК разработчика"]
-        Agent["Claude Code / Desktop"]
+        Agent["goose (Desktop/CLI)"]
     end
 
     subgraph MCPServer["Сервер MCP"]

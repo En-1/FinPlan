@@ -1,5 +1,8 @@
 # Наблюдаемость сервисов
 
+> **КОПИЯ СТАНДАРТА.** Канон — `standarts/docs/process/observability.md`; при расхождении
+> главнее канон. Обновляет мета-чат при раскатке, руками этот файл не правим.
+
 Документ фиксирует, как мы смотрим за сервисами в проде и на тестовом стенде: что обязан предоставить каждый сервис, что берётся из общей инфраструктуры и как это проверяется в релизном цикле.
 
 > **Раздел в активной доработке.** Полный набор требований ниже описывает целевое состояние; для каждого сервиса применимый профиль выбирается явно и фиксируется в `deployment-profile.md`.
@@ -38,7 +41,7 @@
 | **Трейсы** | OpenTelemetry (OTLP). Пропагация trace-context по входящим и исходящим HTTP/gRPC/Kafka. | Tempo / Jaeger + Grafana. |
 | **Ошибки и инциденты** | Исключения и критические ошибки — через error tracker (Sentry / аналог) с контекстом. | Общий error tracker. |
 
-Конкретные эндпоинты и адреса общего стека фиксируются в [deployment-profile-template.md](../../templates/deployment-profile-template.md) конкретного проекта.
+Конкретные эндпоинты и адреса общего стека фиксируются в [deployment-profile-template.md](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/deployment-profile-template.md) конкретного проекта.
 
 ## Что обязан предоставить каждый сервис
 
@@ -108,6 +111,6 @@
 
 ## Что фиксируется в проекте
 
-- В [deployment-profile-template.md](../../templates/deployment-profile-template.md) — ссылка на дашборд, список алертов, SLO.
+- В [deployment-profile-template.md](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/deployment-profile-template.md) — ссылка на дашборд, список алертов, SLO.
 - В [release-readiness.md](../../templates/release-readiness.md) — что смотрим после конкретного релиза.
 - В `project-profile.md` — какие сигналы сервис отдаёт и куда.

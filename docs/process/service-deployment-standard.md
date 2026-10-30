@@ -1,5 +1,8 @@
 # Стандарт развёртывания малых сервисов
 
+> **КОПИЯ СТАНДАРТА.** Канон — `standarts/docs/process/service-deployment-standard.md`; при расхождении
+> главнее канон. Обновляет мета-чат при раскатке, руками этот файл не правим.
+
 Документ фиксирует внутренний стандарт для сервисов, которые разрабатываются по SDD, хранятся в GitLab, собираются в Docker-образы и разворачиваются на production-сервер через `docker compose`.
 
 Стандарт применим к небольшим сервисам: React SPA, Python API на FastAPI/Flask, интеграционные сервисы и фоновые обработчики. Для систем с отдельными требованиями к отказоустойчивости, масштабированию или regulated data архитектор утверждает отдельный профиль развёртывания.
@@ -251,8 +254,8 @@ wget -qO- "http://127.0.0.1:8080/api/http/routers/${CI_PROJECT_NAME}@docker" || 
 
 Готовые шаблоны для этого варианта:
 
-- [`templates/service-int-runner/gitlab-ci.yml`](../../templates/service-int-runner/gitlab-ci.yml)
-- [`templates/service-int-runner/docker-compose.yml`](../../templates/service-int-runner/docker-compose.yml)
+- [`templates/service-int-runner/gitlab-ci.yml`](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-int-runner/gitlab-ci.yml)
+- [`templates/service-int-runner/docker-compose.yml`](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-int-runner/docker-compose.yml)
 
 ## 8. Веточная модель
 
@@ -394,24 +397,24 @@ MR допускается к merge в `main`, если выполнены усл
 
 React SPA (классическая схема: registry + SSH):
 
-- [Dockerfile](../../templates/service-react/Dockerfile)
-- [docker-compose.yml](../../templates/service-react/docker-compose.yml)
-- [.gitlab-ci.yml](../../templates/service-react/gitlab-ci.yml)
+- [Dockerfile](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-react/Dockerfile)
+- [docker-compose.yml](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-react/docker-compose.yml)
+- [.gitlab-ci.yml](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-react/gitlab-ci.yml)
 
 Next.js web app (standalone runtime на `8080`):
 
-- [Dockerfile](../../templates/service-next/Dockerfile)
-- [docker-compose.yml](../../templates/service-next/docker-compose.yml)
-- [.gitlab-ci.yml](../../templates/service-next/gitlab-ci.yml)
-- [/healthz route](../../templates/service-next/apps/web/src/app/healthz/route.ts)
+- [Dockerfile](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-next/Dockerfile)
+- [docker-compose.yml](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-next/docker-compose.yml)
+- [.gitlab-ci.yml](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-next/gitlab-ci.yml)
+- [/healthz route](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-next/apps/web/src/app/healthz/route.ts)
 
 Co-located runner (раннер = prod host, без registry и SSH):
 
-- [.gitlab-ci.yml](../../templates/service-int-runner/gitlab-ci.yml)
-- [docker-compose.yml](../../templates/service-int-runner/docker-compose.yml)
+- [.gitlab-ci.yml](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-int-runner/gitlab-ci.yml)
+- [docker-compose.yml](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-int-runner/docker-compose.yml)
 
 Python API:
 
-- [Dockerfile](../../templates/service-python/Dockerfile)
-- [docker-compose.yml](../../templates/service-python/docker-compose.yml)
-- [.gitlab-ci.yml](../../templates/service-python/gitlab-ci.yml)
+- [Dockerfile](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-python/Dockerfile)
+- [docker-compose.yml](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-python/docker-compose.yml)
+- [.gitlab-ci.yml](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-python/gitlab-ci.yml)

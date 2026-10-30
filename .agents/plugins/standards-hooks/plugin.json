@@ -1,0 +1,5 @@
+{
+  "name": "standards-hooks",
+  "version": "1.0.0",
+  "description": "Процессные хуки-энфорсменты стандарта для goose (порт ядра хуков): guard-src, secret-scan, read-guard, process-set-budget, task-spec-complete, posttool-check"
+}

@@ -1,17 +1,20 @@
 # Установка GitLab MCP и Service Catalog MCP на сервере компании
 
+> **КОПИЯ СТАНДАРТА.** Канон — `standarts/docs/process/mcp-installation.md`; при расхождении
+> главнее канон. Обновляет мета-чат при раскатке, руками этот файл не правим.
+
 Документ описывает, как развернуть два MCP-сервера, которые обеспечивают работу правила [service-discovery](service-discovery.md): поиск уже существующих сервисов перед разработкой новых.
 
 MCP для чтения сигналов наблюдаемости разворачивается отдельно. Архитектурная схема, read-only правила и примеры `docker-compose` описаны в [разделе архитектора](../roles/architect-observability-mcp.md).
 
-Готовый локальный compose для GitLab MCP и Service Catalog MCP лежит в [deploy/mcp](../../deploy/mcp/README.md). Его можно использовать для проверки на машине разработчика перед переносом на сервер компании.
+Готовый локальный compose для GitLab MCP и Service Catalog MCP лежит в [deploy/mcp](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/deploy/mcp/README.md). Его можно использовать для проверки на машине разработчика перед переносом на сервер компании.
 
 ## Архитектура
 
 ```mermaid
 flowchart LR
     subgraph Dev["ПК разработчика"]
-        CC["Claude Code / Desktop<br/>(подключается по HTTPS)"]
+        CC["goose (extensions)<br/>(подключается по HTTPS)"]
     end
 
     subgraph Server["Сервер компании (Сервер1)"]
@@ -37,7 +40,7 @@ flowchart LR
 
 - **Оба MCP работают на сервере компании** в Docker Compose.
 - **Транспорт** — HTTP/SSE через reverse proxy с TLS и аутентификацией.
-- **Клиенты** (Claude Code / Claude Desktop у разработчиков) подключаются по URL — локально ничего не устанавливают.
+- **Клиенты** (goose у разработчиков — remote extensions) подключаются по URL — локально ничего не устанавливают.
 - **GitLab-токен** — один сервисный аккаунт с read-only правами на нужные группы, хранится только на сервере MCP.
 
 ## Предварительные требования
@@ -234,34 +237,40 @@ curl -N https://mcp.company.internal/catalog/mcp \
 
 ## Шаг 6. Настроить клиентов
 
-Разработчик прописывает MCP в локальной конфигурации Claude Code (`~/.claude/claude_code_config.json` или эквивалент) один раз:
+### goose (первичная платформа): remote-расширения
 
-```json
-{
-  "mcpServers": {
-    "gitlab": {
-      "transport": "sse",
-      "url": "https://mcp.company.internal/gitlab/sse",
-      "headers": {
-        "Authorization": "Basic <base64-user-pass>"
-      }
-    },
-    "service-catalog": {
-      "transport": "sse",
-      "url": "https://mcp.company.internal/catalog/sse",
-      "headers": {
-        "Authorization": "Basic <base64-user-pass>"
-      }
-    }
-  }
-}
+MCP подключаются к goose как remote-расширения (streamable HTTP) в конфиге рабочей станции
+(`goose configure` → Add Extension → Remote Extension (Streamable HTTP), или напрямую в
+`config.yaml` в секции `extensions`). Конфиг — **на уровне станции, не в репозитории**;
+формат `.mcp.json` goose не читает (это формат Claude Code).
+
+```yaml
+# config.yaml goose (станция разработчика)
+extensions:
+  gitlab:
+    name: GitLab
+    type: streamable_http
+    uri: http://10.0.3.71:8990/mcp
+    enabled: true
+    timeout: 300
+  service-catalog:
+    name: Service Catalog
+    type: streamable_http
+    uri: http://10.0.3.71:8991/mcp
+    enabled: true
+    timeout: 300
 ```
 
-Для Claude Desktop — аналогичный блок в `claude_desktop_config.json`.
+Проверено Ф2 (2026-10-13): оба эндпоинта отвечают `200 OK` + `content-type: text/event-stream`
+на streamable HTTP `initialize` — handshake совместим. Кастомные headers у remote-расширений
+работают на практике (прецедент: `mssql`-расширение с `X-SQL-*` headers на этой же станции),
+но в доках goose не документированы — не полагаться на них для новых интеграций без проверки;
+канон-цель остаётся «креды на стороне сервера/прокси», а не в конфиге клиента.
+Корпоративный контроль установки расширений — `GOOSE_ALLOWLIST`.
 
-В `CLAUDE.md` каждого проекта добавляется упоминание:
+Для одноразового подключения без правки конфига:
+`goose session --with-streamable-http-extension "http://10.0.3.71:8990/mcp"`.
 
-```markdown
 ## MCP-инструменты
 
 Проект использует два MCP, развёрнутых на сервере компании:
@@ -304,7 +313,7 @@ Service Catalog MCP сам пересобирает индекс каждые 30
 
 На стороне проекта — один файл:
 
-1. Создать и заполнить `docs/service-catalog-entry.yml` по [шаблону](../../templates/service-catalog-entry.template.yml). Файл обязателен для каждого проекта и должен содержать технические поля (`capabilities`, `dependencies`, `tags`, endpoints) и бизнес-поля (`business_value`, `audience`, `use_cases`, `functional_scope`, `out_of_scope`).
+1. Создать и заполнить `docs/service-catalog-entry.yml` по [шаблону](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/templates/service-catalog-entry.template.yml). Файл обязателен для каждого проекта и должен содержать технические поля (`capabilities`, `dependencies`, `tags`, endpoints) и бизнес-поля (`business_value`, `audience`, `use_cases`, `functional_scope`, `out_of_scope`).
 2. Заполнить `id`, `capabilities`, `keywords`, `tags`, `api_contract`, `spec`.
 3. Смержить в `main`.
 
@@ -338,6 +347,6 @@ Service Catalog MCP сам пересобирает индекс каждые 30
 
 ## Как это проверяется
 
-- В [03-initialize-new-repo.md](../03-initialize-new-repo.md) шаг с регистрацией сервиса требует наличия `docs/service-catalog-entry.yml`.
+- В [03-initialize-new-repo.md](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/docs/03-initialize-new-repo.md) шаг с регистрацией сервиса требует наличия `docs/service-catalog-entry.yml`.
 - В [review-checklist.md](../../templates/review-checklist.md) есть пункт о проверке каталога.
 - `/speckit-plan` phase 0 не принимает `research.md`, в котором интеграция без ссылки на каталог или обоснования.

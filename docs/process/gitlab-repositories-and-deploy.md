@@ -29,8 +29,8 @@
 
 1. Синхронизируй форк с боевым: `git fetch upstream && git merge upstream/main`.
 2. Работай в `main` форка (или feature-ветке форка): коммить свободно, `git push` → форк.
-3. Перед выгрузкой в боевой — гейты: `/speckit-analyze` плюс те, что нужны по предмету изменения
-   (`/speckit-verify` — когда меняются числа, `/speckit-review` — когда менялся код; см.
+3. Перед выгрузкой в боевой — гейты: `analyze` плюс те, что нужны по предмету изменения
+   (`verify` — когда меняются числа, `review` — когда менялся код; см.
    [risk-classification.md](risk-classification.md)) + прогон проверок. Вердикты — закоммиченными
    файлами в `docs/gates/`, `PASS` на одном SHA ([quality-gates.md](quality-gates.md)).
 4. При обновлении версии открой MR `origin/main → upstream/main`. Историю при необходимости выверни/сожми до релизной гранулярности.
