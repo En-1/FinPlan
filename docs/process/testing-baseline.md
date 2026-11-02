@@ -57,8 +57,9 @@
 важное.
 
 ```bash
-pytest -m "not data_dependent"   # набор КОДА: гейтит MR, обязан быть детерминированным
-pytest -m "data_dependent"       # набор ДАННЫХ: сигнал о качестве источника, MR не блокирует
+pytest -m "not data_dependent" -n auto --durations=20   # набор КОДА, канон (xdist): гейтит MR, обязан быть детерминированным
+pytest -m "not data_dependent"                          # отладочная форма (последовательно): локализация order-dependent падений
+pytest -m "data_dependent"                              # набор ДАННЫХ: сигнал о качестве источника, MR не блокирует
 ```
 
 Замер **2026-09-04** (Ш9, SHA `3668adb`): набор кода — **624 passed / 0 skipped / 0 failed**
