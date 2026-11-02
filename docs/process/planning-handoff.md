@@ -609,6 +609,19 @@ golden-master. Док-пачка (№8, №9, №11, №12, Г3, Б2, Д1-фик
 `30 7 * * 2`, watchdog `0 12 * * 2`; сервисные креды — парой `FINPLAN_SERVICE_USER`/
 `FINPLAN_SERVICE_PASSWORD` (токен не заведён); переменные проекта заведены владельцем. Ранбук обновлён.
 
+**Приёмка `121` (E) — PASS, 02.11 22:26.** Оба гейта PASS на `2536db6` (прогон verify — на `eef9aa9`,
+`src/tests` байт-в-байт): **906 passed / 0 failed / 1 skipped + 49 deselected** (+12 — все
+`tests/unit/test_mass_fine_observability.py`; skip — тот же WSL-станционный). Граница мандата
+соблюдена (5×`src/capture/` + 2 теста + `calc-assumptions`/контракт additive + маркер); п. 2 шапки
+`calc-assumptions` СНЯТ, П4/П5/П8 → подтверждено, П10 дополнена счётчиком; INV-5 — четыре меры,
+legacy-чтение без отказа (`mass_fine_declared`), счётчик `zero_mass_rows` в meta/чтении/паспорте.
+Строка E свёрнута (`56967be`), маркер task-spec снят. Хвосты — backlog «НАЙДЕНО ОКНОМ 121»: два
+should-fix review (тесты) + nit (`zero_mass_rows` в `source_diagnostics` — при обновлении
+publisher) + docs-only формат мандата — **закрыт планировщиком 22:26** (`task-spec-complete.mjs`
+зелёный). **Дальше:** включение расписаний — действие владельца (вторник 03.11 — первый после
+решения; ранбук `docs/deployment-schedule-runbook.md`; расписания созданы выключенными); затем
+`G` (№1, А1+№6 `[Δ]`, №3, В1, В2, Б1 — до 🔒) и док-пачка.
+
 ## Архив: состояние на ротацию 2026-09-30
 
 **Всё запушено.** Работаем по раскладке **Э1–Э4**; владение — [../adr/0001-vladenie-planom-i-put-zapisi.md](../adr/0001-vladenie-planom-i-put-zapisi.md);
