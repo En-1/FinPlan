@@ -1305,7 +1305,27 @@
   ✓ окно 120: `_safe_latest` — ошибка чтения уходит в журнал (`store_read_error`), не роняя прогон;
   `records[-1].get(...)`; список переменных `run-batch.sh` укоротился удалением `CAPTURE_DATE*` и разбит построчно.
 
-## НАЙДЕНО ОКНОМ 118 СВЕРХ МАНДАТА (гейт verify 115, 2026-11-02)
+## Из окна 120, гейты (PASS) — остаток одной пачкой
+
+Источники: `docs/gates/120-review.md` (круг 1, PASS), `docs/gates/120-verify.md` (круг 1, PASS);
+инкремент `b4e7d72..c428139`. При PASS код не правился — правка после PASS обязана пройти правило
+«доказуемо не меняет поведения» (тот же самотест тем же числом зелёных).
+
+- **should_fix: клиент чтения регистра дублирует протокол `src/capture/publisher.py`**
+  (`scheduled.py:466`): путь логина литералом в обход `_LOGIN_PATH`, авторизация reimplemented
+  параллельно `CapturePublisher._authorize` (копия уже без перелогина по 401 — расхождение растёт
+  само), `_json_field` — вторая копия разбора JSON рядом с `_json_body` («единственная копия»).
+  Фикс: `fetch_accepted_as_of` методом `CapturePublisher` (клиент, авторизация и схема пагинации уже
+  там), в `scheduled.py` — импорт; `_BATCHES_PATH` рядом с `_LOAD_PATH`. В окне 120 не делался:
+  `publisher.py` вне границы файлов мандата. Рефакторная — самотест тем же числом зелёных.
+- **nit:** `scheduled.py:474-487` — `page_size <= 0` зацикливает пагинацию (недостижимо сегодня:
+  константа 50, сервер ≤50); фикс — `if page_size <= 0: raise ValueError`.
+- **nit:** `scheduled.py:480` — слепок без поля `grain` засчитывается нужным (`item.get("grain", grain)`);
+  строже `item.get("grain") != grain`.
+- **nit:** `tests/unit/test_cli_period_today.py:28` — мёртвый патч (сразу перетёрт бросающим
+  вариантом); строку удалить.
+
+
 
 - **Станционный, не код: `tests/unit/test_ci_config.py::test_run_batch_script_fails_before_the_run_on_empty_credentials`
   красный на Windows-станции без WSL-дистрибутива.** `shutil.which("bash")` находит
