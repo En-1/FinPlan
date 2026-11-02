@@ -34,8 +34,12 @@ Build → Pipeline schedules → New schedule, оба: Target branch **`main`**,
 
 | Описание | Cron | Variables |
 |---|---|---|
-| `finplan-capture` | `30 7 * * *` (07:30) | `SCHEDULE_KIND=capture` |
-| `finplan-watchdog` | `0 12 * * *` (12:00 = 07:30 + 2 ч ожидания + запас) | `SCHEDULE_KIND=watchdog` |
+| `finplan-capture` | `30 7 * * 2` (вторник 07:30) | `SCHEDULE_KIND=capture` |
+| `finplan-watchdog` | `0 12 * * 2` (вторник 12:00 = 07:30 + 2 ч ожидания + запас) | `SCHEDULE_KIND=watchdog` |
+
+Режим — **1 раз в неделю, по вторникам** (решение владельца 02.11 19:36); прогон `run_batch` и есть
+полная выгрузка слепка, отдельных режимов нет. Сервис — парой `FINPLAN_SERVICE_USER` +
+`FINPLAN_SERVICE_PASSWORD` (токен не заведён).
 
 Часовой пояс: выбрать в расписании (UTC+03, Europe/Moscow). Если поле недоступно — время в локали
 инстанса; сверить по первому срабатыванию. Watchdog ставить **после** первого зелёного прогона
