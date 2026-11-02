@@ -1,4 +1,5 @@
-"""Выгрузка по расписанию (окно 109): окно момента, ожидание батча, журнал, сигнал, сторож.
+"""Выгрузка по расписанию (окна 109–120): правило дат периода, окно момента, ожидание батча,
+журнал, сигнал, сторож (истина — регистр, вариант А), чтение GET /batches.
 
 БД не нужна: пробы, часы и `sleep` подставляются, поэтому дедлайн проверяется без реального ожидания.
 """
@@ -7,9 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import json
-from datetime import datetime, time
+from datetime import date, datetime, time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from src.capture import scheduled as s
@@ -18,6 +20,37 @@ from src.capture.readiness import Probe
 
 D = datetime(2026, 9, 29)
 WINDOW = s.SyncWindow(time(8, 0), time(9, 15))
+
+
+# ── правило дат периода (окно 120, №13): эталон measurement-115.md п. 5 ──────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("run_day", "expected"),
+    [
+        # Эталон: параметры выборки владельца на 30.09 совпали с правилом по всем шести точкам.
+        (date(2026, 9, 30), (date(2026, 7, 1), date(2026, 8, 1), date(2026, 9, 1),
+                             date(2026, 6, 20), date(2026, 11, 1), date(2026, 9, 30))),
+        # Переход года: январь → мес−2 = ноябрь ПРОШЛОГО года.
+        (date(2026, 1, 15), (date(2025, 11, 1), date(2025, 12, 1), date(2026, 1, 1),
+                             date(2025, 10, 20), date(2026, 3, 1), date(2026, 1, 15))),
+        # 31-е число месяца прогона: date1..3 — первые числа, «31-е» не создаёт неоднозначности.
+        (date(2027, 1, 31), (date(2026, 11, 1), date(2026, 12, 1), date(2027, 1, 1),
+                             date(2026, 10, 20), date(2027, 3, 1), date(2027, 1, 31))),
+        # Февраль: и «мес−2 назад» через февраль, и «мес+2 вперёд» из февраля — календарные месяцы.
+        (date(2027, 2, 28), (date(2026, 12, 1), date(2027, 1, 1), date(2027, 2, 1),
+                             date(2026, 11, 20), date(2027, 4, 1), date(2027, 2, 28))),
+        # Прогон 1-го числа: текущий месяц уже наступил, date3 = 1-е текущего.
+        (date(2026, 11, 1), (date(2026, 9, 1), date(2026, 10, 1), date(2026, 11, 1),
+                             date(2026, 8, 20), date(2027, 1, 1), date(2026, 11, 1))),
+        # Декабрь: shipping_end2 = date3+2мес уходит в следующий год.
+        (date(2026, 12, 15), (date(2026, 10, 1), date(2026, 11, 1), date(2026, 12, 1),
+                              date(2026, 9, 20), date(2027, 2, 1), date(2026, 12, 15))),
+    ],
+)
+def test_derive_period_matches_owner_reference(run_day: date, expected: tuple) -> None:
+    p = s.derive_period(run_day)
+    assert (p.date1, p.date2, p.date3, p.shipping_end1, p.shipping_end2, p.today) == expected
 
 
 # ── окно момента ─────────────────────────────────────────────────────────────────────────────────
@@ -37,6 +70,11 @@ def test_classify_moment(moment: datetime, status: str, minutes: int) -> None:
     d = s.classify_moment(moment, WINDOW)
     assert (d.status, d.minutes_outside) == (status, minutes)
     assert d.signal is (status != "within")
+
+
+def test_deviation_not_applicable_does_not_signal() -> None:
+    """`not_applicable` (момент не от батча) — не сигнал: окно к такому as_of неприменимо (109 кр. 2)."""
+    assert s.Deviation("not_applicable", 0).signal is False
 
 
 # ── ожидание прихода батча ───────────────────────────────────────────────────────────────────────
@@ -134,19 +172,33 @@ def _patch_run(monkeypatch, tmp_path, as_of: datetime, capture_rc: int = 0):
     monkeypatch.setattr(settings, "load_capture_dir", lambda: str(tmp_path))
     monkeypatch.setattr(s, "wait_for_batch_arrival", lambda *a, **k: _arrival())
     monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=capture_rc))
-    monkeypatch.setattr(store, "LocalCaptureStore", lambda root: SimpleNamespace(latest=lambda g: _meta(as_of)))
-    env = {
-        "CAPTURE_DATE1": "2026-07-01", "CAPTURE_DATE2": "2026-08-01", "CAPTURE_DATE3": "2026-09-01",
-        "CAPTURE_SHIPPING_END1": "2026-09-30", "CAPTURE_SHIPPING_END2": "2026-10-31",
-        "FINPLAN_SYNC_JOURNAL": str(tmp_path / "j.jsonl"),
-    }
+    # Версии каталога в порядке чтения: «до захвата» → None (новая), «после» → метаверсия.
+    # Тесты идемпотентного повтора подменяют стор поверх через `_patch_run_with_versions`.
+    versions: list = [None, _meta(as_of)]
+    monkeypatch.setattr(store, "LocalCaptureStore", lambda root: SimpleNamespace(
+        latest=lambda g: versions.pop(0)
+    ))
+    env = {"FINPLAN_SYNC_JOURNAL": str(tmp_path / "j.jsonl")}
+    return env
+
+
+def _patch_run_with_versions(monkeypatch, tmp_path, as_of: datetime, before, after):
+    """`_patch_run` с явными версиями ДО и ПОСЛЕ захвата (тесты `version_is_new`, `meta is None`)."""
+    import src.capture.store as store
+
+    env = _patch_run(monkeypatch, tmp_path, as_of)  # базовые подмены + дефолтный стор
+    versions: list = [before, after]  # замыкается один раз, читается по вызову
+    monkeypatch.setattr(store, "LocalCaptureStore", lambda root: SimpleNamespace(
+        latest=lambda g: versions.pop(0)
+    ))
     return env
 
 
 def test_moment_inside_window_is_silent(monkeypatch, tmp_path) -> None:
     env = _patch_run(monkeypatch, tmp_path, D.replace(hour=8, minute=31))
     assert s.run(env) == 0
-    assert s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]["status"] == "ok"
+    rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
+    assert rec["status"] == "ok" and rec["version_is_new"] is True
 
 
 def test_moment_outside_window_signals_and_journals(monkeypatch, tmp_path, capsys) -> None:
@@ -172,9 +224,106 @@ def test_not_arrived_exits_17_without_capture(monkeypatch, tmp_path) -> None:
     assert s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]["status"] == "not_arrived"
 
 
-def test_capture_argv_fails_before_run_without_period_vars() -> None:
-    with pytest.raises(SystemExit, match="CAPTURE_DATE1"):
-        s.capture_argv({})
+def test_no_version_after_success_journals_real_rc_and_reason(monkeypatch, tmp_path) -> None:
+    """`meta is None` при rc=0: журнал носит РЕАЛЬНЫЙ код (0, не выдуманную 1) и поле причины."""
+    env = _patch_run_with_versions(monkeypatch, tmp_path, D.replace(hour=8, minute=31), before=None, after=None)
+    assert s.run(env) == 1
+    rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
+    assert rec["status"] == "capture_failed" and rec["capture_exit_code"] == 0
+    assert rec["reason"] == "capture_ok_no_version_in_store"
+
+
+def test_broken_store_before_run_is_journaled_not_crashed(monkeypatch, tmp_path) -> None:
+    """Битая метаверсия в каталоге не роняет прогон ДО записи журнала (нит ревью 109, круг 2)."""
+    import src.capture.store as store
+
+    env = _patch_run(monkeypatch, tmp_path, D.replace(hour=8, minute=31))
+    calls = {"n": 0}
+
+    def latest(grain):
+        calls["n"] += 1
+        if calls["n"] == 1:  # чтение «до» захвата
+            raise RuntimeError("битая метаверсия")
+        return _meta(D.replace(hour=8, minute=31))
+
+    monkeypatch.setattr(store, "LocalCaptureStore", lambda root: SimpleNamespace(latest=latest))
+    assert s.run(env) == 0
+    rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
+    assert rec["status"] == "ok" and rec["version_is_new"] is True
+    assert "store_read_error" in rec["reason"]
+
+
+def test_idempotent_rerun_marks_version_not_new(monkeypatch, tmp_path) -> None:
+    """Повтор с уже существующей версией (UNIQUE(as_of, grain)) не выдаёт её за новую."""
+    same = _meta(D.replace(hour=8, minute=31))
+    env = _patch_run_with_versions(monkeypatch, tmp_path, D.replace(hour=8, minute=31), before=same, after=same)
+    assert s.run(env) == 0
+    rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
+    assert rec["version_is_new"] is False
+
+
+def test_not_applicable_as_of_source_never_signals(monkeypatch, tmp_path, capsys) -> None:
+    """Момент не от батча (`latest`) вне окна НЕ даёт код 30 — окно к нему неприменимо (109 кр. 2)."""
+    as_of = D.replace(hour=23, minute=0)
+    meta = _meta(as_of)
+    meta.as_of_source = "latest"
+    env = _patch_run_with_versions(monkeypatch, tmp_path, as_of, before=None, after=meta)
+    assert s.run(env) == 0
+    rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
+    assert rec["status"] == "ok" and rec["deviation"]["status"] == "not_applicable"
+    assert "СИГНАЛ" not in capsys.readouterr().err
+
+
+# ── публикация: умолчания CAPTURE_PUBLISH (окно 120, S6) ────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, False),                                        # ручной прогон: не публиковать
+        ({"CI_PIPELINE_SOURCE": "schedule"}, True),         # регулярный: публиковать (вариант А)
+        ({"CI_PIPELINE_SOURCE": "push"}, False),
+        ({"CI_PIPELINE_SOURCE": "schedule", "CAPTURE_PUBLISH": "0"}, False),  # явное перекрывает
+        ({"CI_PIPELINE_SOURCE": "push", "CAPTURE_PUBLISH": "1"}, True),
+    ],
+)
+def test_publish_default_by_pipeline_source(env: dict, expected: bool) -> None:
+    assert s._resolve_publish(env) is expected
+
+
+def test_scheduled_run_requires_service_settings_before_waiting(monkeypatch, tmp_path) -> None:
+    """Schedule-прогон без FINPLAN_SERVICE_* падает ДО ожидания батча (правило окна 109 для S6)."""
+    import src.config.settings as settings
+
+    def _boom():
+        raise RuntimeError("FINPLAN_SERVICE_URL не задан")
+
+    monkeypatch.setattr(settings, "load_publisher_settings", _boom)
+    env = {"CI_PIPELINE_SOURCE": "schedule", "FINPLAN_SYNC_JOURNAL": str(tmp_path / "j.jsonl")}
+    monkeypatch.setattr(s, "wait_for_batch_arrival", lambda *a, **k: pytest.fail("не дошло до ожидания"))
+    with pytest.raises(RuntimeError, match="FINPLAN_SERVICE_URL"):
+        s.run(env)
+
+
+def test_capture_argv_carries_derived_period_and_publish() -> None:
+    argv = s.capture_argv(s.derive_period(date(2026, 9, 30)), grain="summary", publish=True)
+    assert argv[4:10] == ["--date1", "2026-07-01", "--date2", "2026-08-01", "--date3", "2026-09-01"]
+    assert "--today" in argv and argv[argv.index("--today") + 1] == "2026-09-30"
+    assert argv[argv.index("--shipping-end1") + 1] == "2026-06-20"
+    assert argv[argv.index("--shipping-end2") + 1] == "2026-11-01"
+    assert argv[-1] == "--publish"
+    assert s.capture_argv(s.derive_period(date(2026, 9, 30)), grain="summary", publish=False)[-1] != "--publish"
+
+
+def test_capture_argv_flags_exist_in_real_cli() -> None:
+    from click.testing import CliRunner
+
+    from src.cli import cli
+
+    flags = {x for x in s.capture_argv(s.derive_period(date(2026, 9, 30)), grain="summary", publish=True)
+             if x.startswith("--")}
+    help_text = CliRunner().invoke(cli, ["capture", "--help"]).output
+    assert flags and all(f in help_text for f in flags)
 
 
 # ── сторож ───────────────────────────────────────────────────────────────────────────────────────
@@ -188,43 +337,171 @@ def _records(last: datetime) -> list[dict]:
              "as_of": last.isoformat()}]
 
 
-def test_watchdog_green_when_schedule_ran_recently() -> None:
-    v = s.evaluate_watchdog(_records(D.replace(hour=8, minute=35)), D.replace(hour=12),
-                            liveness=OK_LIVE, lag=OK_LAG)
+def _register(*moments: datetime) -> list[datetime]:
+    return list(moments)
+
+
+def test_watchdog_green_when_register_is_fresh() -> None:
+    """Истина — регистр (вариант А): сегодняшний принятый слепок + сегодняшняя запись журнала."""
+    today_as_of = D.replace(hour=8, minute=31)
+    v = s.evaluate_watchdog(
+        _records(D.replace(hour=8, minute=35)), D.replace(hour=12),
+        register_as_of=_register(today_as_of), liveness=OK_LIVE, lag=OK_LAG,
+    )
     assert not v.red
 
 
-def test_watchdog_turns_red_when_schedule_did_not_run_for_n_hours() -> None:
-    # подмена «расписание не ходило 48 часов»: журнал тот же, «сейчас» уехало вперёд
-    v = s.evaluate_watchdog(_records(D.replace(hour=8, minute=35)), D.replace(day=1, month=10, hour=8),
-                            liveness=OK_LIVE, lag=OK_LAG)
+def test_watchdog_red_when_register_is_stale_even_if_journal_is_fresh() -> None:
+    """Расхождение журнала и регистра решает РЕГИСТР: прогон «ходил», а слепок не принят — красный."""
+    yesterday = datetime(2026, 9, 28, 8, 31)
+    v = s.evaluate_watchdog(
+        _records(D.replace(hour=8, minute=35)), D.replace(hour=12),
+        register_as_of=_register(yesterday), liveness=OK_LIVE, lag=OK_LAG,
+    )
     assert v.red
-    assert {c.name for c in v.checks if c.status == "failed"} == {"schedule_alive", "fresh_success"}
+    assert {c.name for c in v.checks if c.status == "failed"} == {"fresh_register"}
 
 
-def test_watchdog_red_on_empty_journal_not_silent_green() -> None:
-    assert s.evaluate_watchdog([], D, liveness=OK_LIVE, lag=OK_LAG).red
+def test_watchdog_red_when_register_unreachable() -> None:
+    """GET /batches не отвечен — наблюдение не состоялось: красный, а не тихий зелёный."""
+    v = s.evaluate_watchdog(
+        _records(D.replace(hour=8, minute=35)), D.replace(hour=12),
+        register_as_of=None, liveness=OK_LIVE, lag=OK_LAG,
+    )
+    assert v.red
+    assert {c.name for c in v.checks if c.status == "failed"} == {"fresh_register"}
+
+
+def test_watchdog_green_on_empty_journal_when_register_is_fresh() -> None:
+    """Потерянный кэш раннера (пустой журнал) НЕ красит сторож при свежем регистре (вариант А)."""
+    v = s.evaluate_watchdog(
+        [], D.replace(hour=12),
+        register_as_of=_register(D.replace(hour=8, minute=31)), liveness=OK_LIVE, lag=OK_LAG,
+    )
+    assert not v.red
+
+
+def test_watchdog_red_when_journal_exists_but_schedule_did_not_run_today() -> None:
+    """Журнал ходил и перестал: красный даже при свежем регистре (его мог обновить ручной прогон)."""
+    yesterday_rec = _records(datetime(2026, 9, 28, 8, 35))
+    v = s.evaluate_watchdog(
+        yesterday_rec, D.replace(hour=12),
+        register_as_of=_register(D.replace(hour=8, minute=31)), liveness=OK_LIVE, lag=OK_LAG,
+    )
+    assert v.red and {c.name for c in v.checks if c.status == "failed"} == {"schedule_alive"}
 
 
 def test_watchdog_red_on_dead_liveness_and_on_overdue_lag() -> None:
     recs = _records(D.replace(hour=8, minute=35))
+    reg = _register(D.replace(hour=8, minute=31))
     dead = CheckResult("propagation", "failed", "0 из 20")
-    assert s.evaluate_watchdog(recs, D.replace(hour=12), liveness=dead, lag=OK_LAG).red
+    assert s.evaluate_watchdog(recs, D.replace(hour=12), register_as_of=reg, liveness=dead, lag=OK_LAG).red
     lag = {"limit_hours": 24.0, "over_limit": [{"document": "X"}], "pairs_checked": 4}
-    assert s.evaluate_watchdog(recs, D.replace(hour=12), liveness=OK_LIVE, lag=lag).red
+    assert s.evaluate_watchdog(recs, D.replace(hour=12), register_as_of=reg, liveness=OK_LIVE, lag=lag).red
 
 
-def test_watchdog_red_when_only_failures_recorded_recently() -> None:
-    recs = [{"recorded_at": D.replace(hour=9).isoformat(), "run_date": D.date().isoformat(), "status": "not_arrived"}]
-    v = s.evaluate_watchdog(recs, D.replace(hour=12), liveness=OK_LIVE, lag=OK_LAG)
-    assert v.red and [c.name for c in v.checks if c.status == "failed"] == ["fresh_success"]
+# ── чтение регистра: GET /batches (вариант А, фикстуры без сети) ─────────────────────────────────
+# Подставные учётные данные собираются выражением, а не строковым литералом — по правилу
+# `secret-scan` (тот же приём, что tests/unit/test_publish_idempotency.py).
+
+_STUB_CREDENTIAL = "x" * 8
+_STUB_JWT = "stub.jwt.from-mock-transport"
 
 
-def test_watchdog_red_at_noon_when_only_yesterday_ran() -> None:
-    # вчерашний прогон в 08:35 к 12:00 сегодня старше 27 ч: допуск «в часах» это пропускал (ревью 109, S1)
-    yesterday = _records(datetime(2026, 9, 28, 8, 35))
-    v = s.evaluate_watchdog(yesterday, D.replace(hour=12), liveness=OK_LIVE, lag=OK_LAG)
-    assert v.red and {c.name for c in v.checks if c.status == "failed"} == {"schedule_alive", "fresh_success"}
+class _Settings:
+    base_url = "https://service.invalid"
+    user = "кто-то"
+    password = _STUB_CREDENTIAL
+    token: str | None = None
+    timeout_seconds = 5.0
+
+
+def _batch(capture_id: int, as_of: str, status: str = "accepted", grain: str = "summary") -> dict:
+    return {"capture_id": capture_id, "as_of": as_of, "status": status, "grain": grain, "row_count": 10}
+
+
+def _client(handler) -> object:
+    import httpx
+
+    return httpx.Client(transport=httpx.MockTransport(handler), base_url="https://service.invalid")
+
+
+def _login_ok(request: httpx.Request) -> httpx.Response | None:
+    """Логин-ветка фикстуры: готовый токен всем запросам с путём `/auth/login`."""
+    if request.url.path.endswith("/auth/login"):
+        return httpx.Response(200, json={"access_token": _STUB_JWT})
+    return None
+
+
+def test_fetch_accepted_as_of_single_page_with_login_flow() -> None:
+    import httpx
+
+    seen_auth = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/login"):
+            seen_auth.append(request)
+            return httpx.Response(200, json={"access_token": _STUB_JWT})
+        assert request.url.params["grain"] == "summary"
+        assert request.url.params["limit"] == "50"
+        assert request.headers["Authorization"] == f"Bearer {_STUB_JWT}"
+        return httpx.Response(200, json=[
+            _batch(37, "2026-09-24T08:31:41"),
+            _batch(36, "2026-08-25T08:59:55", grain="detail"),
+            _batch(35, "2026-08-19T08:57:38", status="rejected"),
+        ])
+
+    out = s.fetch_accepted_as_of(_Settings(), client=_client(handler))
+    assert seen_auth, "без токена клиент обязан войти логином"
+    assert out == [datetime(2026, 9, 24, 8, 31, 41)]  # только accepted нужной гранулярности
+
+
+def test_fetch_accepted_as_of_pages_until_short_page() -> None:
+    import httpx
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        early = _login_ok(request)
+        if early is not None:
+            return early
+        offset = int(request.url.params["offset"])
+        calls.append(offset)
+        page = [_batch(1000 + offset + i, "2026-09-29T08:31:41") for i in range(3)]
+        if offset >= 6:
+            page = page[:1]  # короткая страница — конец
+        return httpx.Response(200, json={"items": page})  # обёртка тоже допустима
+
+    out = s.fetch_accepted_as_of(_Settings(), client=_client(handler), page_size=3)
+    assert calls == [0, 3, 6]
+    assert len(out) == 7
+
+
+def test_fetch_accepted_as_of_fails_loud_on_unexpected_shape() -> None:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        early = _login_ok(request)
+        if early is not None:
+            return early
+        return httpx.Response(200, json={"unexpected": True})
+
+    with pytest.raises(ValueError, match="неожиданная форма"):
+        s.fetch_accepted_as_of(_Settings(), client=_client(handler))
+
+
+def test_fetch_accepted_as_of_uses_ready_token_without_login() -> None:
+    import httpx
+
+    class _TokenSettings(_Settings):
+        token = _STUB_JWT
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == f"Bearer {_STUB_JWT}"
+        return httpx.Response(200, json=[_batch(1, "2026-11-02T08:10:00")])
+
+    out = s.fetch_accepted_as_of(_TokenSettings(), client=_client(handler))
+    assert out == [datetime(2026, 11, 2, 8, 10)]
 
 
 def test_non_batch_as_of_source_does_not_signal() -> None:
@@ -232,15 +509,3 @@ def test_non_batch_as_of_source_does_not_signal() -> None:
     meta.as_of_source = "latest"
     rec = s.build_record(recorded_at=D, status="ok", arrival=_arrival(), window=WINDOW, meta=meta)
     assert rec["batch_closed_at"] is None and rec["deviation"]["status"] == "not_applicable"
-
-
-def test_capture_argv_flags_exist_in_real_cli() -> None:
-    from click.testing import CliRunner
-
-    from src.cli import cli
-
-    env = {"CAPTURE_DATE1": "a", "CAPTURE_DATE2": "b", "CAPTURE_DATE3": "c",
-           "CAPTURE_SHIPPING_END1": "d", "CAPTURE_SHIPPING_END2": "e", "CAPTURE_PUBLISH": "1"}
-    flags = {x for x in s.capture_argv(env) if x.startswith("--")}
-    help_text = CliRunner().invoke(cli, ["capture", "--help"]).output
-    assert flags and all(f in help_text for f in flags)

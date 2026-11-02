@@ -39,6 +39,9 @@ default:
 check:
   stage: check
   rules:
+    # В расписании check не идёт (окно 120, N7) — по той же причине, что test.
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
     - exists:
         - scripts/ci/check.sh
   script:
@@ -54,6 +57,10 @@ test:
     - job: check
       optional: true
   rules:
+    # В расписании test не идёт (окно 120, N7): красный или медленный test не должен срывать
+    # утреннюю выгрузку — гейты кода и прод-прогон независимы. run_batch needs test optional.
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
     - exists:
         - scripts/ci/test.sh
   script:
@@ -95,9 +102,15 @@ run_batch:
     # ничего не запускает (виден пустой пайплайн), а не молча запускает не то:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_KIND == "capture" && $CI_COMMIT_BRANCH == "main"'
       when: on_success
-    # Ручной запуск из main:
+    # Расписание без SCHEDULE_KIND=capture не даёт НИЧЕГО — в том числе ручную кнопку
+    # (should-fix ревью 109, круг 2: раньше оно проваливалось в manual-правило).
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    # Ручной запуск из main — неблокирующая кнопка (окно 120, N6): manual-джоб без
+    # allow_failure держал бы пайплайн каждого push в ожидании нажатия.
     - if: '$CI_COMMIT_BRANCH == "main"'
       when: manual
+      allow_failure: true
     - when: never
   # 30 — версия принята, но момент закрытия батча вышел за наблюдаемое окно: жёлтый, а не красный.
   allow_failure:

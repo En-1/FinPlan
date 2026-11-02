@@ -1239,6 +1239,12 @@
   `ДатаОкончанияОтгрузки1` = 20.06, `ДатаОкончанияОтгрузки2` = 01.11, `ТД` = 30.09) **совпали с правилом по
   всем шести пунктам** (`specs/006-operator-sheets/measurement-115.md`, п. 5). Одна дата; эталон 07.09 давал
   `ДатаОкончанияОтгрузки2` +1 — решение владельца «+2» оставлено, реализация — следующее окно.
+  **РЕАЛИЗОВАНО окном `120` (2026-11-02):** `derive_period(server_day)` в `src/capture/scheduled.py` —
+  даты периода выводятся из серверного момента окончания ожидания батча, статичные `CAPTURE_DATE1..3` /
+  `CAPTURE_SHIPPING_END1/2` удалены вовсе (код, `run-batch.sh`, `.gitlab-ci.yml`, тесты). Эталон 30.09
+  (6/6) + переход года (январь) + 31-е/февраль + прогон 1-го числа — параметризованный тест
+  `test_derive_period_matches_owner_reference`. `today` (ТД) без флага — тоже серверный:
+  `src/cli.py::_period_params` (блок №5, specs/003 research.md:349).
 
 - **Постоянное хранение журнала моментов синхронизации — РЕШЕНО (владелец 2026-11-02): вариант А,
   регистр захвата.** Момент синхронизации = `as_of` принятого слепка; журнал — производное регистра
@@ -1247,31 +1253,57 @@
   (сторож про «сегодня/вчера»); **«не проверено»**: что `as_of` выбирается запросом удобным образом —
   снимает окно D. Прежний текст (кэш раннера — best-effort, история теряется молча) — исходная
   находка ревью 109, S4.
+  **СНЯТО окном `120` (2026-11-02), тем же коммитом, что и код:** `GET /api/v1/fin-plan/capture/batches`
+  жив (OpenAPI сервиса: параметры `grain`/`limit`≤50/`offset`; таблица `capture_batch` БД проекта,
+  read-only через MCP: `as_of` NOT NULL, `status='accepted'`, записей 3 — один запрос покрывает весь
+  регистр). Клиент `fetch_accepted_as_of` в `src/capture/scheduled.py` (httpx, пагинация до короткой
+  страницы, только `accepted` нужной гранулярности), сторож сверяет свежесть по регистру, пустой
+  журнал при свежем регистре больше не красный; недоступность регистра — красный (код 31). Оговорка:
+  форма ответа в OpenAPI не типизирована (generic) — клиент падает громко на неожиданную форму,
+  живой авторизованный вызов не выполнялся (секретов на станции нет и не должно быть), первое живое
+  чтение — включение расписания владельцем.
 - **Доставка слепка требует `CAPTURE_PUBLISH=1` и `FINPLAN_SERVICE_*`;** ~~по умолчанию регулярный прогон
   сохраняет слепок только в `out/captures` (артефакт 30 дней). Решить значение по умолчанию.~~
   **РЕШЕНО 2026-11-02 вместе с S4:** для регулярных прогонов — `CAPTURE_PUBLISH=1` (вариант А журнала).
   Значение по умолчанию ручного прогона — назвать в брифе D. Ревью 109, S6.
+  **ЗАКРЫТО окном `120`:** умолчание в коде `_resolve_publish` — расписание (`CI_PIPELINE_SOURCE=schedule`)
+  публикует, ручной прогон — нет; явный `CAPTURE_PUBLISH` перекрывает оба. Schedule-прогон без
+  `FINPLAN_SERVICE_*` падает fail-fast ДО ожидания батча (тест
+  `test_scheduled_run_requires_service_settings_before_waiting`).
 - **`test`/`check` в утреннем расписании** блокируют `run_batch` (`needs`, optional) — красный или медленный
   `test` сорвёт выгрузку. Решить, нужны ли эти гейты в расписании. Ревью 109, N7.
+  **ЗАКРЫТО окном `120`:** `test`/`check` получили правило `CI_PIPELINE_SOURCE == "schedule" → when: never` —
+  в schedule-пайплайне их нет, `run_batch` (`needs: test, optional`) никого не ждёт (N7, умолчание
+  брифа 120, переопределяется владельцем). Тест `test_quality_jobs_do_not_run_in_schedules`.
 - **Ручной `run_batch` (`when: manual`) блокирует пайплайн каждого push в `main` upstream** до нажатия;
   поведение было и раньше. Ревью 109, N6.
+  **ЗАКРЫТО окном `120`:** manual-правило `run_batch` получило `allow_failure: true` — неблокирующая
+  кнопка; job-уровневый `allow_failure: {exit_codes: 30}` (жёлтый сигнал) сохранён. Тест
+  `test_manual_run_batch_is_non_blocking_button` (N6, умолчание брифа 120, переопределяется владельцем).
 - **Не покрыты тестами** `main()`, `watchdog()`, `probe_bi_for_watchdog` (сигнатуры сверены чтением с
   `freshness`/`readiness`); интеграционной пробы на живой BI нет. Ревью 109, N8.
 
-## Из окна 109, круг 2 ревью (PASS) — остаток одной пачкой
+## Из окна 109, круг 2 ревью (PASS) — остаток одной пачкой — ЗАКРЫТ окном `120` (2026-11-02)
 
 - **should_fix (поведение CI): расписание без `SCHEDULE_KIND` на `main` проваливается в правило `when: manual`** —
   `run_batch` появится ручной блокирующей кнопкой, а не «пустым пайплайном», как сказано в комментарии
   `.gitlab-ci.yml:94-101`. Фикс: перед ручным правилом `- if: '$CI_PIPELINE_SOURCE == "schedule"'` → `when: never`;
   в `test_schedule_without_kind_runs_nothing` — `assert not job_runs("run_batch", …)`.
+  ✓ окно 120: правило `schedule → never` перед manual; ассерт `not job_runs("run_batch", bare)` добавлен.
 - **should_fix (тесты):** не покрыты ветки `run()` — `meta is None` (rc 1, `capture_failed`), `version_is_new`,
   `not_applicable` не даёт код 30 (через `_patch_run`).
+  ✓ окно 120: `test_no_version_after_success_journals_real_rc_and_reason`, `test_idempotent_rerun_marks_version_not_new`,
+  `test_not_applicable_as_of_source_never_signals` (+ `test_broken_store_before_run_is_journaled_not_crashed`).
 - **should_fix:** в ветке `meta is None` `capture_exit_code=1`, хотя `finplan capture` вернул 0 — писать реальный `rc`
   и поле причины.
+  ✓ окно 120: `capture_exit_code=rc` (реальный 0), поле `reason: capture_ok_no_version_in_store` в записи журнала.
 - **should_fix:** `Deviation.signal` для `not_applicable` возвращает True — `status in ("early","late")`.
+  ✓ окно 120: signal = `status in ("early", "late")`; тест `test_deviation_not_applicable_does_not_signal`.
 - **nit:** `before = store.latest(grain)` читает до захвата (битая meta уронит процесс до журнала; в CI каталог не
   кэшируется, `version_is_new` там всегда True); `records[-1]["recorded_at"]` → `.get`; длинная строка списка
   переменных в `run-batch.sh:11`.
+  ✓ окно 120: `_safe_latest` — ошибка чтения уходит в журнал (`store_read_error`), не роняя прогон;
+  `records[-1].get(...)`; список переменных `run-batch.sh` укоротился удалением `CAPTURE_DATE*` и разбит построчно.
 
 ## НАЙДЕНО ОКНОМ 118 СВЕРХ МАНДАТА (гейт verify 115, 2026-11-02)
 
@@ -1286,6 +1318,9 @@
   менялись с 29.09 (окно `109`), на Linux CI зелёный по построению. Кандидат-правка окну 109-остатков:
   детект «WSL-лаунчер без дистрибутива» → `pytest.skip` (проверка вывода лаунчера или `wsl.exe --status`)
   — правка теста, не продукта.
+  **ЗАКРЫТО окном `120`:** перед запуском скрипта выполняется проба `bash -c "echo finplan_bash_ok"` —
+  лаунчер без дистрибутива (rc≠0 / нет маркера в stdout) даёт честный `pytest.skip`. Канонический
+  прогон станции после окна: `894 passed / 0 failed / 1 skipped` — skip ровно этот.
 
 ## МИНИ-ЗАДАЧА: ускорение прогона набора кода (владелец 02.11 — в следующее окно)
 

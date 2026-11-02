@@ -201,6 +201,36 @@ def _resolve_placement_source(placement_source: str | None, policy: str) -> bool
     return policy == "latest" and PLAN_BALANCES_FROM_DOCS
 
 
+def _period_params(
+    date0: datetime,
+    date1: datetime,
+    date2: datetime,
+    date3: datetime,
+    shipping_end1: datetime,
+    shipping_end2: datetime,
+    conn: pyodbc.Connection,
+    today_: datetime | None = None,
+) -> PeriodParams:
+    """Единая сборка `PeriodParams`; `today` без флага — СЕРВЕРНЫЙ момент BI, не машины прогона.
+
+    Правило — `specs/003-*/research.md:349`: ось времени прогона задаёт сервер BI (расписания CI идут
+    в UTC, сервер живёт в UTC+3, машина прогона — в любой зоне); `date.today()` клиента на границе
+    суток расходился бы с `as_of`, и метки периода уезжали классом дефекта окна 112. Явный `--today`
+    сохраняет приоритет (окно 120, блок №5).
+    """
+    from src.db.freshness import server_now  # noqa: PLC0415 — по месту, как остальные импорты команд
+
+    return PeriodParams(
+        date0=date0.date(),
+        date1=date1.date(),
+        date2=date2.date(),
+        date3=date3.date(),
+        today=today_.date() if today_ is not None else server_now(conn).date(),
+        shipping_end1=shipping_end1.date(),
+        shipping_end2=shipping_end2.date(),
+    )
+
+
 def _resolve_as_of(
     conn: pyodbc.Connection,
     *,
@@ -251,23 +281,15 @@ def extract_and_reconcile(
 ) -> None:
     """Выполнить выгрузку планов+заявок за период и обязательную сверку с источником (US1-US3)."""
     configure_logging()
-    period = PeriodParams(
-        date0=date0.date(),
-        date1=date1.date(),
-        date2=date2.date(),
-        date3=date3.date(),
-        today=date.today(),
-        shipping_end1=shipping_end1.date(),
-        shipping_end2=shipping_end2.date(),
-    )
     mssql_settings = load_mssql_settings()
     retry_settings = load_retry_settings()
-    plans_filter = PlansFilter(
-        organization_refs=(ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT), date1=period.date1
-    )
-    requests_filter = RequestsFilter(date1=period.date1)
 
     with get_connection(mssql_settings, retry_settings) as conn:
+        period = _period_params(date0, date1, date2, date3, shipping_end1, shipping_end2, conn)
+        plans_filter = PlansFilter(
+            organization_refs=(ORG_ZOLOTO_I_STIL, ORG_SILVERLIGHT), date1=period.date1
+        )
+        requests_filter = RequestsFilter(date1=period.date1)
         decision, _, _ = _resolve_as_of(
             conn, policy_opt=policy, as_of_opt=as_of_opt,
             error_hours=error_hours, warn_hours=warn_hours, period_end=None,
@@ -386,11 +408,6 @@ def build_report_cmd(
     from src.transform.sources import build_tab
 
     configure_logging()
-    period = PeriodParams(
-        date0=date0.date(), date1=date1.date(), date2=date2.date(), date3=date3.date(),
-        today=(today_.date() if today_ else date.today()),
-        shipping_end1=shipping_end1.date(), shipping_end2=shipping_end2.date(),
-    )
     req_source = load_request_balances_source(request_source)
     # Ограждение диагностического режима (фича 005, FR-013): `bridge` воспроизводит ИЗВЕСТНЫЙ дефект
     # сопоставления резерва. Публиковать такой отчёт нельзя — иначе режим для замера «до/после»
@@ -405,6 +422,9 @@ def build_report_cmd(
         )
 
     with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        period = _period_params(
+            date0, date1, date2, date3, shipping_end1, shipping_end2, conn, today_
+        )
         decision, freshness_start, thresholds = _resolve_as_of(
             conn, policy_opt=policy, as_of_opt=as_of_opt,
             error_hours=error_hours, warn_hours=warn_hours, period_end=period.date3,
@@ -667,14 +687,12 @@ def reserve_match_ab_cmd(
     from src.extract.sources.balances_src import fetch_balances
 
     configure_logging()
-    period = PeriodParams(
-        date0=date0.date(), date1=date1.date(), date2=date2.date(), date3=date3.date(),
-        today=(today_.date() if today_ else date.today()),
-        shipping_end1=shipping_end1.date(), shipping_end2=shipping_end2.date(),
-    )
     req_source = load_request_balances_source(request_source)
 
     with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        period = _period_params(
+            date0, date1, date2, date3, shipping_end1, shipping_end2, conn, today_
+        )
         decision, _freshness, _thresholds = _resolve_as_of(
             conn, policy_opt=policy, as_of_opt=as_of_opt,
             error_hours=error_hours, warn_hours=warn_hours, period_end=period.date3,
@@ -846,11 +864,6 @@ def capture_cmd(
     from src.transform.sources import build_tab
 
     configure_logging()
-    period = PeriodParams(
-        date0=date0.date(), date1=date1.date(), date2=date2.date(), date3=date3.date(),
-        today=(today_.date() if today_ else date.today()),
-        shipping_end1=shipping_end1.date(), shipping_end2=shipping_end2.date(),
-    )
     probe_settings = load_capture_probe_settings(probe_interval, probe_attempts, probe_deadline)
     thresholds = load_as_of_thresholds(None, None)
     store = LocalCaptureStore(load_capture_dir(capture_dir))
@@ -862,6 +875,9 @@ def capture_cmd(
     publisher_settings = load_publisher_settings() if publish else None
 
     with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        period = _period_params(
+            date0, date1, date2, date3, shipping_end1, shipping_end2, conn, today_
+        )
         readiness, decision, freshness = check_readiness(
             conn, probe_settings, thresholds, period_end=period.date3
         )
@@ -1165,16 +1181,14 @@ def capture_verify_cmd(
     from src.transform.sources import build_tab
 
     configure_logging()
-    period = PeriodParams(
-        date0=date0.date(), date1=date1.date(), date2=date2.date(), date3=date3.date(),
-        today=(today_.date() if today_ else date.today()),
-        shipping_end1=shipping_end1.date(), shipping_end2=shipping_end2.date(),
-    )
     store = LocalCaptureStore(load_capture_dir(capture_dir))
     meta = cast(Any, _resolve_capture(store, selector))
     captured_rows = store.rows(meta)
 
     with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        period = _period_params(
+            date0, date1, date2, date3, shipping_end1, shipping_end2, conn, today_
+        )
         tab = build_tab(
             conn, period, meta.as_of, placement_from_docs=False,
             request_source=load_request_balances_source(None),

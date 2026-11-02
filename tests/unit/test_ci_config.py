@@ -121,8 +121,26 @@ def test_schedule_without_kind_runs_nothing() -> None:
     up = {"CI_PROJECT_NAMESPACE": "org", "FINPLAN_UPSTREAM_NAMESPACE": "org"}
     bare = {"CI_PIPELINE_SOURCE": "schedule", "CI_COMMIT_BRANCH": "main"}
     assert not job_runs("watchdog", {**up, **bare})
+    # Расписание без SCHEDULE_KIND не проваливается в manual-правило run_batch: ни кнопки, ни job'а
+    # (should-fix ревью 109, круг 2; раньше здесь была только проверка schedule-правил).
+    assert not job_runs("run_batch", {**up, **bare})
     scheduled = [r for r in CI["run_batch"]["rules"] if "schedule" in r.get("if", "") and r.get("when") != "never"]
     assert scheduled and all('$SCHEDULE_KIND == "capture"' in r["if"] for r in scheduled)
+
+
+def test_manual_run_batch_is_non_blocking_button() -> None:
+    """Ручной run_batch не держит пайплайн push в ожидании нажатия (окно 120, N6)."""
+    manual = [r for r in CI["run_batch"]["rules"] if r.get("when") == "manual"]
+    assert manual and all(r.get("allow_failure") is True for r in manual)
+
+
+def test_quality_jobs_do_not_run_in_schedules() -> None:
+    """test/check в расписании не идут и не блокируют run_batch (окно 120, N7): гейты кода и
+    прод-прогон независимы — красный или медленный test не должен срывать утреннюю выгрузку."""
+    up = {"CI_PROJECT_NAMESPACE": "org", "FINPLAN_UPSTREAM_NAMESPACE": "org"}
+    for job in ("test", "check"):
+        assert not job_runs(job, {**up, **SCHEDULE_CAPTURE})
+        assert not job_runs(job, {**up, **SCHEDULE_WATCH})
 
 
 def test_run_batch_script_fails_before_the_run_on_empty_credentials(tmp_path) -> None:
@@ -132,10 +150,19 @@ def test_run_batch_script_fails_before_the_run_on_empty_credentials(tmp_path) ->
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash недоступен")
+    # WSL-лаунчер (C:\Windows\system32\bash.exe) без установленного дистрибутива отвечает
+    # диагностикой в stdout и кодом 1 — это «bash недоступен», а не провал скрипта (станционный
+    # провал окна 115→118, backlog). Проверяем работоспособность до запуска скрипта.
+    probe = subprocess.run(  # noqa: S603
+        [bash, "-c", "echo finplan_bash_ok"], capture_output=True, text=True, check=False, timeout=30,
+    )
+    if probe.returncode != 0 or "finplan_bash_ok" not in probe.stdout:
+        pytest.skip(f"bash найден ({bash}), но не исполняет команды: rc={probe.returncode}")
     proc = subprocess.run(  # noqa: S603
         [bash, str(ROOT / "scripts/ci/run-batch.sh")],
         env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=False, timeout=30,
     )
     assert proc.returncode == 1
-    assert "MSSQL_HOST" in proc.stderr and "CAPTURE_DATE1" in proc.stderr
-    assert "FINPLAN_REGISTER_HOST" in proc.stderr  # читается после ожидания батча — падать надо до него
+    assert "MSSQL_HOST" in proc.stderr and "FINPLAN_REGISTER_HOST" in proc.stderr
+    # Даты периода с окна 120 выводятся кодом (derive_period), а не переменными CI.
+    assert "CAPTURE_DATE1" not in proc.stderr

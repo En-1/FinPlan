@@ -7,9 +7,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 # Fail-fast: без кредов и периодов падаем ДО ожидания, а не через два часа.
+# Даты периода с окна 120 выводятся кодом из серверного момента (scheduled.derive_period) —
+# CAPTURE_DATE1..3 / CAPTURE_SHIPPING_END1/2 больше не существуют.
 missing=""
-for v in MSSQL_HOST MSSQL_USER MSSQL_PASSWORD FINPLAN_REGISTER_HOST FINPLAN_REGISTER_USER FINPLAN_REGISTER_PASSWORD CAPTURE_DATE1 CAPTURE_DATE2 CAPTURE_DATE3 \
-         CAPTURE_SHIPPING_END1 CAPTURE_SHIPPING_END2; do
+for v in MSSQL_HOST MSSQL_USER MSSQL_PASSWORD \
+         FINPLAN_REGISTER_HOST FINPLAN_REGISTER_USER FINPLAN_REGISTER_PASSWORD; do
   if [ -z "${!v:-}" ]; then missing="$missing $v"; fi
 done
 # Публикация в сервис fin-plan (CAPTURE_PUBLISH=1); без неё слепок остаётся локально в out/captures.
