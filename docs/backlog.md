@@ -1267,3 +1267,17 @@
 - **nit:** `before = store.latest(grain)` читает до захвата (битая meta уронит процесс до журнала; в CI каталог не
   кэшируется, `version_is_new` там всегда True); `records[-1]["recorded_at"]` → `.get`; длинная строка списка
   переменных в `run-batch.sh:11`.
+
+## НАЙДЕНО ОКНОМ 118 СВЕРХ МАНДАТА (гейт verify 115, 2026-11-02)
+
+- **Станционный, не код: `tests/unit/test_ci_config.py::test_run_batch_script_fails_before_the_run_on_empty_credentials`
+  красный на Windows-станции без WSL-дистрибутива.** `shutil.which("bash")` находит
+  `C:\WINDOWS\system32\bash.EXE` (WSL-лаунчер), skip «bash недоступен» не срабатывает; лаунчер без
+  дистрибутива пишет диагностику в **stdout** («Подсистема Windows для Linux не имеет установленных
+  дистрибутивов…», UTF-16), stderr пуст → ассерт `'MSSQL_HOST' in proc.stderr` падает. Доказано
+  (`docs/gates/115-verify.md`, круг 1): полный набор `868 passed / 1 failed / 49 deselected`
+  (32:52, HEAD `464747c`); повтор точечно стабилен; ручной вызов `bash.EXE` — RC=1, stderr пуст;
+  `git diff b7c1086..HEAD -- tests/ scripts/` пуст — тест и скрипт (`scripts/ci/run-batch.sh`) не
+  менялись с 29.09 (окно `109`), на Linux CI зелёный по построению. Кандидат-правка окну 109-остатков:
+  детект «WSL-лаунчер без дистрибутива» → `pytest.skip` (проверка вывода лаунчера или `wsl.exe --status`)
+  — правка теста, не продукта.
