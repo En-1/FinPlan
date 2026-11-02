@@ -57,6 +57,7 @@ class FakeRow:
             "fingerprint": "a" * 64,
             "checksum_qty_pcs": Decimal("1666217.000"),
             "checksum_mass_g": Decimal("1892892.432"),
+            "checksum_mass_fine_g": None,
             "unknown_group_codes": None,
             "source_diagnostics": None,
             "loaded_at": LOADED,
@@ -197,7 +198,8 @@ def test_the_query_does_not_mention_columns_that_do_not_exist() -> None:
 
     for absent in ("as_of_source", "readiness_json", "sources_json", "checksums_json", "tool_version"):
         assert absent not in _VERSIONS_SQL, f"запрос всё ещё читает несуществующую колонку {absent}"
-    for present in ("loaded_at", "loaded_by", "source_diagnostics", "checksum_qty_pcs"):
+    for present in ("loaded_at", "loaded_by", "source_diagnostics", "checksum_qty_pcs",
+                    "checksum_mass_fine_g"):
         assert present in _VERSIONS_SQL
 
 

@@ -53,9 +53,12 @@ WHERE TABLE_SCHEMA = N'dbo' AND TABLE_NAME IN (N'capture_batch', N'capture_row')
 #: просим (решение планирующего чата): всё, что не разложено по колонкам, публикация складывает в
 #: `source_diagnostics` — сервис принимает лишние ключи `meta` и хранит их дословно
 #: (`publisher.meta_payload`). Поэтому читаем оттуда, а не требуем расширения чужой таблицы.
+#: Окно 121: `checksum_mass_fine_g` — nullable-колонка соседнего контура (F8.4): NULL у
+#: версий, изданных до меры, читается как «мера не объявлена», а не как ноль.
 _VERSIONS_SQL = f"""
 SELECT capture_id, as_of, grain, status, row_count, fingerprint,
-       checksum_qty_pcs, checksum_mass_g, unknown_group_codes, source_diagnostics,
+       checksum_qty_pcs, checksum_mass_g, checksum_mass_fine_g,
+       unknown_group_codes, source_diagnostics,
        loaded_at, loaded_by
 FROM {BATCH_TABLE}
 WHERE status = N'accepted'{{grain_filter}}
@@ -169,17 +172,31 @@ def _meta_from_row(row: pyodbc.Row) -> CaptureMeta:
                 row_count=int(c["row_count"]),
                 sum_qty_pcs=Decimal(str(c["qty_pcs"])),
                 sum_mass_g=Decimal(str(c["mass_g"])),
+                # Окно 121: чистота — из диагностики (публикация кладёт её туда с окна 110). Ключа
+                # нет у версий, изданных до той поры: это «мера не объявлена»
+                # (`mass_fine_declared=False`), а не ноль — INV-5 такую версию по чистоте не
+                # проверяет (умолчание мандата: legacy без отказа).
+                sum_mass_fine_g=Decimal(str(c.get("mass_fine_g") or 0)),
+                mass_fine_declared=c.get("mass_fine_g") is not None,
             )
             for source, c in by_source.items()
         }
     else:
         # Разбивки по источникам нет — остаются итоговые колонки таблицы. Ключ `''`, а не имя одного из
         # семи источников: приписать итог конкретному источнику значило бы соврать о его составе.
+        # `checksum_mass_fine_g` nullable (схема соседнего контура, F8.4): NULL у версий, изданных
+        # до меры, честно читается как «не объявлена».
         checksums = {
             "": Checksum(
                 row_count=int(row.row_count),
                 sum_qty_pcs=Decimal(str(row.checksum_qty_pcs)),
                 sum_mass_g=Decimal(str(row.checksum_mass_g)),
+                sum_mass_fine_g=(
+                    Decimal(str(row.checksum_mass_fine_g))
+                    if row.checksum_mass_fine_g is not None
+                    else Decimal(0)
+                ),
+                mass_fine_declared=row.checksum_mass_fine_g is not None,
             )
         }
 
@@ -221,6 +238,10 @@ def _meta_from_row(row: pyodbc.Row) -> CaptureMeta:
         empty_group_rows=int(diagnostics.get("empty_group_rows") or 0),
         period_from_plan_rows=int(diagnostics.get("period_from_plan_rows") or 0),
         unresolved_period_rows=int(diagnostics.get("unresolved_period_rows") or 0),
+        # Окно 121: публикация этот ключ пока не кладёт (`publisher.py` вне границы окна) — из
+        # диагностики счётчик читается нулём той же конвенцией, что и остальные счётчики выше
+        # для версий до их введения.
+        zero_mass_rows=int(diagnostics.get("zero_mass_rows") or 0),
     )
 
 

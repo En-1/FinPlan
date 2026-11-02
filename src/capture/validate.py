@@ -189,10 +189,12 @@ def check_checksums(
     actual_rows: dict[str, int] = {}
     actual_pcs: dict[str, Decimal] = {}
     actual_mass: dict[str, Decimal] = {}
+    actual_fine: dict[str, Decimal] = {}
     for row in rows:
         actual_rows[row.source_code] = actual_rows.get(row.source_code, 0) + 1
         actual_pcs[row.source_code] = actual_pcs.get(row.source_code, Decimal(0)) + row.qty_pcs
         actual_mass[row.source_code] = actual_mass.get(row.source_code, Decimal(0)) + row.mass_g
+        actual_fine[row.source_code] = actual_fine.get(row.source_code, Decimal(0)) + row.mass_fine_g
 
     violations: list[Violation] = []
     for source in sorted(set(actual_rows) | set(checksums)):
@@ -203,17 +205,29 @@ def check_checksums(
         if source not in actual_rows:
             violations.append(Violation("INV-5", f"источник {source} есть в суммах, но не в строках"))
             continue
+        # Окно 121: чистота — четвёртое слагаемое INV-5, симметрично строкам/шт/массе.
+        # `mass_fine_declared=False` — версия, записанная до сквозной проводимости меры:
+        # проверять нечего, легаси читается без отказа (умолчание мандата). Объявленный
+        # ноль проверяется как любое другое значение.
+        fine_mismatch = (
+            declared.mass_fine_declared and declared.sum_mass_fine_g != actual_fine[source]
+        )
         if (
             declared.row_count != actual_rows[source]
             or declared.sum_qty_pcs != actual_pcs[source]
             or declared.sum_mass_g != actual_mass[source]
+            or fine_mismatch
         ):
+            declared_fine = (
+                "не объявлена" if not declared.mass_fine_declared else str(declared.sum_mass_fine_g)
+            )
             violations.append(
                 Violation(
                     "INV-5",
                     f"{source}: объявлено строк={declared.row_count}, шт={declared.sum_qty_pcs}, "
-                    f"масса={declared.sum_mass_g}; фактически строк={actual_rows[source]}, "
-                    f"шт={actual_pcs[source]}, масса={actual_mass[source]}",
+                    f"масса={declared.sum_mass_g}, чистота={declared_fine}; фактически "
+                    f"строк={actual_rows[source]}, шт={actual_pcs[source]}, масса={actual_mass[source]}, "
+                    f"чистота={actual_fine[source]}",
                 )
             )
     return violations

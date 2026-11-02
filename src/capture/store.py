@@ -91,6 +91,7 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
         "empty_group_rows": meta.empty_group_rows,
         "period_from_plan_rows": meta.period_from_plan_rows,
         "unresolved_period_rows": meta.unresolved_period_rows,
+        "zero_mass_rows": meta.zero_mass_rows,
         "sources": [
             {**asdict(s), "vintage": s.vintage.isoformat() if s.vintage else None}
             for s in meta.sources
@@ -100,6 +101,12 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
                 "row_count": c.row_count,
                 "sum_qty_pcs": str(c.sum_qty_pcs),
                 "sum_mass_g": str(c.sum_mass_g),
+                # Окно 121: чистота — четвёртое слагаемое контрольных сумм. Ключа нет ТОЛЬКО у
+                # версий, записанных до окна: их повторная запись (ретенция, `prune_rows`) обязана
+                # оставаться legacy-версией — «мера не объявлена», а не «объявлен ноль».
+                **(
+                    {"sum_mass_fine_g": str(c.sum_mass_fine_g)} if c.mass_fine_declared else {}
+                ),
             }
             for source, c in sorted(meta.checksums.items())
         },
@@ -151,6 +158,7 @@ def _meta_from_json(data: Any) -> CaptureMeta:
         empty_group_rows=int(data.get("empty_group_rows") or 0),
         period_from_plan_rows=int(data.get("period_from_plan_rows") or 0),
         unresolved_period_rows=int(data.get("unresolved_period_rows") or 0),
+        zero_mass_rows=int(data.get("zero_mass_rows") or 0),
         sources=tuple(
             SourceStamp(
                 **{
@@ -166,6 +174,11 @@ def _meta_from_json(data: Any) -> CaptureMeta:
                 row_count=int(c["row_count"]),
                 sum_qty_pcs=Decimal(c["sum_qty_pcs"]),
                 sum_mass_g=Decimal(c["sum_mass_g"]),
+                # `.get`, а не `[...]`: версии до окна 121 меры не несут — читаем как «не объявлена»
+                # (`mass_fine_declared=False`, сумма 0), INV-5 для них чистоту не проверяет.
+                # Просто ноль без маркера был бы ложным «объявлен ноль».
+                sum_mass_fine_g=Decimal(c.get("sum_mass_fine_g") or 0),
+                mass_fine_declared=c.get("sum_mass_fine_g") is not None,
             )
             for source, c in data["checksums"].items()
         },

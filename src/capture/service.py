@@ -297,6 +297,9 @@ def build_capture(
         empty_group_rows=folded.empty_group_rows,
         period_from_plan_rows=folded.period_from_plan_rows,
         unresolved_period_rows=folded.unresolved_period_rows,
+        # А3 (окно 121): тот же список `massless`, что и в предупреждении выше, — одно правило в
+        # одном месте. Счётчик наблюдаемости: payload не меняется, ноль остаётся нулём.
+        zero_mass_rows=len(massless),
     )
     logger.info(
         "Захват собран: as_of=%s, grain=%s, строк=%d, отпечаток=%s",
@@ -328,11 +331,15 @@ def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> 
         "empty_group_rows": meta.empty_group_rows,
         "period_from_plan_rows": meta.period_from_plan_rows,
         "unresolved_period_rows": meta.unresolved_period_rows,
+        "zero_mass_rows": meta.zero_mass_rows,
         "checksums": {
             source: {
                 "row_count": c.row_count,
                 "qty_pcs": str(c.sum_qty_pcs),
                 "mass_g": str(c.sum_mass_g),
+                # Окно 121: паспорт несёт чистоту. `null` — версия до сквозной проводимости
+                # (мера не объявлена); ноль был бы ложным «посчитано в ноль».
+                "mass_fine_g": str(c.sum_mass_fine_g) if c.mass_fine_declared else None,
             }
             for source, c in sorted(meta.checksums.items())
         },
