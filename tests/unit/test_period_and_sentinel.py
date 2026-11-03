@@ -19,6 +19,8 @@
 * убрать счётчик `unresolved_period_rows` — дефект мастер-данных 1С растворился бы в «пропусков нет»;
 * вернуть INV-9 к отклонению захвата при любом неразрешённом периоде — недельный слой снова не
   опубликуется из-за 14 строк, которые в отчёт не идут;
+* вернуть погашение к фильтру населения («сентинел только при исходном `use_flag = 0`», состояние до
+  окна 129) — неутверждённая заявка B5 ветки «упак» снова уронит захват по INV-9 (триаж 128);
 * сузить `_MIN_REAL_YEAR` так, что `1753-01-01` проходит — заглушка стала бы периодом «январь 1753».
 """
 
@@ -370,6 +372,12 @@ def test_the_counter_is_wired_into_the_capture_build() -> None:
         service.build_capture
     ), "счётчик не доезжает из свёртки в метаданные версии"
 
+    # Окно 129: тот же зонд для счётчика погашенных — отдельным assert, а не правкой первого:
+    # у каждого счётчика своя проводка, и молчать может любой из них независимо.
+    assert "period_unresolved_zeroed_rows=folded.period_unresolved_zeroed_rows" in inspect.getsource(
+        service.build_capture
+    ), "счётчик погашенных не доезжает из свёртки в метаданные версии"
+
 
 # --- погашение use_flag по неразрешимому периоду (решение (б) триажа 128, окно 129) ---------------
 
@@ -400,6 +408,75 @@ def test_unapproved_upak_request_is_zeroed_not_dropped() -> None:
     assert folded.rows[0].use_flag is False, "use_flag обязан быть погашен решением (б)"
     assert folded.period_unresolved_zeroed_rows == 1
     assert check_rows(folded.rows, "detail") == [], "сентинел при погашенном use_flag — не нарушение"
+
+
+def test_no_row_leaves_the_fold_without_a_period() -> None:
+    """Окно 129: `period is None` недостижим на пути построения строки — INV-9 остаётся ЗАЩИТОЙ.
+
+    Ни одна строка не покидает захват без периода: сентинел или настоящая дата — всегда, при любом
+    исходном `use_flag`. INV-9 при этом не удаляется: он ловит дефект проводки (любой другой путь
+    построения строк, который забудет сентинел) — ниже сконструированная строка без периода всё ещё
+    отклоняется, то есть защита жива, а не «переехала в fold».
+    """
+    folded = fold(
+        [
+            # Исходно use_flag = 1 (ветка «упак») — погашается решением (б).
+            tab_row(source="ЗаяНеСогл", actuality=datetime(1753, 1, 1), sender_ref=SENDER_UPAK),
+            # Исходно use_flag = 0 — сентинел, как и до окна 129 (T106).
+            tab_row(source="Остатки", actuality=datetime(1753, 1, 1)),
+            # Разрешимый период — настоящая дата, сентинел не ставится.
+            tab_row(source="Остатки", actuality=datetime(2026, 7, 15)),
+        ],
+        ctx(warehouse_names={SENDER_UPAK: "Склад упаковки ЗиС"}),
+        GROUPS,
+        "detail",
+    )
+    assert len(folded.rows) == 3, "фикстура должна давать три разных ключа"
+    assert all(r.period is not None for r in folded.rows), (
+        "ни одна строка не покидает захват без периода: сентинел или реальная дата — всегда"
+    )
+    assert folded.period_unresolved_zeroed_rows == 1
+    assert folded.unresolved_period_rows == 2, "сентинел — у погашенной и у исходно-нулевой"
+
+    # INV-9 жив как защита: строка без периода, прошедшая каким-то путём мимо fold, отклоняется.
+    from tests.contract.test_publish_payload import summary_row
+
+    assert [v.code for v in check_rows([summary_row(period=None)], "summary")] == ["INV-9"]
+
+
+def test_the_zeroed_counter_survives_the_whole_wire() -> None:
+    """Окно 129: счётчик погашенных обязан пережить круг и попасть в паспорт прогона.
+
+    Звенья — те же, что у соседнего теста сентинельного счётчика: `fold` → `CaptureMeta` → запись в
+    хранилище → чтение обратно → тело публикации → паспорт. Проверка поведением, а не подстрокой.
+    """
+    import dataclasses
+
+    from src.capture.publisher import meta_payload
+    from src.capture.service import capture_passport
+    from src.capture.store import _meta_from_json, _meta_to_json
+    from tests.contract.test_publish_payload import meta_for
+
+    folded = fold(
+        [tab_row(source="ЗаяНеСогл", actuality=datetime(1753, 1, 1), sender_ref=SENDER_UPAK)],
+        ctx(warehouse_names={SENDER_UPAK: "Склад упаковки ЗиС"}),
+        GROUPS,
+        "detail",
+    )
+    assert folded.period_unresolved_zeroed_rows == 1, "звено 1: свёртка считает и отдаёт число"
+
+    meta = dataclasses.replace(meta_for("detail"), period_unresolved_zeroed_rows=1)
+    assert meta.period_unresolved_zeroed_rows == 1
+
+    written = _meta_to_json(meta)
+    assert written["period_unresolved_zeroed_rows"] == 1
+    assert _meta_from_json(written).period_unresolved_zeroed_rows == 1
+
+    payload = meta_payload(meta)["source_diagnostics"]  # type: ignore[index]
+    assert payload["period_unresolved_zeroed_rows"] == 1  # type: ignore[index]
+
+    passport = capture_passport(meta, published=None)
+    assert passport["period_unresolved_zeroed_rows"] == 1, "паспорт называет погашение вслух"
 
 
 def test_the_plan_lookup_is_cut_off_by_as_of() -> None:
