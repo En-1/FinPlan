@@ -1,6 +1,7 @@
 -r src/requirements.txt
-pytest>=8.0,<9
-pytest-xdist>=3,<4
-ruff>=0.6,<1
-mypy>=1.10,<2
+# пин = воспроизводимость линии станция↔CI (окно 124, 03.11: CI ставил ruff 0.17.3 → 142 ошибки на чистом для 0.15.22 коде); обновление ruff до 0.17 — backlog
+pytest==8.4.2
+pytest-xdist==3.8.0
+ruff==0.15.22
+mypy==1.20.2
 pyyaml>=6,<7
