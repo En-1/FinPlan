@@ -1,5 +1,6 @@
 """`.gitlab-ci.yml` (окно 109): правило fork_guard на двух контурах, resource_group, сторож, сигнал 30.
 Окно 123: образ job'ов — у каждого job'а с bash-скриптом эффективный `image: python:*-slim`.
+Окно 125: ODBC — job'ы с pyodbc ставят unixodbc+msodbcsql18 (`install-odbc.sh`) в before_script.
 
 Правила GitLab вычисляет сам GitLab; здесь — минимальный вычислитель подмножества синтаксиса, которое
 реально использует файл (`$VAR`, `null`, строки, `==`, `!=`, `&&`, `||`). Он даёт основание утверждению
@@ -213,3 +214,32 @@ def test_run_batch_script_fails_before_the_run_on_empty_credentials(tmp_path) ->
     assert "MSSQL_HOST" in proc.stderr and "FINPLAN_REGISTER_HOST" in proc.stderr
     # Даты периода с окна 120 выводятся кодом (derive_period), а не переменными CI.
     assert "CAPTURE_DATE1" not in proc.stderr
+
+
+# ── Окно 125: ODBC-драйвер для pyodbc в CI ──────────────────────────────────────────────────
+# python:3.13-slim не содержит ни unixODBC, ни MS-драйвера: `import pyodbc` падает
+# `ImportError: libodbc.so.2` (job 105699, пайплайн 13452). Job'ы, исполняющие pyodbc, ставят
+# драйвер скриптом install-odbc.sh. Job-level before_script заменяет default целиком, поэтому
+# проверяется эффективный список (job или default). Отрицательных утверждений про check/observe
+# намеренно нет: оброс ли job pyodbc — факт живого кода, а не конфигурации.
+
+PYODBC_JOBS = ("test", "run_batch", "watchdog")
+
+
+def _effective_before_script(job: str) -> list[str]:
+    return CI[job].get("before_script", (CI.get("default") or {}).get("before_script", []))
+
+
+@pytest.mark.parametrize("job", PYODBC_JOBS)
+def test_pyodbc_jobs_install_odbc_driver(job: str) -> None:
+    """test/run_batch/watchdog ставят unixODBC+msodbcsql18: без драйвера pyodbc не импортируется
+    в slim-образе (окно 125). Статическая проверка распарсенного YAML, не текста файла."""
+    assert any("install-odbc.sh" in str(step) for step in _effective_before_script(job)), (
+        f"{job}: before_script не вызывает scripts/ci/install-odbc.sh — pyodbc упадёт "
+        "ImportError: libodbc.so.2 (окно 125)"
+    )
+
+
+def test_install_odbc_script_exists() -> None:
+    """Носитель установки ODBC есть в репозитории (окно 125)."""
+    assert (ROOT / "scripts/ci/install-odbc.sh").exists()
