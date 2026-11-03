@@ -19,9 +19,32 @@ stages:
   - run_batch
   - observe
 
+# Раннер кэширует только пути внутри $CI_PROJECT_DIR — кэш pip кладём в проект (окно 123).
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
 default:
+  # Образ job'ов (окно 123): python:3.13-slim — минор совпадает со станцией (Python 3.13.3), debian —
+  # bash есть по построению. Без image: раннер подставляет свой дефолт docker:27 (alpine, без bash):
+  # первый прогон расписания 03.11 упал exit 127 `/bin/sh: bash: not found` (пайплайны 13417/13427).
+  # Регресс ловит tests/unit/test_ci_config.py.
+  image: python:3.13-slim
   tags:
     - int_service
+  # Зависимости для job'ов, где исполняются scripts/ci/*.sh: скрипты зовут ruff/mypy/pytest и
+  # `python -m src.capture.*` — без установки job падает на ModuleNotFoundError. requirements-dev.txt
+  # тянет src/requirements.txt.
+  before_script:
+    - python -m pip install -r requirements-dev.txt
+  # Кэш pip наследуют job'ы БЕЗ своего cache: (job-level полностью перебивает default). Кэш журнала
+  # run_batch/watchdog (finplan-sync-journal) не затронут — там зависимости ставятся из сети.
+  cache:
+    key:
+      files:
+        - requirements-dev.txt
+        - src/requirements.txt
+    paths:
+      - .cache/pip
 
 # Guard: host-мутирующие job'ы (run_batch/observe/watchdog) идут ТОЛЬКО в upstream-проекте.
 # Fail-safe по умолчанию: job включается, лишь когда в проекте задана переменная

@@ -1,4 +1,5 @@
 """`.gitlab-ci.yml` (окно 109): правило fork_guard на двух контурах, resource_group, сторож, сигнал 30.
+Окно 123: образ job'ов — у каждого job'а с bash-скриптом эффективный `image: python:*-slim`.
 
 Правила GitLab вычисляет сам GitLab; здесь — минимальный вычислитель подмножества синтаксиса, которое
 реально использует файл (`$VAR`, `null`, строки, `==`, `!=`, `&&`, `||`). Он даёт основание утверждению
@@ -73,6 +74,52 @@ SCHEDULE_WATCH = {"CI_PIPELINE_SOURCE": "schedule", "CI_COMMIT_BRANCH": "main", 
 
 def test_no_placeholder_left() -> None:
     assert "CHANGE_ME" not in (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
+
+
+# ── Окно 123: образ job'ов (bash + python) ───────────────────────────────────────────────────
+# Первый прогон включённого расписания 03.11 упал exit 127 (`/bin/sh: bash: not found`): без image:
+# раннер подставляет свой дефолт docker:27 (alpine, без bash). Регресс ловится статически: у каждого
+# job'а, исполняющего scripts/ci/*.sh, обязан быть эффективный образ python:*-slim (debian — bash по
+# построению). Проверяется распарсенный YAML, а не текст файла — форматирование тест не ломает.
+
+SCRIPT_JOBS = ("check", "test", "run_batch", "watchdog", "observe")
+
+
+def _image_ref(image: object) -> str:
+    """`image:` как строка `repo[:tag]` без digest; dict-форма (`{name: ...}`) сводится к ней."""
+    if isinstance(image, dict):
+        image = image.get("name", "")
+    return str(image or "").split("@", 1)[0].strip()
+
+
+def _effective_image(job: str) -> object:
+    """Job-level `image` перебивает default; нет ни того, ни другого — None: раннер подставит свой."""
+    return CI[job].get("image", (CI.get("default") or {}).get("image"))
+
+
+@pytest.mark.parametrize("job", SCRIPT_JOBS)
+def test_script_jobs_have_bash_python_image(job: str) -> None:
+    """У каждого job'а с bash-скриптом — эффективный image: python:<minor>-slim (окно 123).
+
+    Не None (иначе раннер подставит docker:27/alpine без bash), базовый образ — python, тег — slim,
+    без alpine: bash присутствует по построению образа (debian). Registry-префикс и digest допускаются;
+    форматирование yaml не влияет — проверка идёт по распарсенным значениям.
+    """
+    ref = _image_ref(_effective_image(job))
+    assert ref, (
+        f"у job {job} нет image: (job или default) — раннер подставит свой дефолт docker:27 "
+        "(alpine, без bash): скрипт упадёт `bash: not found` (окно 123)"
+    )
+    repo, _, tag = ref.rpartition(":")
+    if "/" in tag:  # `host:5000/img` без тега: rpartition взял порт реестра, тега нет
+        repo, tag = ref, ""
+    name = repo.rsplit("/", 1)[-1].lower()  # без registry-префикса: docker.io/library/python -> python
+    assert name == "python", (
+        f"{ref}: базовый образ не python (docker:*/alpine — регресс инцидента 03.11, окно 123) — "
+        "bash и python не гарантированы"
+    )
+    assert "alpine" not in ref.lower(), f"{ref}: alpine — без bash (регресс инцидента 03.11, окно 123)"
+    assert "slim" in tag, f"{ref}: тег без -slim — нужен debian-slim (bash присутствует по построению)"
 
 
 @pytest.mark.parametrize("job", ["run_batch", "watchdog", "observe"])
