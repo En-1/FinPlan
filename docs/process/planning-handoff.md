@@ -835,6 +835,15 @@ backlog «НАЙДЕНО ОКНОМ 130»; отложено `FF_USE_NEW_BASH_EVA
 `run-batch: exit=30`, GitLab видит «exit code 30», job жёлтый (allowed), регистр принял батч;
 факт — в записку. Дальше: watchdog (можно уже), протокол 122 по фактам, окно G.
 
+**Обновление 03.11 ~22:30 — протокол приёмки `122` оформлен по фактам** (без нового окна; живая
+сверка регистра mssql_src для протокола: `capture_id=38` accepted, 897 строк,
+`checksum_mass_fine_g=972416.507`, as_of 06:12:01, загружен 17:01:21Z — записка синхронна) —
+[122-acceptance-schedule-activation.md](../handoff/122-acceptance-schedule-activation.md).
+**Э1-А ПРИНЯТО, строка свёрнута тем же коммитом.** На владельце осталось: живой ▶
+`finplan-capture` (контроль жёлтого кода-30, ранбук §6) и включение watchdog `finplan-watchdog`
+(Edit → Activated, вторник 12:00). Дальше по очереди: окно G (до 🔒 golden-master), док-пачка;
+Э2-В1 — напомнить при планировании Э2.
+
 ## Архив: состояние на ротацию 2026-09-30
 
 **Всё запушено.** Работаем по раскладке **Э1–Э4**; владение — [../adr/0001-vladenie-planom-i-put-zapisi.md](../adr/0001-vladenie-planom-i-put-zapisi.md);
