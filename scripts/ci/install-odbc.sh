@@ -30,7 +30,16 @@ apt-get install -y --no-install-recommends curl ca-certificates gnupg unixodbc
 # signed-by=/usr/share/keyrings/microsoft-prod.gpg (проверено 03.11), но Microsoft менял
 # расположение в листах — ключ в /etc/apt/keyrings/microsoft.gpg покрывает оба варианта.
 install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
+# Окно 126 (docs/task-spec-ci-mskey-2025.md): репозитории Microsoft подписаны ключом 2023
+# EE4D7792F748182B, который опубликован отдельным файлом microsoft-2025.asc; microsoft.asc —
+# только ключ 2015 (BC528686). Деарморим ОБА ключа в один keyring: официальный prod.list
+# ссылается signed-by на один файл microsoft-prod.gpg, отдельным файлом apt ключ бы не нашёл
+# (job 105724: «Missing key EE4D7792»). Ключ 2015 не удаляем — репозитории debian/11/12 могут
+# быть подписаны им. Идемпотентность: повторный запуск перезаписывает keyring тем же
+# содержимым (gpg --dearmor --yes поверх).
+curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o /tmp/microsoft.asc
+curl -fsSL https://packages.microsoft.com/keys/microsoft-2025.asc -o /tmp/microsoft-2025.asc
+cat /tmp/microsoft.asc /tmp/microsoft-2025.asc \
   | gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg
 chmod 0644 /usr/share/keyrings/microsoft-prod.gpg
 cp /usr/share/keyrings/microsoft-prod.gpg /etc/apt/keyrings/microsoft.gpg
