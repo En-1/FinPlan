@@ -271,6 +271,19 @@ def build_capture(
             UNRESOLVED_PERIOD, unresolved_period, len(rows),
         )
 
+    # Окно 129, решение (б) триажа 128: часть сентинельных строк пришла с исходным use_flag = 1
+    # (неутверждённая заявка B5, ветка «упак») — у них use_flag ПОГАШЕН, а не был нулём. Это уже
+    # не только пометка качества данных, а решение о составе отчёта, и оно обязано быть названным
+    # вслух, даже когда сентинельный сосед выше промолчал.
+    zeroed = folded.period_unresolved_zeroed_rows
+    if zeroed:
+        logger.warning(
+            "Строк с погашенным use_flag (исходно 1, период неразрешим — решение (б) триажа 128): "
+            "%d из %d — сохранены в захвате с сентинелом '%s', из отчёта исключены; число уехало "
+            "в метаданные версии (period_unresolved_zeroed_rows)",
+            zeroed, len(rows), UNRESOLVED_PERIOD,
+        )
+
     sums = checksums(rows)
     assert_valid(
         rows,
@@ -297,6 +310,7 @@ def build_capture(
         empty_group_rows=folded.empty_group_rows,
         period_from_plan_rows=folded.period_from_plan_rows,
         unresolved_period_rows=folded.unresolved_period_rows,
+        period_unresolved_zeroed_rows=folded.period_unresolved_zeroed_rows,
         # А3 (окно 121): тот же список `massless`, что и в предупреждении выше, — одно правило в
         # одном месте. Счётчик наблюдаемости: payload не меняется, ноль остаётся нулём.
         zero_mass_rows=len(massless),
@@ -331,6 +345,7 @@ def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> 
         "empty_group_rows": meta.empty_group_rows,
         "period_from_plan_rows": meta.period_from_plan_rows,
         "unresolved_period_rows": meta.unresolved_period_rows,
+        "period_unresolved_zeroed_rows": meta.period_unresolved_zeroed_rows,
         "zero_mass_rows": meta.zero_mass_rows,
         "checksums": {
             source: {

@@ -91,6 +91,7 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
         "empty_group_rows": meta.empty_group_rows,
         "period_from_plan_rows": meta.period_from_plan_rows,
         "unresolved_period_rows": meta.unresolved_period_rows,
+        "period_unresolved_zeroed_rows": meta.period_unresolved_zeroed_rows,
         "zero_mass_rows": meta.zero_mass_rows,
         "sources": [
             {**asdict(s), "vintage": s.vintage.isoformat() if s.vintage else None}
@@ -158,6 +159,7 @@ def _meta_from_json(data: Any) -> CaptureMeta:
         empty_group_rows=int(data.get("empty_group_rows") or 0),
         period_from_plan_rows=int(data.get("period_from_plan_rows") or 0),
         unresolved_period_rows=int(data.get("unresolved_period_rows") or 0),
+        period_unresolved_zeroed_rows=int(data.get("period_unresolved_zeroed_rows") or 0),
         zero_mass_rows=int(data.get("zero_mass_rows") or 0),
         sources=tuple(
             SourceStamp(

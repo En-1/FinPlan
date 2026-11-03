@@ -238,6 +238,9 @@ def _meta_from_row(row: pyodbc.Row) -> CaptureMeta:
         empty_group_rows=int(diagnostics.get("empty_group_rows") or 0),
         period_from_plan_rows=int(diagnostics.get("period_from_plan_rows") or 0),
         unresolved_period_rows=int(diagnostics.get("unresolved_period_rows") or 0),
+        # Окно 129: счётчик погашенных use_flag; для версий до окна читается нулём —
+        # той же конвенцией, что и остальные счётчики выше.
+        period_unresolved_zeroed_rows=int(diagnostics.get("period_unresolved_zeroed_rows") or 0),
         # Окно 121: публикация этот ключ пока не кладёт (`publisher.py` вне границы окна) — из
         # диагностики счётчик читается нулём той же конвенцией, что и остальные счётчики выше
         # для версий до их введения.

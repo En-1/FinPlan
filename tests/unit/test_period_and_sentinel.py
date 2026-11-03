@@ -48,13 +48,16 @@ GROUPS = {
 REGISTER = {"00002": ("Массовка", True), "00005": ("Цепи", True)}
 
 
-def ctx(plan_shipping_end: dict[bytes, date] | None = None) -> TransformContext:
+def ctx(
+    plan_shipping_end: dict[bytes, date] | None = None,
+    warehouse_names: dict[bytes, str] | None = None,
+) -> TransformContext:
     return TransformContext(
         ks_attr={},
         channel_flags={},
         shish={},
         nom_attrs={},
-        warehouse_names={},
+        warehouse_names=warehouse_names or {},
         plan_shipping_end=plan_shipping_end or {},
     )
 
@@ -65,6 +68,7 @@ def tab_row(
     actuality: datetime | None = None,
     plan_ref: bytes | None = None,
     group_ref: bytes | None = GROUP_REF,
+    sender_ref: bytes | None = None,
 ) -> TabRow:
     return TabRow(
         source=source,  # type: ignore[arg-type]
@@ -77,7 +81,7 @@ def tab_row(
         period=period,
         request_ref=None,
         plan_ref=plan_ref,
-        warehouse_sender_ref=None,
+        warehouse_sender_ref=sender_ref,
         auto_placement=None,
         auto_reservation=None,
         cw_channel_ref=None,
@@ -251,17 +255,27 @@ def test_the_sentinel_is_not_a_plausible_month() -> None:
     assert folded.rows[0].period == UNRESOLVED_PERIOD
 
 
-def test_a_row_that_goes_to_the_report_still_drops_the_capture() -> None:
-    """Сентинел допустим ТОЛЬКО при `use_flag = 0`: иначе строка попала бы в сводную и в запись этапа 3.
+def test_a_row_that_goes_to_the_report_is_zeroed_not_dropped() -> None:
+    """Окно 129, решение (б) триажа 128: неразрешимый период гасит `use_flag` при любом исходе.
 
-    Красная на мутации «снять ограничение `use_flag = 0`»: `ФактПлан` даёт `Биром = 1` по первой же
-    ветви, период не разрешается ни одним уровнем — и захват обязан упасть, а не подставить сентинел.
+    Прежняя редакция этого теста («строка отчёта с неразрешимым периодом роняет захват по INV-9»)
+    валила прогон каждый вторник на неутверждённых заявках B5 с нулевой `ДатаАктуальности` — данных,
+    нормальных для 1С. Теперь `ФактПлан` без единой даты (ветвь 1 `compute_birom` → исходный
+    `use_flag = 1`) погашается: сентинел + `use_flag = 0`, INV-9 молчит. Ограничение T106 при этом
+    держится усиленно: сентинела без погашенного флага в захвате не бывает — см. соседний тест
+    про INV-9 на сконструированной строке.
     """
-    folded = fold([tab_row(source="ФактПлан")], ctx(), GROUPS, "summary")
-    assert folded.rows[0].use_flag is True, "фикстура должна давать строку отчёта"
-    assert folded.rows[0].period is None, "строке отчёта сентинел не ставится"
-    assert folded.unresolved_period_rows == 0
-    assert [v.code for v in check_rows(folded.rows, "summary")] == ["INV-9"]
+    folded = fold([tab_row(source="ФактПлан")], ctx(), GROUPS, "detail")
+    assert folded.rows[0].use_flag is False, "use_flag обязан быть погашен решением (б)"
+    assert folded.rows[0].period == UNRESOLVED_PERIOD
+    assert folded.period_unresolved_zeroed_rows == 1
+    assert folded.unresolved_period_rows == 1, "погашенная строка — подмножество сентинельных"
+    assert check_rows(folded.rows, "detail") == [], "сентинел при погашенном use_flag — не нарушение"
+
+    # Сводная гранулярность погашенную строку не получает вовсе: она больше не идёт в отчёт
+    # (контракт §3 — тот же фильтр `fold`, что и для строк с исходным use_flag = 0).
+    summary = fold([tab_row(source="ФактПлан")], ctx(), GROUPS, "summary")
+    assert summary.rows == [], "погашенная строка обязана покинуть сводную гранулярность"
 
 
 def test_invariant_rejects_the_sentinel_on_a_row_of_the_report() -> None:
@@ -355,6 +369,37 @@ def test_the_counter_is_wired_into_the_capture_build() -> None:
     assert "unresolved_period_rows=folded.unresolved_period_rows" in inspect.getsource(
         service.build_capture
     ), "счётчик не доезжает из свёртки в метаданные версии"
+
+
+# --- погашение use_flag по неразрешимому периоду (решение (б) триажа 128, окно 129) ---------------
+
+#: Склад-отправитель ветки «упак» (`compute_birom`, ветвь 6): `_like(sender, "упак") → 1`.
+SENDER_UPAK = b"\x11" * 16
+
+
+def test_unapproved_upak_request_is_zeroed_not_dropped() -> None:
+    """Регресс критерия 1 мандата 129 (триаж 128, решение владельца (б) от 03.11 17:00).
+
+    Класс строк: неутверждённая заявка B5 (`ЗаяНеСогл`), `ДатаАктуальности` — нулевая дата 1С
+    (`1753-01-01`), плана нет — уровни 1–3 правила §4.1 дают `None`. Исходный `use_flag = 1`
+    (ветка «упак»: склад-отправитель «Склад упаковки ЗиС»). Замер триажа: заявки 0178828642 и
+    ЗС00388034 — расписание падало на них каждый вторник.
+
+    До окна 129 такая строка роняла захват по INV-9 (`period is None` при `use_flag = 1`).
+    Решение (б): строка СОХРАНЯЕТСЯ в захвате с сентинелом и погашенным `use_flag = 0` —
+    полнота регистра не зависит от качества мастер-данных 1С.
+    """
+    folded = fold(
+        [tab_row(source="ЗаяНеСогл", actuality=datetime(1753, 1, 1), sender_ref=SENDER_UPAK)],
+        ctx(warehouse_names={SENDER_UPAK: "Склад упаковки ЗиС"}),
+        GROUPS,
+        "detail",
+    )
+    assert len(folded.rows) == 1, "фикстура должна давать одну строку захвата"
+    assert folded.rows[0].period == UNRESOLVED_PERIOD
+    assert folded.rows[0].use_flag is False, "use_flag обязан быть погашен решением (б)"
+    assert folded.period_unresolved_zeroed_rows == 1
+    assert check_rows(folded.rows, "detail") == [], "сентинел при погашенном use_flag — не нарушение"
 
 
 def test_the_plan_lookup_is_cut_off_by_as_of() -> None:

@@ -125,10 +125,10 @@ def resolve_period(
             return (from_plan, True)
 
     # Ни одного уровня: ни своей даты, ни заявки, ни плана с датой отгрузки. Возвращаем `None` —
-    # решение о том, что с этим делать, принимается там, где известен `use_flag` (`to_capture_row`):
-    # строка вне отчёта получает сентинел `UNRESOLVED_PERIOD`, строка в отчёте остаётся с `None`, и её
-    # ловит INV-9. Подставлять здесь плановый месяц значило бы выдумать период, которого в данных нет
-    # (принцип I), и сделать это одинаково для обеих групп строк.
+    # решение принимается там, где известен `use_flag` (`to_capture_row`, окно 129): строка получает
+    # сентинел `UNRESOLVED_PERIOD` при ЛЮБОМ исходном `use_flag`, а `use_flag = 1` гасится в `0`
+    # (решение (б) триажа 128). Подставлять здесь плановый месяц значило бы выдумать период, которого
+    # в данных нет (принцип I), и сделать это одинаково для обеих групп строк.
     return (None, False)
 
 
@@ -146,11 +146,12 @@ def to_capture_row(
     ctx: TransformContext,
     groups: dict[bytes, AnalyticGroup],
     grain: Grain,
-) -> tuple[CaptureRow, bool]:
+) -> tuple[CaptureRow, bool, bool]:
     """Одна строка `#таб` → строка захвата нужной гранулярности (до свёртки).
 
     Второй элемент — признак «`period` выведен третьим уровнем правила» (из плана, а не из заявки);
-    он копится в счётчик метаданных версии.
+    третий — «`use_flag` погашен из-за неразрешимого периода» (окно 129, решение (б) триажа 128).
+    Оба копятся в счётчики метаданных версии.
     """
     channel = classify_channel(row, ctx)
     use_flag = compute_birom(row, channel, ctx) == 1
@@ -158,11 +159,21 @@ def to_capture_row(
     period, from_plan = resolve_period(row, ctx)
 
     # Четвёртый уровень правила — сентинел (контракт §4.1, решение владельца 2026-08-19). Он ставится
-    # ЗДЕСЬ, а не в `resolve_period`, потому что допустим только при `use_flag = 0`, а `use_flag`
-    # известен на этом шаге. Строка, идущая в отчёт, с неразрешимым периодом остаётся с `None` и роняет
-    # захват через INV-9: иначе выдуманное значение попало бы и в целевую сводную, и в запись этапа 3.
-    if period is None and not use_flag:
+    # ЗДЕСЬ, а не в `resolve_period`, потому что зависит от `use_flag`, который известен на этом шаге.
+    #
+    # Окно 129, решение (б) триажа 128 (владелец 03.11): неразрешимый период гасит `use_flag` при ЛЮБОМ
+    # исходном значении — сентинел ставится всегда, `use_flag = 1` превращается в `0`, строка
+    # сохраняется в захвате (полнота регистра), но в отчёт не идёт. Прежнее поведение (строка отчёта с
+    # `None` роняет захват через INV-9) валило расписание каждый вторник на неутверждённых заявках B5
+    # с нулевой `ДатаАктуальности` — данных, нормальных для 1С. Ограничение T106 при этом НЕ снято, а
+    # переведено из фильтра населения в инвариант: сентинел существует только при `use_flag = 0` —
+    # здесь это гарантируется конструкцией, а INV-9 проверяет то же для любых других путей построения.
+    period_zeroed = False
+    if period is None:
         period = UNRESOLVED_PERIOD
+        if use_flag:
+            use_flag = False
+            period_zeroed = True
 
     # Наименование берётся из справочника только вместе с кодом: сентинел ставится в ОБЕ колонки сразу
     # (`'00000'`, контракт §4.4). Пустым наименование быть не может — сервис отклоняет его у всех строк,
@@ -185,7 +196,7 @@ def to_capture_row(
         mass_fine_g=mass_fine_g,
     )
     if grain == "summary":
-        return (common, from_plan)
+        return (common, from_plan, period_zeroed)
     return (replace(
         common,
         request_ref=as_ref(row.request_ref),
@@ -196,7 +207,7 @@ def to_capture_row(
         cw_name=_name(ctx.cw_names, row.cw_field3_ref),
         nomenclature_ref=as_ref(row.nomenclature_ref),
         plan_type_name=_name(ctx.plan_vidplana_names, row.plan_ref),
-    ), from_plan)
+    ), from_plan, period_zeroed)
 
 
 @dataclass(frozen=True)
@@ -216,6 +227,11 @@ class FoldResult:
     empty_group_rows: int
     period_from_plan_rows: int
     unresolved_period_rows: int
+    #: Сколько строк захвата получило `use_flag = 0` ПО ГАШЕНИЮ — исходный `use_flag` был `1`
+    #: (ветка «упак» и подобные), но период не разрешился ни одним уровнем §4.1, и окно 129
+    #: (решение (б) триажа 128, владелец 03.11) требует такую строку сохранить, а не ронять захват.
+    #: Это подмножество `unresolved_period_rows`: всякая погашенная строка несёт сентинел.
+    period_unresolved_zeroed_rows: int
 
     #: Счётчики считаются по строкам **захвата** (после свёртки), а не по строкам `#таб`, — чтобы их
     #: можно было сопоставлять с `row_count` той же версии. Первая редакция считала до свёртки и давала
@@ -245,6 +261,8 @@ def fold(
     skipped_sources: dict[str, int] = {}
     #: Ключи строк захвата, в которые вложилась хотя бы одна строка `#таб` с периодом из плана.
     keys_from_plan: set[tuple[object, ...]] = set()
+    #: Ключи строк захвата, в которые вложилась строка `#таб` с погашенным `use_flag` (окно 129).
+    keys_zeroed: set[tuple[object, ...]] = set()
     for row in rows:
         # Состав захвата — СЕМЬ источников (контракт §4.3). `#таб` шире: он несёт ещё `ЗаяФакт` (в
         # расчётных показателях отчёта не участвует) и `Коррект` (исключён вместе с задокументированной
@@ -257,12 +275,14 @@ def fold(
         if row.qty_pcs is None or row.qty_pcs <= 0:
             skipped_nonpositive += 1
             continue
-        capture_row, period_from_plan = to_capture_row(row, ctx, groups, grain)
+        capture_row, period_from_plan, period_zeroed = to_capture_row(row, ctx, groups, grain)
         if grain == "summary" and not capture_row.use_flag:
             continue
         key = capture_row.key(grain)
         if period_from_plan:
             keys_from_plan.add(key)
+        if period_zeroed:
+            keys_zeroed.add(key)
         existing = acc.get(key)
         if existing is None:
             acc[key] = capture_row
@@ -281,10 +301,15 @@ def fold(
     # идущих в отчёт, — их отклонит INV-9 на следующем шаге, и считать их этим счётчиком нечего.
     # Счётчик описывает применённую конвенцию, а не отказ.
     unresolved_period_rows = sum(1 for r in result if r.period == UNRESOLVED_PERIOD)
+    # Погашенные строки — подмножество сентинельных: тот же подсчёт по ключам, что и у
+    # `period_from_plan_rows`. В `summary` структурно 0: погашенная строка имеет `use_flag = 0`
+    # и в сводную гранулярность не попадает вовсе (фильтр выше) — как и сентинельные соседи.
+    period_unresolved_zeroed_rows = sum(1 for r in result if r.key(grain) in keys_zeroed)
     logger.info(
         "Свёртка захвата (%s): строк=%d из #таб=%d (отброшено КоличествоШт<=0: %d; "
         "источников вне состава семи: %s); сентинел группы '%s' — %d строк; "
-        "период из плана (третий уровень) — %d строк; сентинел периода '%s' — %d строк",
+        "период из плана (третий уровень) — %d строк; сентинел периода '%s' — %d строк, "
+        "из них погашено use_flag=1 (окно 129) — %d строк",
         grain,
         len(result),
         len(rows),
@@ -295,12 +320,14 @@ def fold(
         period_from_plan_rows,
         UNRESOLVED_PERIOD,
         unresolved_period_rows,
+        period_unresolved_zeroed_rows,
     )
     return FoldResult(
         rows=result,
         empty_group_rows=empty_group_rows,
         period_from_plan_rows=period_from_plan_rows,
         unresolved_period_rows=unresolved_period_rows,
+        period_unresolved_zeroed_rows=period_unresolved_zeroed_rows,
     )
 
 

@@ -213,6 +213,7 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
             "empty_group_rows": meta.empty_group_rows,
             "period_from_plan_rows": meta.period_from_plan_rows,
             "unresolved_period_rows": meta.unresolved_period_rows,
+        "period_unresolved_zeroed_rows": meta.period_unresolved_zeroed_rows,
             "tool_version": meta.tool_version,
             "created_at": meta.created_at.isoformat(),
             "readiness": {
