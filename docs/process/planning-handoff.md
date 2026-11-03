@@ -651,6 +651,19 @@ sha `a2a2bc8`): job `run_batch` упал **за секунду, exit 127 `/bin/s
 статический тест регресса. После PASS — ▶ расписание вручную (полный путь до регистра), затем
 watchdog. 122/G — после зелёного повтора. Токен read_api в `.env` (`GITLAB_*`) — живёт до 10.11.
 
+**Обновление 03.11 ~12:20 — окно `123` закрыто: гейт review PASS.** Реализация (делегат-реализатор):
+инкремент `2b306fe` (`.gitlab-ci.yml`: `default.image: python:3.13-slim` + `before_script`
+pip-install + кэш pip по requirements; регресс-тест `test_script_jobs_have_bash_python_image` ×5
+job'ов; ранбук §6), заморозка `33f2b6f`, набор **911/0/1 + 49 deselected** (+5; skip станционный
+WSL тот же). Гейт `123-review` — **PASS** на `2b306fe` (вердикт `391fcef`, круг 1; must_fix пусто;
+should-fix/nit → backlog «НАЙДЕНО ОКНОМ 123»). Кэш журнала run_batch/watchdog не тронут.
+**Известный следующий слой (внесён в ранбук §6):** `python:3.13-slim` без MS ODBC-драйвера — pyodbc
+connect в CI упадёт «Driver not found»; также integration-тесты в push-пайплайне пойдут по живой БД
+(переменные Protected + main). **Push инкремента — по слову владельца** (локально: `2b306fe` →
+`33f2b6f` → `391fcef` + закрытие). После push — ▶ расписание `finplan-capture` вручную (runbook §6),
+послойный разбор дальше; приёмка 122 и окно G — после зелёного повтора. Маркер task-spec снят
+коммитом закрытия.
+
 ## Архив: состояние на ротацию 2026-09-30
 
 **Всё запушено.** Работаем по раскладке **Э1–Э4**; владение — [../adr/0001-vladenie-planom-i-put-zapisi.md](../adr/0001-vladenie-planom-i-put-zapisi.md);
