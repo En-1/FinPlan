@@ -697,6 +697,15 @@ job 105724): apt не верифицирует репозиторий Microsoft 
 backlog «НАЙДЕНО ОКНОМ 126». Пост-push: `test` проходит apt-этап → доходит до pytest (набор CI
 без xdist — ждать ~30 мин); зелёный `test` = первый живой прогон ODBC+кредов BI; затем ▶ расписание.
 
+**Обновление 03.11 ~14:15 — слой 5: платформа, не код. Действие владельца.** Пайплайн `13463`:
+apt-ключ работает, pyodbc жив, pytest пошёл — **884 passed** / 15 failed + 18 errors / 48 skipped.
+Все fail/error — `MissingSettingError: MSSQL_USER не задана`: **protected-переменные не
+подставляются — в проекте нет НИ ОДНОЙ защищённой ветки** (проверено API `protected_branches`;
+Guard-замысел «секреты Protected + main protected» сломан на ветке). Без этого и `run_batch`
+расписания не получил бы кредов. Фикс: Settings → Repository → Protected branches → `main`
+(владелец; Reporter-токен планировщика не может). После — Retry job `test`; затем ▶ расписание.
+Альтернатива «снять Protected с переменных» отвергнута: креди уйдут в любые ветки.
+
 ## Архив: состояние на ротацию 2026-09-30
 
 **Всё запушено.** Работаем по раскладке **Э1–Э4**; владение — [../adr/0001-vladenie-planom-i-put-zapisi.md](../adr/0001-vladenie-planom-i-put-zapisi.md);
