@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# unit + contract + integration (docs/process/testing-baseline.md)
-# Интеграционные тесты, которым нужна реальная БД, помечены @pytest.mark.integration и
-# автоматически скипаются, если MSSQL_HOST не задан (см. tests/conftest.py).
+# CI гонит набор КОДА (канон окна 119, docs/process/testing-baseline.md):
+#   pytest -m "not data_dependent" -n auto --durations=20
+# каталоги unit+contract+integration, xdist-параллель, без -v (форма — по канону).
+# Набор ДАННЫХ (pytest -m data_dependent: test_reserve_acceptance, test_capture_live и др.)
+# в CI не идёт: его гонит станция по надобности, MR он не гейтит.
+# Окно 127: приведение к канону — docs/handoff/127-freeze.md, мандат docs/task-spec-ci-test-suite.md.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-pytest tests/unit tests/contract tests/integration -v
+pytest tests/unit tests/contract tests/integration -m "not data_dependent" -n auto --durations=20
