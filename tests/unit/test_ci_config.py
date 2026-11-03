@@ -1,6 +1,8 @@
 """`.gitlab-ci.yml` (окно 109): правило fork_guard на двух контурах, resource_group, сторож, сигнал 30.
 Окно 123: образ job'ов — у каждого job'а с bash-скриптом эффективный `image: python:*-slim`.
 Окно 125: ODBC — job'ы с pyodbc ставят unixodbc+msodbcsql18 (`install-odbc.sh`) в before_script.
+Окно 130: проброс кода 30 — строка script run_batch завершается `|| exit $?` (eval-обёртка раннера
+схлопывает коды дочерних процессов в 1), run-batch.sh печатает фактический код в stderr.
 
 Правила GitLab вычисляет сам GitLab; здесь — минимальный вычислитель подмножества синтаксиса, которое
 реально использует файл (`$VAR`, `null`, строки, `==`, `!=`, `&&`, `||`). Он даёт основание утверждению
@@ -150,8 +152,43 @@ def test_run_batch_cannot_overlap_and_moment_signal_is_not_red() -> None:
     job = CI["run_batch"]
     assert job["resource_group"] == "finplan_capture"
     assert job["allow_failure"] == {"exit_codes": 30}
-    assert job["script"] == ["bash scripts/ci/run-batch.sh"]
+    assert job["script"] == ["bash scripts/ci/run-batch.sh || exit $?"]
     assert (ROOT / "scripts/ci/run-batch.sh").exists() and (ROOT / "scripts/ci/watchdog.sh").exists()
+
+
+# ── Окно 130: проброс сигнального кода 30 через обёртку раннера ──────────────────────────────
+# gitlab-runner 18.11 (docker/bash) исполняет каждую строку script внутри `: | eval '…'` под
+# `set -o errexit`: падение ДОЧЕРНЕГО процесса в этой обёртке теряет код — любой ≠0 становится 1
+# (факт 03.11: 30→1 в job 106252, 18→1 в 105994; на /bin/sh без bash — dash — код шёл дословно,
+# 127 в 105502). Builtin `exit $?` в конце строки обёртка пробрасывает дословно. Без `|| exit $?`
+# `allow_failure: exit_codes: 30` мёртв: GitLab видит 1 и красит job красным.
+
+
+def test_run_batch_script_line_propagates_child_exit_code() -> None:
+    """Строка script у run_batch обязана завершаться `|| exit $?` (окно 130).
+
+    Раннер оборачивает строку в `: | eval '…'` с errexit: прямой вызов дочернего bash схлопывает
+    его код в 1 — код 30 не доходит до `allow_failure: exit_codes: 30`, job красный. Регресс —
+    точное совпадение строки: любое «упрощение» до голого `bash …` возвращает баг.
+    """
+    script = CI["run_batch"]["script"]
+    assert script == ["bash scripts/ci/run-batch.sh || exit $?"], (
+        "строка script run_batch обязана быть `bash scripts/ci/run-batch.sh || exit $?` — "
+        "иначе код 30 теряется в eval-обёртке раннера и job выходит красным (окно 130)"
+    )
+
+
+def test_run_batch_shell_prints_exit_code_to_stderr() -> None:
+    """run-batch.sh печатает фактический код в stderr и выходит им (телеметрия шага А, окно 130).
+
+    Печать `run-batch: exit=$rc` — единственная телеметрия звена «python → CI»: по ней живой ▶
+    показывает, каким кодом вышел батч, ещё до того, как GitLab покрасит job.
+    """
+    text = (ROOT / "scripts/ci/run-batch.sh").read_text(encoding="utf-8")
+    assert 'python -m src.capture.scheduled run || rc=$?' in text
+    assert 'echo "run-batch: exit=$rc" >&2' in text
+    assert "exit $rc" in text
+    assert "exec python -m src.capture.scheduled run" not in text  # голый exec терял телеметрию
 
 
 def test_watchdog_is_blocking_red_and_shares_the_journal_cache() -> None:

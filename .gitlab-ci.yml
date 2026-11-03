@@ -157,7 +157,11 @@ run_batch:
     - python -m pip install -r requirements-dev.txt
     - bash scripts/ci/install-odbc.sh
   script:
-    - bash scripts/ci/run-batch.sh
+    # `|| exit $?` обязателен (окно 130): раннер исполняет строку job'а внутри `: | eval '…'`
+    # под `set -o errexit`, и падение дочернего bash в этой обёртке теряет код — любой ≠0
+    # становится 1 (факт 03.11: 30→1 в job 106252, 18→1 в 105994). Builtin `exit $?` обёртка
+    # eval пробрасывает дословно — только так код 30 доходит до `allow_failure: exit_codes: 30`.
+    - bash scripts/ci/run-batch.sh || exit $?
   artifacts:
     when: always
     paths:

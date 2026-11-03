@@ -35,4 +35,14 @@ export CAPTURE_PROBE_ATTEMPTS="${CAPTURE_PROBE_ATTEMPTS:-30}"
 export CAPTURE_PROBE_DEADLINE_MINUTES="${CAPTURE_PROBE_DEADLINE_MINUTES:-45}"
 export FINPLAN_SYNC_JOURNAL="${FINPLAN_SYNC_JOURNAL:-out/sync-journal.jsonl}"
 
-exec python -m src.capture.scheduled run
+# Не exec: выход с явным rc. Раннер (gitlab-runner 18.11, docker/bash) исполняет строку job'а внутри
+# `: | eval '<команды>'` под `set -o errexit` — падение дочернего процесса в этой обёртке bash
+# схлопывает любой код в 1 (окно 130: 30→1 в job 106252, 18→1 в 105994). Печать rc в stderr —
+# телеметрия звена (остаётся навсегда); `|| rc=$?` гасит errexit самого скрипта, чтобы печать
+# успела случиться; финальный `exit $rc` передаёт код вызывающей строке CI (`|| exit $?` в
+# .gitlab-ci.yml превращает его в builtin-exit обёртки eval — единственный вид, который она
+# пробрасывает дословно).
+rc=0
+python -m src.capture.scheduled run || rc=$?
+echo "run-batch: exit=$rc" >&2
+exit $rc
