@@ -706,6 +706,18 @@ Guard-замысел «секреты Protected + main protected» сломан 
 (владелец; Reporter-токен планировщика не может). После — Retry job `test`; затем ▶ расписание.
 Альтернатива «снять Protected с переменных» отвергнута: креди уйдут в любые ветки.
 
+**Обновление 03.11 ~15:45 — слои 5–6 закрыты. Слой 5:** владелец защитил `main` (force push — Off),
+Retry job `test` → **941 passed / 2 failed / 6 skipped / 16 errors, 0:54:03** (job 105807): креды
+пошли, ODBC и сеть работают — вся инфраструктура CI зелёная. Остаток — **слой 6**: падения =
+`data_dependent` (`test_reserve_acceptance` ×2, `test_capture_live` ×16) — `test.sh`
+greenfield-заглушкой гонил всё без марок и без xdist. **Окно `127` закрыто: review PASS** (`fbb325d`):
+`test.sh` = канон набора кода (`-m "not data_dependent" -n auto --durations=20`, цитата
+testing-baseline в вердикте). Цепочка: мандат `45c8712` → инкремент `661b39a` → заморозка
+`74d7cff` → вердикт `fbb325d`. Should-fix гейта: ожидание в заморозке 912 устарело — верное
+**916 passed / 0 failed / 0 skipped + 49 deselected** (сквозная сверка с 13465: 941−25; 49 dd =
+25 passed + 2 failed + 16 errors + 6 skipped) — контроль post-push по 916, инкремент не трогался.
+После зелёного `test`: ▶ `finplan-capture` (ранбук §6) — полный путь до регистра.
+
 ## Архив: состояние на ротацию 2026-09-30
 
 **Всё запушено.** Работаем по раскладке **Э1–Э4**; владение — [../adr/0001-vladenie-planom-i-put-zapisi.md](../adr/0001-vladenie-planom-i-put-zapisi.md);
