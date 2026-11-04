@@ -129,6 +129,61 @@ SELECT
 """
 
 
+class FdpAttributeDuplication(RuntimeError):
+    """В1 (окно 131, замер 116 п.5): >1 строки реквизита «МаркировкаПлан» у плана — отказ прогона.
+
+    `LEFT JOIN fdp` размножает строки блока пропорционально числу строк реквизита у плана: суммы мер
+    растут молча, и размножение неотличимо от корректного прогона. Вид защиты — инвариант-отказ
+    fail-fast (стиль INV-N, как у инвариантов `src/capture/validate.py`): guard выполняется ДО
+    основного запроса каждого блока, использующего `fdp` (B1/B2 здесь, обе ветки B9a в
+    `plan_balances_src`). Альтернатива (детерминированный MIN со счётчиком) отклонена: у сумм нет
+    способа отличить удвоение от роста, «тихо выбрать минимум» оправдать нечем. Замер 116 п.5:
+    8 544 строки `fdp` на 8 544 плана, дублей 0 — защита закрывает латентный случай, числа сегодня
+    не меняет.
+    """
+
+
+#: Хвост guard-запроса уникальности `fdp` (В1, окно 131). Пристраивается к СОБРАННОМУ тексту CTE —
+#: `_CTE` здесь и `_FDP` в `plan_balances_src`: условие населения НЕ копируется, guard проверяет
+#: ровно ту строку, к которой присоединяется блок. Копия хвоста одна, живёт здесь; B9a импортирует.
+FDP_DUP_GUARD_SELECT = (
+    "\nSELECT fdp.plan_ref AS plan_ref, COUNT(*) AS attr_rows\n"
+    "FROM fdp\nGROUP BY fdp.plan_ref\nHAVING COUNT(*) > 1\n"
+)
+
+
+def assert_fdp_unique_per_plan(
+    conn: pyodbc.Connection, guard_sql: str, period: PeriodParams
+) -> None:
+    """Выполнить guard уникальности `fdp` и отказаться при дублях (В1, окно 131).
+
+    `guard_sql` собирает вызывающий модуль из СВОЕЙ копии CTE: guard обязан проверять ту же строку
+    населения, к которой присоединяется блок. Параметры — ровно пара `?` внутри `fdp`
+    (`@Дата1`, `@СвойствоДМ`), тот же порядок, что у продуктивных запросов.
+    """
+    duplicates = fetch_all(conn, guard_sql, (period.date1, PROP_PLAN_DATE_MARK))
+    if duplicates:
+        sample = ", ".join(bytes(r.plan_ref).hex() for r in duplicates[:5])
+        more = f" (и ещё {len(duplicates) - 5})" if len(duplicates) > 5 else ""
+        raise FdpAttributeDuplication(
+            f"реквизит «МаркировкаПлан» встречается более одного раза у планов: {sample}{more}. "
+            "LEFT JOIN fdp умножил бы строки блока и молча завысил суммы мер — это отказ, "
+            "а не выбор одного из значений."
+        )
+
+
+def _fdp_guard_sql(as_of: datetime | None) -> str:
+    """Guard-запрос для блоков B1/B2: тот же `_CTE`, что у продуктивного запроса (В1, окно 131).
+
+    Неиспользуемый CTE `ri` оптимизатор не исполняет; текст берётся целиком, чтобы guard не мог
+    разойтись с населением блока даже правкой константы.
+    """
+    return _CTE.format(
+        cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
+        min_real_date=min_real_date_sql(),
+    ) + FDP_DUP_GUARD_SELECT
+
+
 def _params(period: PeriodParams) -> tuple[object, ...]:
     # порядок: fdp(@Дата1,@СвойствоДМ) -> SELECT CASE(@ТипНом) -> WHERE(@Дата0,@ДОО1,@ДОО2,@ВидПлана,@орг,@орг2)
     return (
@@ -179,6 +234,9 @@ def fetch_fact_plan(
     conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
 ) -> list[TabRow]:
     """B1 ФактПлан — строки #таб."""
+    # В1 (окно 131): guard ДО запроса — размножение через `fdp` обязано отказать прогон, а не
+    # молча завысить суммы. Дублей в населении сегодня нет (замер 116 п.5), проверка дешёвая.
+    assert_fdp_unique_per_plan(conn, _fdp_guard_sql(as_of), period)
     rows = fetch_all(conn, _sql(_B1_SELECT, as_of), _params(period))
     result = [_to_tab(r, "ФактПлан") for r in rows]
     logger.info("B1 ФактПлан: строк #таб=%d", len(result))
@@ -189,6 +247,9 @@ def fetch_fact_brak(
     conn: pyodbc.Connection, period: PeriodParams, as_of: datetime | None = None
 ) -> list[TabRow]:
     """B2 ФактБрак — строки #таб (только pt.КоличествоШт>0)."""
+    # В1 (окно 131): тот же guard, что у B1 — у fetch-функций нет общего вызывающего внутри границы
+    # окна, каждая точка входа защищена сама.
+    assert_fdp_unique_per_plan(conn, _fdp_guard_sql(as_of), period)
     rows = fetch_all(conn, _sql(_B2_SELECT, as_of, " AND pt.КоличествоШт > 0"), _params(period))
     result = [_to_tab(r, "ФактБрак") for r in rows]
     logger.info("B2 ФактБрак: строк #таб=%d", len(result))

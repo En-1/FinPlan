@@ -6,7 +6,10 @@
 Металл выводится из ИМЕНИ ГРУППЫ (не из `Справочники.Номенклатура.ОсновнойМеталл`) — подтверждено
 PowerQuery-запросом, которым рабочий файл оператора сегодня собирается (владелец, 2026-09-23,
 docs/contracts/operator-sheets-sample-powerquery-2026-09-23.txt). Более ранний вывод этого окна
-(металл из `ОсновнойМеталл`) отменён — см. spec.md, «Clarifications».
+(металл из `ОсновнойМеталл`) отменён — см. spec.md, «Clarifications». ИСКЛЮЧЕНИЕ — битая
+группа: там металл fallback берётся из `Номенклатура.ОсновнойМеталл` (А1, окно 131,
+решение владельца 01.11; замер 116 п.4: 121 серебряная строка листа считалась золотым
+fallback 0,585 вместо серебряного 0,925).
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from src.config.resolved_params import (
     FALLBACK_SILVER_FRACTION,
     FINENESS_LOWER_BOUND,
     FINENESS_UPPER_BOUND,
+    METAL_GOLD,
 )
 
 if TYPE_CHECKING:
@@ -31,6 +35,14 @@ Metal = Literal["Золото", "Серебро"]
 _ONE_HUNDRED = Decimal("100")
 #: Точность хранения меры — `numeric(18,3)`, как у `mass_g` (contract §4.1, `fingerprint.normalize`).
 _MASS_SCALE = Decimal("0.001")
+
+#: №6 (окно 131, решение владельца 01.11, вместе с А1): имя-карман битой группы на листе оператора.
+#: До окна нерезолвленная группа давала `""` — неразличимую пустую строку в колонке «Группа». Карман
+#: виден на листе (`operator_sheets_writer.py`), не null (фильтр PowerQuery `группа <> null` такие
+#: строки и сейчас не режет — карман меняет различимость, а не фильтрацию), не содержит «Серебро»
+#: (вывод металла из имени остаётся тотальным и даёт «Золото»), и не конфликтует с реальными именами
+#: `Справочники.АналитическиеГруппы` — последнее проверяется тестом по справочнику (интеграция).
+UNRESOLVED_GROUP_POCKET = "(без группы)"
 
 
 def metal_from_group_name(group_name: str) -> Metal:
@@ -94,11 +106,43 @@ def group_name_of(analytic_group_ref: bytes | None, ctx: "TransformContext") -> 
 
     (найдено на `/speckit-review`: тот же паттерн `ref → имя` был продублирован в
     `operator_sheets.py::_group_name` буквально — вынесено сюда, откуда оба места и так импортируют).
-    Нерезолвленная/отсутствующая ссылка — пустая строка (`metal_from_group_name("")` тотально даёт
-    `"Золото"`, не исключение).
+    Нерезолвленная/отсутствующая ссылка — имя-карман `UNRESOLVED_GROUP_POCKET` (№6, окно 131):
+    различимая строка вместо пустой. Металл из имени кармана — «Золото» (`metal_from_group_name`
+    остаётся тотальной), но ДОЛЯ чистоты при битой группе резолвится по `ОсновнойМеталл`
+    (`resolve_row_fine_result`, А1), а не по имени группы.
     """
     ref = bytes(analytic_group_ref) if analytic_group_ref else None
-    return ctx.analytic_group_names.get(ref, "") if ref else ""
+    if ref is None:
+        return UNRESOLVED_GROUP_POCKET
+    return ctx.analytic_group_names.get(ref, UNRESOLVED_GROUP_POCKET)
+
+
+def metal_from_main_metal(nomenclature_ref: bytes | None, ctx: "TransformContext") -> Metal:
+    """А1 (окно 131, решение владельца 01.11): металл по `Номенклатура.ОсновнойМеталл` при битой группе.
+
+    Золото (GUID `METAL_GOLD`, `resolved_params.py`) → «Золото» (fallback `FALLBACK_GOLD_FRACTION`);
+    любой ДРУГОЙ непустой металл → «Серебро» (fallback `FALLBACK_SILVER_FRACTION` — карман серебряного
+    fallback шире золотого: доля 0,925 для серебра и прочих металлов, ≠ золото). `ОсновнойМеталл` NULL
+    или номенклатура вне `#Ном` → «Золото» — то же поведение, что до окна (тотальный
+    `metal_from_group_name("")` давал «Золото»), зафиксировано в заморозке 131. Металл выбирает ТОЛЬКО
+    долю fallback: измеренная проба (`Содержание`) приоритетна всегда, как и до окна.
+    """
+    nom_ref = bytes(nomenclature_ref) if nomenclature_ref else None
+    attrs = ctx.nom_attrs.get(nom_ref) if nom_ref else None
+    main = attrs.main_metal_ref if attrs is not None else None
+    if main is not None and bytes(main) != METAL_GOLD:
+        return "Серебро"
+    return "Золото"
+
+
+def row_uses_main_metal(r: "TabRow", ctx: "TransformContext") -> bool:
+    """Строка берёт металл из `ОсновнойМеталл` — признак битой группы (наблюдаемость А1, окно 131).
+
+    Счётчик `metal_from_main_metal_rows` (метаданные версии, паспорт) считает строки захвата, в
+    которые вложена хотя бы одна такая строка `#таб`, — тем же правилом ключей, что
+    `period_from_plan_rows`.
+    """
+    return group_name_of(r.analytic_group_ref, ctx) == UNRESOLVED_GROUP_POCKET
 
 
 def resolve_row_fine_result(r: "TabRow", ctx: "TransformContext") -> FineResult:
@@ -106,10 +150,19 @@ def resolve_row_fine_result(r: "TabRow", ctx: "TransformContext") -> FineResult:
 
     `aggregate()` (сумма `qty_fine` на `AggRow`) и `compute_fineness_observability()` (наблюдаемость
     fallback, FR-010) вызывают ЭТУ функцию, а не переизобретают резолв — одна копия логики, не две
-    (принцип X: копия — одна, симметрия неприменима без независимого пересчёта, но и дублирования тоже
-    нет).
+    (принцип X: копия — одна, симметрия неприменима без независимого пересчёта, но и дублирования
+    тоже нет).
+
+    А1 (окно 131): при битой группе (имя-карман) металл fallback берётся из
+    `Номенклатура.ОсновнойМеталл` (`metal_from_main_metal`), а не из имени группы — до окна
+    `metal_from_group_name("")` тотально давал «Золото», и 121 серебряная строка листа считалась
+    золотым fallback 0,585 вместо 0,925 (замер 116, п.4; занижение ~37 % чистоты на строке).
     """
-    metal = metal_from_group_name(group_name_of(r.analytic_group_ref, ctx))
+    group_name = group_name_of(r.analytic_group_ref, ctx)
+    if group_name == UNRESOLVED_GROUP_POCKET:
+        metal = metal_from_main_metal(r.nomenclature_ref, ctx)
+    else:
+        metal = metal_from_group_name(group_name)
 
     nom_ref = bytes(r.nomenclature_ref) if r.nomenclature_ref else None
     fineness = ctx.nom_fineness.get(nom_ref) if nom_ref else None

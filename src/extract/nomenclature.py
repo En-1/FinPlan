@@ -95,7 +95,8 @@ SELECT
     n.Освоено                 AS mastered,
     n.ВДоработке              AS in_refinement,
     n.ОсновнойПоставщик       AS main_supplier_ref,
-    grp.Наименование          AS rarus_group_name
+    grp.Наименование          AS rarus_group_name,
+    n.ОсновнойМеталл          AS main_metal_ref
 FROM bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] AS n
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.НоменклатурныеГруппы] AS ng ON ng.Ссылка = n.НоменклатурнаяГруппа
 LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.ГруппыКПодгруппамРаруса] AS grp ON grp.Ссылка = n.ГруппаКПодгруппамРаруса
@@ -116,6 +117,8 @@ class NomenclatureAttrs:
     in_refinement: bytes | None  # ВДоработке
     main_supplier_ref: bytes | None
     rarus_group_name: str | None  # ГруппаКПодгруппамРаруса.Наименование (для «Ручник»)
+    #: А1 (окно 131): металл fallback при битой группе — `Номенклатура.ОсновнойМеталл`.
+    main_metal_ref: bytes | None = None
 
 
 def extract_nomenclature_attrs(
@@ -141,6 +144,9 @@ def extract_nomenclature_attrs(
                 in_refinement=row.in_refinement,
                 main_supplier_ref=row.main_supplier_ref,
                 rarus_group_name=row.rarus_group_name,
+                main_metal_ref=(
+                    bytes(row.main_metal_ref) if row.main_metal_ref is not None else None
+                ),
             )
     logger.info("Выгружено расширенной номенклатуры (#Ном): %d", len(result))
     return result

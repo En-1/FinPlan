@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from src.extract.nomenclature import NomenclatureFineness
+from src.extract.nomenclature import NomenclatureAttrs, NomenclatureFineness
 from src.models.tab_row import TabRow
 from src.transform.aggregate import aggregate
 from src.transform.context import TransformContext
@@ -75,3 +75,31 @@ def test_no_nomenclature_ref_still_falls_back_without_crash() -> None:
     ctx = _ctx()
     agg = aggregate([_row(nomenclature_ref=None, qty=Decimal(10))], ctx)
     assert agg[0].qty_fine <= agg[0].qty
+
+
+def test_broken_group_takes_fallback_from_main_metal_silver() -> None:
+    """А1 (окно 131): битая группа — доля fallback из `ОсновнойМеталл`, не из имени группы.
+
+    До окна такая строка получала золотой 0,585 при серебряном `ОсновнойМеталл` — главный случай
+    замера 116 п.4 (121 строка, занижение ~37 % чистоты на строке).
+    """
+    silver_attrs = NomenclatureAttrs(
+        nomenclature_ref=NOM, analytic_group_ref=None, type_ref=None, average_weight=None,
+        not_produced=None, mastered=None, in_refinement=None, main_supplier_ref=None,
+        rarus_group_name=None, main_metal_ref=b"\x07" * 16,  # любой ≠ METAL_GOLD — серебряный карман
+    )
+    ctx = _ctx(nom_attrs={NOM: silver_attrs})
+    agg = aggregate([_row(analytic_group_ref=None, qty=Decimal(10))], ctx)
+    assert agg[0].qty_fine == Decimal(10) * Decimal("0.925")
+
+
+def test_broken_group_null_main_metal_keeps_gold_fallback() -> None:
+    """NULL `ОсновнойМеталл` — золотой fallback: поведение до окна сохранено (заморозка 131)."""
+    null_attrs = NomenclatureAttrs(
+        nomenclature_ref=NOM, analytic_group_ref=None, type_ref=None, average_weight=None,
+        not_produced=None, mastered=None, in_refinement=None, main_supplier_ref=None,
+        rarus_group_name=None, main_metal_ref=None,
+    )
+    ctx = _ctx(nom_attrs={NOM: null_attrs})
+    agg = aggregate([_row(analytic_group_ref=None, qty=Decimal(10))], ctx)
+    assert agg[0].qty_fine == Decimal(10) * Decimal("0.585")

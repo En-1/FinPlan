@@ -147,6 +147,39 @@ def _subset_zayautvd(rows: list[AggRow], ctx: TransformContext) -> dict[tuple[st
     return {(channel, group, "ЗаяУтвД", period): v for (channel, group, period), v in acc.items()}
 
 
+class OperatorSheetGranularityError(RuntimeError):
+    """В2 (окно 131, замер 116 п.6): пересечение ключей листа оператора при слиянии словарей.
+
+    Ключ строки `(channel, group_name, block, period)` обязан принадлежать ровно одному слагаемому
+    правила сборки: повтор — это удвоение строки на листе (масса посчитается дважды), а не «обновление».
+    До окна `dict.update` молча перезаписывал значение последним слагаемым, и размножение было
+    неотличимо от корректной сборки. Класс — «нарушение гранулярности», отказ прогона, а не тихая
+    замена (тот же стиль отказа, что `GranularityViolation` структурного гейта запросов).
+    """
+
+
+def _absorb(
+    combined: dict[tuple[str, str, str, date], tuple[Decimal, Decimal]],
+    incoming: dict[tuple[str, str, str, date], tuple[Decimal, Decimal]],
+    origin: str,
+) -> None:
+    """Влить слагаемое правила сборки в общий словарь, ОТКАЗАВ при пересечении ключей (В2).
+
+    `origin` называет слагаемое в сообщении отказа: без имени источник коллизии пришлось бы искать
+    по шести вызовам вслепую.
+    """
+    clash = combined.keys() & incoming.keys()
+    if clash:
+        sample = ", ".join(str(k) for k in sorted(clash, key=repr)[:5])
+        more = f" (и ещё {len(clash) - 5})" if len(clash) > 5 else ""
+        raise OperatorSheetGranularityError(
+            f"пересечение ключей листа оператора при слиянии слагаемого «{origin}»: {sample}{more}. "
+            "Ключ (channel, group_name, block, period) обязан принадлежать одному слагаемому правила — "
+            "тихая перезапись скрыла бы удвоение строки."
+        )
+    combined.update(incoming)
+
+
 def build_operator_sheet_rows(
     agg_rows: list[AggRow], ctx: TransformContext, *, reporting_month: date,
 ) -> list[OperatorSheetRow]:
@@ -165,12 +198,17 @@ def build_operator_sheet_rows(
     population = _population(agg_rows, ctx, reporting_month)
 
     combined: dict[tuple[str, str, str, date], tuple[Decimal, Decimal]] = {}
-    combined.update(_sum_direct(population, ctx, _NON_EXHIBITION_ONLY_BLOCKS, exhibition=False))
-    combined.update(_sum_direct(population, ctx, _CHANNEL_SPLIT_BLOCKS, exhibition=False))
-    combined.update(_sum_direct(population, ctx, _CHANNEL_SPLIT_BLOCKS, exhibition=True))
-    combined.update(_synthetic_zayautv_exhibition(population, ctx))
-    combined.update(_sum_direct(population, ctx, _PLAIN_ALL_CHANNELS_BLOCKS, exhibition=None))
-    combined.update(_subset_zayautvd(population, ctx))
+    _absorb(combined, _sum_direct(population, ctx, _NON_EXHIBITION_ONLY_BLOCKS, exhibition=False),
+            "А1 не-выставочные, прямые блоки")
+    _absorb(combined, _sum_direct(population, ctx, _CHANNEL_SPLIT_BLOCKS, exhibition=False),
+            "А1 не-выставочные, блоки с расщеплением канала")
+    _absorb(combined, _sum_direct(population, ctx, _CHANNEL_SPLIT_BLOCKS, exhibition=True),
+            "А2 выставочные, блоки с расщеплением канала")
+    _absorb(combined, _synthetic_zayautv_exhibition(population, ctx),
+            "А3 синтезированный ЗаяУтв выставочных каналов")
+    _absorb(combined, _sum_direct(population, ctx, _PLAIN_ALL_CHANNELS_BLOCKS, exhibition=None),
+            "А5 все каналы, как есть")
+    _absorb(combined, _subset_zayautvd(population, ctx), "А6 подмножество ЗаяУтвД")
 
     rows = [
         OperatorSheetRow(

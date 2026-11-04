@@ -245,6 +245,9 @@ def _meta_from_row(row: pyodbc.Row) -> CaptureMeta:
         # диагностики счётчик читается нулём той же конвенцией, что и остальные счётчики выше
         # для версий до их введения.
         zero_mass_rows=int(diagnostics.get("zero_mass_rows") or 0),
+        # А1 (окно 131): битая группа — металл fallback из `ОсновнойМеталл`; публикации с окна кладут
+        # ключ, версии до окна читаются нулём — та же конвенция, что у `zero_mass_rows`.
+        metal_from_main_metal_rows=int(diagnostics.get("metal_from_main_metal_rows") or 0),
     )
 
 

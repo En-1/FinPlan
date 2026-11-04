@@ -67,7 +67,7 @@ from typing import Any
 import pytest
 
 from src.config import onec_conventions, resolved_params
-from src.extract.sources import plan_balances_src
+from src.extract.sources import fact_plan, plan_balances_src
 from src.extract.sources.plan_balances_src import (
     DECLARED_BLOCKS,
     BlockCensus,
@@ -395,13 +395,23 @@ def _fake_row() -> SimpleNamespace:
 
 
 def _patch_fetch(monkeypatch: pytest.MonkeyPatch, *, b9a: int, b9b: int) -> None:
-    """Подменить обращение к БД: сколько строк отдаёт каждый блок, задаёт тест."""
+    """Подменить обращение к БД: сколько строк отдаёт каждый блок, задаёт тест.
+
+    Окно 131 (В1): `fetch_plan_balances` исполняет guard уникальности `fdp` ДО запроса
+    (`assert_fdp_unique_per_plan` ходит через `fetch_all` модуля `fact_plan`) — мокаем и его:
+    «дублей нет». Тесты переписи — про B9a/B9b, не про guard (guard покрыт `test_fdp_guard.py`).
+    """
 
     def fake_fetch_all(_conn: Any, sql: str, _params: Any = None) -> list[SimpleNamespace]:
         count = b9b if "WITH opn AS" in sql else b9a
         return [_fake_row() for _ in range(count)]
 
+    def fake_guard_fetch_all(_conn: Any, sql: str, _params: Any = None) -> list[SimpleNamespace]:
+        assert "HAVING COUNT(*) > 1" in sql, "guard-запрос узнаётся по хвосту дедупликации"
+        return []
+
     monkeypatch.setattr(plan_balances_src, "fetch_all", fake_fetch_all)
+    monkeypatch.setattr(fact_plan, "fetch_all", fake_guard_fetch_all)
 
 
 def test_an_empty_b9b_is_named_in_the_census(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -99,6 +99,14 @@ def extract_shish(
         if row.parent_name and "закр" in row.parent_name.lower():
             continue
         if row.head_contractor_ref is not None:
-            result[bytes(row.warehouse_ref)] = bytes(row.head_contractor_ref)
+            head = bytes(row.head_contractor_ref)
+            existing = result.get(bytes(row.warehouse_ref))
+            # №3 (окно 131, замер 116 п.2): при >1 контрагенте одного ИНН победитель зависел от
+            # порядка строк БД — «перезапись последним». Детерминированное правило — MIN по ссылке
+            # головного контрагента: результат не зависит от порядка строк и воспроизводим
+            # (принцип III). Замер 116: ИНН с >1 различным головным — 0, правило закрывает
+            # латентный случай и чисел сегодня не меняет.
+            if existing is None or head < existing:
+                result[bytes(row.warehouse_ref)] = head
     logger.info("Выгружено складов #ШиШ (после фильтров): %d", len(result))
     return result

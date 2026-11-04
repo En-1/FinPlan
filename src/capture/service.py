@@ -284,6 +284,18 @@ def build_capture(
             zeroed, len(rows), UNRESOLVED_PERIOD,
         )
 
+    # А1 (окно 131): битая группа — доля fallback выбрана по `Номенклатура.ОсновнойМеталл`. Число
+    # уехало в метаданные версии (metal_from_main_metal_rows), но прогон обязан назвать его вслух:
+    # без этого рост золота в отчёте читался бы как данные, а не как смена конвенции.
+    from_main_metal = folded.metal_from_main_metal_rows
+    if from_main_metal:
+        logger.warning(
+            "Строк с битой группой (металл fallback из ОсновнойМеталл, А1 окна 131): "
+            "%d из %d — до окна такие строки тотально считались золотым fallback 0,585; "
+            "число уехало в метаданные версии (metal_from_main_metal_rows)",
+            from_main_metal, len(rows),
+        )
+
     sums = checksums(rows)
     assert_valid(
         rows,
@@ -314,6 +326,9 @@ def build_capture(
         # А3 (окно 121): тот же список `massless`, что и в предупреждении выше, — одно правило в
         # одном месте. Счётчик наблюдаемости: payload не меняется, ноль остаётся нулём.
         zero_mass_rows=len(massless),
+        # А1 (окно 131): битая группа — металл fallback из `ОсновнойМеталл`; берётся из уже
+        # посчитанной свёртки, не вторым проходом (тот же довод, что у `empty_group_rows`).
+        metal_from_main_metal_rows=folded.metal_from_main_metal_rows,
     )
     logger.info(
         "Захват собран: as_of=%s, grain=%s, строк=%d, отпечаток=%s",
@@ -347,6 +362,7 @@ def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> 
         "unresolved_period_rows": meta.unresolved_period_rows,
         "period_unresolved_zeroed_rows": meta.period_unresolved_zeroed_rows,
         "zero_mass_rows": meta.zero_mass_rows,
+        "metal_from_main_metal_rows": meta.metal_from_main_metal_rows,
         "checksums": {
             source: {
                 "row_count": c.row_count,

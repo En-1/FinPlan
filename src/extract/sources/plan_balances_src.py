@@ -62,6 +62,10 @@ from src.config.resolved_params import (
 from src.config.onec_conventions import min_real_date_sql
 from src.db.connection import fetch_all
 from src.db.cutoff import as_of_clause, cutoff_as_of
+from src.extract.sources.fact_plan import (
+    FDP_DUP_GUARD_SELECT,
+    assert_fdp_unique_per_plan,
+)
 from src.models.run_metadata import PeriodParams
 from src.models.tab_row import TabRow
 
@@ -371,6 +375,19 @@ def b9b_params(period: PeriodParams) -> tuple[object, ...]:
     )
 
 
+def _fdp_guard_sql(as_of: datetime | None) -> str:
+    """Guard-запрос уникальности `fdp` для веток B9a (В1, окно 131).
+
+    Собирается из СВОЕЙ копии CTE (`_FDP`), а не из `fact_plan._CTE`: guard обязан проверять ту
+    строку населения, к которой присоединяются ветки B9a. Хвост — общая единственная копия
+    `FDP_DUP_GUARD_SELECT` (владелец текста — `fact_plan`).
+    """
+    return "WITH " + _FDP.format(
+        cut_fdp=as_of_clause(as_of, "tp", "dr", "pl0"),
+        min_real_date=min_real_date_sql(),
+    ) + FDP_DUP_GUARD_SELECT
+
+
 def fetch_plan_balances(
     conn: pyodbc.Connection,
     period: PeriodParams,
@@ -379,6 +396,9 @@ def fetch_plan_balances(
     placement_from_docs: bool = False,
 ) -> PlanBalances:
     """Строки блоков B9a/B9b и перепись обоих: пустой блок обязан быть отличим от блока, которого нет."""
+    # В1 (окно 131): guard ДО запроса B9a — обе ветки (регистр и план-документы) присоединяют `fdp`,
+    # размножение обязано отказать прогон, а не молча завысить суммы. B9b `fdp` не использует.
+    assert_fdp_unique_per_plan(conn, _fdp_guard_sql(as_of), period)
     result: list[TabRow] = []
 
     b9a_sql = build_b9a_sql(as_of, from_docs=placement_from_docs)

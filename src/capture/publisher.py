@@ -214,6 +214,9 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
             "period_from_plan_rows": meta.period_from_plan_rows,
             "unresolved_period_rows": meta.unresolved_period_rows,
         "period_unresolved_zeroed_rows": meta.period_unresolved_zeroed_rows,
+        # А1 (окно 131): счётчик битой группы — металл fallback из `ОсновнойМеталл`. Для версий до
+        # окна ключа нет — читается нулём той же конвенцией, что и остальные счётчики.
+        "metal_from_main_metal_rows": meta.metal_from_main_metal_rows,
             "tool_version": meta.tool_version,
             "created_at": meta.created_at.isoformat(),
             "readiness": {
