@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from src.extract.corrections import CorrectionTotal, apply_corrections
+from src.extract.corrections import EMPTY_SERIES, CorrectionTotal, apply_corrections, extract_corrections
 from src.models.contractor_warehouse import ContractorWarehouse
 from src.models.request import RequestLine
 
@@ -50,3 +50,26 @@ def test_request_without_correction_is_unchanged() -> None:
 
     assert result == [req]
     assert result[0].has_correction is False
+
+
+def test_extract_filters_series_and_binds_empty_guid(monkeypatch) -> None:
+    """Г1 (окно 133): отбор выгрузки симметричен расчёту B7 — серия = пустой GUID (`corrections_src.py`).
+
+    Негатив: снятие фильтра серии из SQL ИЛИ сдвиг параметра-GUID (порядок связывания) красит тест —
+    до окна 133 выгрузка брала и серийные корректировки, которых нет в населении расчёта.
+    fetch_all мокается в модуле-владельце (`src.extract.corrections`) — гейтовый вызов идёт оттуда.
+    """
+    captured: dict[str, object] = {}
+
+    def fake_fetch_all(conn, sql, params):
+        captured["sql"], captured["params"] = sql, params
+        return []
+
+    monkeypatch.setattr("src.extract.corrections.fetch_all", fake_fetch_all)
+    extract_corrections(object(), date0=date(2026, 1, 1), date1=date(2026, 6, 1))
+
+    sql = " ".join(str(captured["sql"]).split())
+    params = captured["params"]
+    assert "кт.СерияНоменклатуры = ?" in sql, "фильтр серии отсутствует в выгрузке корректировок"
+    # порядок связывания: qual (статус, дата0, ОП, ОП2, дата1) → серия → main (дата1)
+    assert params[5] == EMPTY_SERIES and params.count(EMPTY_SERIES) == 1

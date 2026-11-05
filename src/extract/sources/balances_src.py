@@ -442,6 +442,10 @@ def fetch_balances(
         period, placement_from_docs=placement_from_docs, request_source=request_source
     )
     rows = fetch_all(conn, sql, tuple(params))
+    # А2 (окно 133, реестр B6/П21): NULL-масса заменяется на 0 — замена остаётся (значение мер не
+    # меняется, замер 116: 0 таких строк на моменте), но получает счётчик (прецедент 121-А3
+    # `zero_mass_rows`): тихая подстановка нуля наблюдаема, а не «отсутствует в данных».
+    zero_mass_rows = sum(1 for r in rows if r.qty_mass is None)
     result = [
         TabRow(
             source=cast(SourceKind, r.source),
@@ -455,8 +459,9 @@ def fetch_balances(
         for r in rows
     ]
     logger.info(
-        "B6 Остатки: строк #таб=%d (остатки из %s, размещение из %s, резерв по %s)",
+        "B6 Остатки: строк #таб=%d (остатки из %s, размещение из %s, резерв по %s), zero_mass_rows=%d",
         len(result), request_source, "план-документов" if placement_from_docs else "регистра",
         "КлючиАналитики" if reserve_match == "ka" else "мосту MIN (ДИАГНОСТИКА)",
+        zero_mass_rows,
     )
     return result

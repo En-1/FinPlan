@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import date
 from decimal import Decimal
 
@@ -75,3 +76,31 @@ def test_comment_required_for_non_matched(tmp_path) -> None:
     for s in recon.sources:
         if s.status != "matched":
             assert s.comment
+
+
+def test_channel_none_is_visible_not_silently_dropped(tmp_path, caplog) -> None:
+    """Г4 (окно 133, реестр «Сверка отчёта с golden» П9+П4): строки без канала — `None` ключей
+    агрегата и строковое "None" (одно и то же «канал не задан») — не выбрасываются из сверки молча:
+    сворачиваются в ВИДИМУЮ строку `(без канала)` со статусом `not_covered` (в golden им нет
+    соответствия, поэтому не `diff_documented`). «Отсутствующая сторона = 0» (П4) обоснована
+    конвенцией `reconcile_totals` и видна комментарием строки + счётчиком `односторонних строк`
+    в логе сверки. Значения мер не меняются — меняется только видимость. Негатив: возврат
+    к молчаливому `continue` (без видимой строки) или снятие счётчика из лога красит тест.
+    """
+    # отчёт: 8 шт без канала (5 с ключом None + 3 со строковым "None"); golden: канал есть, отчёт его не дал
+    g = _golden(tmp_path, {"ФактПлан": (8, 8.0)}, {"Остатки ОСП": 1000})
+    rows = [_agg("ФактПлан", 5, channel=None), _agg("ФактПлан", 3, channel="None")]
+
+    with caplog.at_level(logging.INFO, logger="finplan"):
+        recon = reconcile_launch(rows, g)
+
+    visible = {c.channel: c for c in recon.channels}
+    assert "(без канала)" in visible, "строки без канала снова выбрасываются из репорта молча"
+    row = visible["(без канала)"]
+    assert row.status == "not_covered"
+    assert row.qty_pcs_report == 8 and row.qty_pcs_source == 0
+    assert None not in visible and "None" not in visible, "сырые None-ключи не публикуются"
+    # П4: канал golden без стороны отчёта — ноль приравнен с пометкой и счётчиком в логе сверки
+    assert "сторона приравнена 0" in visible["Остатки ОСП"].comment
+    assert "односторонних строк=1" in caplog.text, "счётчик односторонних строк исчез из лога сверки"
+    assert "шт без канала=8" in caplog.text

@@ -4,7 +4,7 @@
 по источникам — и КоличествоШт, И масса (FR-013); по каналам — КоличествоШт (SC-002).
 
 Допуск = точность выгрузки (research §3): КоличествоШт целое (эпсилон 0), масса `numeric(15,3)` (0.001).
-`matched` только при совпадении в этом допуске. Статусы: matched / diff_documented / not_covered.
+`matched` только при совпадении в этом допуске. Статусы: matched / diff_documented / not_covered. Окно 133, Г4: канал `None`/«None» не выбрасывается из сверки молча — сворачивается в видимую строку `(без канала)` со статусом `not_covered`; «отсутствующая сторона = 0» обоснована в `reconcile_totals` (докстринг) и видна пометкой в комментарии строки + счётчиком в логе сверки.
 
 Известные дельты (research §6/§9/§10): `Перезаказ` — not_covered (блок .sel не перенесён); `Остатки`/
 `ОстаткиНепр`/`ОстатокПланов` — diff_documented (BI-семантика .Итоги/.Обороты vs 1С .Остатки). Прочие
@@ -135,9 +135,17 @@ def reconcile_totals(
     ch_pcs: dict[str, int],
     golden_baseline_path: str,
 ) -> LaunchReconciliation:
-    """Ядро сверки: итоги по источникам и каналам против golden."""
+    """Ядро сверки: итоги по источникам и каналам против golden.
+
+    Конвенция «отсутствующая сторона = 0» (реестр П4, окно 133): сверяются ВСЕ источники объединения
+    сторон (`set(src_pcs) | set(golden_src)`). Отсутствие источника на стороне означает нулевой вклад,
+    а не пропуск строки: Δ в этом случае равен всей величине другой стороны и обязан быть виден.
+    Замена не производится (0 остаётся 0) — но строка получает пометку «отсутствует на стороне»
+    в комментарии, а сводный счётчик `absent_side_rows` печатается в лог сверки.
+    """
     golden_src, golden_ch = _load_golden(golden_baseline_path)
 
+    absent_side_rows = 0
     sources: list[SourceRecon] = []
     for src in sorted(set(src_pcs) | set(golden_src)):
         rp = src_pcs.get(src, 0)
@@ -159,10 +167,17 @@ def reconcile_totals(
                 f"Δшт={dp}, Δмасса={dm:.3f} сверх допуска — вероятно дрейф снимка golden "
                 "(точное == 1С проверяется на отсечке снимка / formula-verifier)."
             )
+        if src not in src_pcs:
+            comment += " Источник отсутствует в отчёте — сторона приравнена 0."
+            absent_side_rows += 1
+        elif src not in golden_src:
+            comment += " Источник отсутствует в golden — сторона приравнена 0."
+            absent_side_rows += 1
         sources.append(SourceRecon(src, rp, gp, float(rm), float(gm), status, comment))
 
     channels: list[ChannelRecon] = []
-    for ch in sorted(set(ch_pcs) | set(golden_ch)):
+    # `None` нельзя сортировать вместе со строками (TypeError) — ключ сортировки относит его в конец.
+    for ch in sorted(set(ch_pcs) | set(golden_ch), key=lambda c: (c is None, str(c))):
         if ch in (None, "None"):
             continue
         rp = ch_pcs.get(ch, 0)
@@ -170,7 +185,35 @@ def reconcile_totals(
         dp = rp - gp
         status = "matched" if dp == 0 else "diff_documented"
         comment = "" if dp == 0 else f"Δшт={dp} (дрейф снимка/дельты источников)."
+        if ch not in ch_pcs:
+            comment = (comment + " Канал отсутствует в отчёте — сторона приравнена 0.").strip()
+            absent_side_rows += 1
+        elif ch not in golden_ch:
+            comment = (comment + " Канал отсутствует в golden — сторона приравнена 0.").strip()
+            absent_side_rows += 1
         channels.append(ChannelRecon(ch, rp, gp, status, comment))
+
+    # Г4/П9 (окно 133): строки без канала — `None` ключей агрегата и строковое "None" (одно и то же
+    # «канал не задан») — больше не выбрасываются из сверки молча: они сворачиваются в ВИДИМУЮ строку
+    # `not_covered` с числом штук. Значения не меняются: в golden-сверке таким строкам не с чем
+    # сверяться (gp = 0 — отсутствующая сторона, см. конвенцию выше), поэтому не `diff_documented`,
+    # а явный `not_covered`.
+    none_keys = (None, "None")
+    has_channel_none = any(ch in ch_pcs for ch in none_keys)
+    none_pcs = sum(pcs for ch, pcs in ch_pcs.items() if ch in none_keys)
+    if has_channel_none:
+        channels.append(
+            ChannelRecon(
+                channel="(без канала)",
+                qty_pcs_report=none_pcs,
+                qty_pcs_source=0,
+                status="not_covered",
+                comment=(
+                    f"{none_pcs} шт не разнесены по каналам (канал None); в golden им нет "
+                    "соответствия — видимость как not_covered (окно 133, Г4/П9)."
+                ),
+            )
+        )
 
     if any(s.status == "not_covered" for s in sources):
         overall = "partial_coverage"
@@ -179,6 +222,7 @@ def reconcile_totals(
     else:
         overall = "passed"
     logger.info(
-        "Сверка запуска: overall=%s, источников=%d, каналов=%d", overall, len(sources), len(channels)
+        "Сверка запуска: overall=%s, источников=%d, каналов=%d, односторонних строк=%d, шт без канала=%d",
+        overall, len(sources), len(channels), absent_side_rows, none_pcs,
     )
     return LaunchReconciliation(sources=sources, channels=channels, overall_status=overall)

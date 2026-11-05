@@ -86,10 +86,14 @@ class BlockCensus:
     отсутствие. Перепись делает ноль ЯВЛЕНИЕМ: блок назван, число названо, `empty` отвечает на
     вопрос прямо. Признак проверяется тестом (`tests/unit/test_b9b_granularity.py`), а не читается
     человеком в логе.
+
+    `zero_mass_rows` (окно 133, А2, реестр B9a/П10): сколько строк блока получили массу 0 из-за
+    NULL `qty_mass` (замена 121-А3 `zero_mass_rows` — значение не меняется, подстановка видна).
     """
 
     block: str
     rows: int
+    zero_mass_rows: int = 0
 
     @property
     def empty(self) -> bool:
@@ -424,8 +428,15 @@ def fetch_plan_balances(
             cw_channel_ref=None, cw_field3_ref=None, actuality_date=None,
         ))
 
-    census = (BlockCensus("B9a", len(b9a)), BlockCensus("B9b", len(b9b)))
-    logger.info("B9a/B9b ОстатокПланов: строк #таб=%d (B9a=%d, B9b=%d, размещение из %s)",
+    # А2 (окно 133, B9a/П10): NULL-масса → 0 остаётся (значение мер не меняется, замер 116: 0 таких
+    # строк на моменте), но получает счётчик в переписи блоков (прецедент 121-А3 `zero_mass_rows`).
+    census = (
+        BlockCensus("B9a", len(b9a), sum(1 for r in b9a if r.qty_mass is None)),
+        BlockCensus("B9b", len(b9b), sum(1 for r in b9b if r.qty_mass is None)),
+    )
+    logger.info("B9a/B9b ОстатокПланов: строк #таб=%d (B9a=%d, B9b=%d, размещение из %s), "
+                "zero_mass_rows: B9a=%d, B9b=%d",
                 len(result), len(b9a), len(b9b),
-                "план-документов" if placement_from_docs else "регистра")
+                "план-документов" if placement_from_docs else "регистра",
+                census[0].zero_mass_rows, census[1].zero_mass_rows)
     return PlanBalances(rows=result, census=census)

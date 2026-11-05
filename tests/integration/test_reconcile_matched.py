@@ -45,13 +45,15 @@ def test_plans_reconciliation_matches_source_after_t040() -> None:
         extracted = extract_plans(conn, plans_filter)
 
         # Тот же набор фильтров, что и в extract_plans.PLANS_QUERY — независимая сверка (не тот же SQL-текст).
+        # `pt.AdmDeleted IS NULL` добавлен окном 133 (№4): выгрузка больше не отдаёт мягко удалённые
+        # строки — зеркало обязано видеть то же население, иначе сверка ловит дельту от нового фильтра.
         aggregate_query = """
         SELECT COUNT(*) AS cnt, SUM(pt.КоличествоШт) AS qty_pcs, SUM(pt.Количество) AS qty
         FROM bigsoft5_bi_storage.dbo.[Документы.План] AS p
         JOIN bigsoft5_bi_storage.dbo.[Документы.План.Товары] AS pt ON pt.Ссылка = p.Ссылка
         JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] AS ном ON ном.Ссылка = pt.Номенклатура
         WHERE p.Проведен = 0x01 AND p.Организация IN (?, ?) AND p.ВидПлана <> ? AND p.Дата >= ?
-          AND p.Номер > 10000 AND ном.ОсновнойМеталл = ? AND p.СостояниеПлана = ?
+          AND p.Номер > 10000 AND ном.ОсновнойМеталл = ? AND p.СостояниеПлана = ? AND pt.AdmDeleted IS NULL
         """
         source_row = fetch_all(
             conn,

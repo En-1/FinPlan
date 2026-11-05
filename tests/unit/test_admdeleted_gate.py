@@ -43,6 +43,10 @@ def production_queries() -> dict[str, str]:
     колонкой `AdmDeleted`, и ровно поэтому пропуск фильтра в нём жил незамеченным: гейт был написан,
     работал и молчал, потому что этого запроса ему не давали.
     """
+    from src.extract.corrections import CORRECTIONS_QUERY
+    from src.extract.plans import PLANS_QUERY
+    from src.extract.requests import REQUESTS_QUERY
+    from src.extract.turnovers import PLAN_TURNOVERS_QUERY
     from src.extract.reservations import build_reservations_sql
     from src.extract.sources.balances_src import build_balances_sql
     from src.extract.sources.plan_balances_src import build_b9a_sql, build_b9b_sql
@@ -58,6 +62,14 @@ def production_queries() -> dict[str, str]:
         # продуктивной молча — этот тест перестал бы проверять то, что уходит в БД.
         "B9b": build_b9b_sql(AS_OF),
         "резерв/has_reservation": build_reservations_sql(AS_OF),
+        # Окно 133, №4/Г1: US-выгрузки этапа 1 и выгрузка корректировок читают те же `.Товары`
+        # и регистр оборотов, но в списке гейта не стояли — мягко удалённые строки попадали в
+        # выгрузку (находка №4 реестра). Формат без отсечки: гейт адресует текст запроса,
+        # отсечка меняет только хвост WHERE.
+        "US1/plans": PLANS_QUERY.format(cut=""),
+        "US2/requests": REQUESTS_QUERY.format(cut=""),
+        "US3/turnovers": PLAN_TURNOVERS_QUERY.format(cut=""),
+        "US2/corrections": CORRECTIONS_QUERY.format(cut_qual="", cut_main=""),
     }
 
 
@@ -166,6 +178,60 @@ def test_the_reservations_query_passes_the_gate_as_written() -> None:
     assert check_query(
         "резерв/has_reservation", build_reservations_sql(AS_OF), TABLES_WITH_ADMDELETED
     ) == []
+
+
+# --- US-выгрузки этапа 1: фильтр доказан красным (окно 133, №4/Г1) ---------------------------------
+
+def test_the_plans_filter_is_proven_red() -> None:
+    """US1: снятие `pt.AdmDeleted IS NULL` из выгрузки планов обязано дать нарушение точно на
+    `Документы.План.Товары` (та же форма доказательства, что у резерва)."""
+    from src.extract.plans import PLANS_QUERY
+
+    mutated = PLANS_QUERY.replace(" AND pt.AdmDeleted IS NULL", "", 1)
+    assert mutated != PLANS_QUERY, "мутация не применилась — тест был бы зелёным по построению"
+    violations = check_query("US1/plans", mutated.format(cut=""), TABLES_WITH_ADMDELETED)
+    assert [(v.table, v.alias) for v in violations] == [("Документы.План.Товары", "pt")]
+
+
+def test_the_requests_filter_is_proven_red() -> None:
+    """US2: снятие `rt.AdmDeleted IS NULL` — нарушение точно на `Документы.Заявка.Товары`."""
+    from src.extract.requests import REQUESTS_QUERY
+
+    mutated = REQUESTS_QUERY.replace(" AND rt.AdmDeleted IS NULL", "", 1)
+    assert mutated != REQUESTS_QUERY, "мутация не применилась — тест был бы зелёным по построению"
+    violations = check_query("US2/requests", mutated.format(cut=""), TABLES_WITH_ADMDELETED)
+    assert [(v.table, v.alias) for v in violations] == [("Документы.Заявка.Товары", "rt")]
+
+
+def test_the_turnovers_filter_is_proven_red() -> None:
+    """US3: снятие `AdmDeleted IS NULL` (обращение к регистру без алиаса) — нарушение точно на
+    `РегистрыНакопления.РазмещениеВПланы.Обороты`; фильтры соседей не засчитываются."""
+    from src.extract.turnovers import PLAN_TURNOVERS_QUERY
+
+    mutated = PLAN_TURNOVERS_QUERY.replace(" AND AdmDeleted IS NULL", "", 1)
+    assert mutated != PLAN_TURNOVERS_QUERY, "мутация не применилась — тест был бы зелёным по построению"
+    violations = check_query("US3/turnovers", mutated.format(cut=""), TABLES_WITH_ADMDELETED)
+    assert [(v.table, v.alias) for v in violations] == [
+        ("РегистрыНакопления.РазмещениеВПланы.Обороты", "")
+    ]
+
+
+def test_the_corrections_filters_are_proven_red() -> None:
+    """US2/корректировки (Г1): у запроса ДВА чтения с колонкой `AdmDeleted` — qual (`зт`) и main
+    (`кт`); каждое снимается отдельной мутацией и даёт нарушение точным адресом."""
+    from src.extract.corrections import CORRECTIONS_QUERY
+
+    sql = CORRECTIONS_QUERY.format(cut_qual="", cut_main="")
+    m_qual = sql.replace(" AND зт.AdmDeleted IS NULL", "", 1)
+    assert m_qual != sql, "мутация qual не применилась"
+    assert [(v.table, v.alias) for v in check_query("US2/corrections", m_qual, TABLES_WITH_ADMDELETED)] == [
+        ("Документы.Заявка.Товары", "зт")
+    ]
+    m_main = sql.replace(" AND кт.AdmDeleted IS NULL", "", 1)
+    assert m_main != sql, "мутация main не применилась"
+    assert [(v.table, v.alias) for v in check_query("US2/corrections", m_main, TABLES_WITH_ADMDELETED)] == [
+        ("Документы.КорректировкаЗаявки.Товары", "кт")
+    ]
 
 
 # --- Прогон по продуктивным запросам ---------------------------------------------------------------

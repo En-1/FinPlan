@@ -27,6 +27,8 @@ from src.config.resolved_params import (
     PLAN_TYPE_EXCLUDED_RECUT,
     RESERVE_MATCH_MODES,
     STATUS_APPROVED,
+    SUPPLIER_KOSTROMA_CHAIN_FACTORY,
+    SUPPLIER_TOPAZ_KOYUZ,
 )
 from src.config.source_registry import TABLE_REQUEST_BALANCES_TOTALS
 from src.capture.model import Grain
@@ -46,7 +48,7 @@ from src.db.cutoff import as_of_clause
 from src.db.freshness import decide_as_of, propagation_check, recheck, snapshot
 from src.extract.balances import extract_plan_balances, extract_request_balances
 from src.extract.contractor_warehouse import count_unresolved
-from src.extract.corrections import apply_corrections, extract_corrections
+from src.extract.corrections import EMPTY_SERIES, apply_corrections, extract_corrections
 from src.extract.hierarchies import (
     extract_contractor_channel_membership,
     extract_retail_departments,
@@ -74,6 +76,22 @@ from src.reconcile.report import build_report
 logger = logging.getLogger("finplan")
 
 
+def _log_null_sum_zeroed(section: str, row: Any) -> None:
+    """А2 (окно 133, реестр «Сверка этапа 1»/П8): тихая замена NULL SUM источника на 0 получает
+    счётчик (прецедент 121-А3 `zero_mass_rows`).
+
+    Обоснование самой замены: агрегат источника сверки — SUM, на пустом множестве SQL даёт NULL;
+    выгрузка на том же населении пуста тоже, поэтому честное сравнение — 0 против 0. Счётчик делает
+    замену видимой: мера не исчезает из наблюдаемости молча (замер 116: 0 таких строк на моменте,
+    значение мер окно не меняет).
+    """
+    replaced = int(row.qty_pcs is None) + int(row.qty is None)
+    if replaced:
+        logger.warning(
+            "Сверка этапа 1 (%s): SUM источника NULL, заменено на 0 мер: %d", section, replaced
+        )
+
+
 def _reconcile_plans(
     conn: pyodbc.Connection,
     plans_filter: PlansFilter,
@@ -88,7 +106,7 @@ def _reconcile_plans(
     JOIN bigsoft5_bi_storage.dbo.[Документы.План.Товары] AS pt ON pt.Ссылка = p.Ссылка
     JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] AS ном ON ном.Ссылка = pt.Номенклатура
     WHERE p.Проведен = 0x01 AND p.Организация IN (?, ?) AND p.ВидПлана <> ? AND p.Дата >= ?
-      AND p.Номер > 10000 AND ном.ОсновнойМеталл = ? AND p.СостояниеПлана = ?{cut}
+      AND p.Номер > 10000 AND ном.ОсновнойМеталл = ? AND p.СостояниеПлана = ? AND pt.AdmDeleted IS NULL{cut}
     """
     row = fetch_all(
         conn,
@@ -101,6 +119,7 @@ def _reconcile_plans(
             PLAN_STATE_CLOSED,
         ),
     )[0]
+    _log_null_sum_zeroed("plans", row)
     return compare_section(
         section="plans",
         filter_description=f"Организация IN {plans_filter.organization_refs!r}, Дата>={plans_filter.date1}",
@@ -117,33 +136,73 @@ def _reconcile_requests(
     conn: pyodbc.Connection,
     requests_filter: RequestsFilter,
     extracted: list[RequestLine],
+    date0: date,
     as_of: datetime | None = None,
 ) -> ReconciliationSection:
     """Сверка раздела requests — принудительно not_covered из-за нерезолвленного статуса
     «несогласована» (см. src/config/pending_params.py, найдено на /speckit-verify).
 
-    ИЗВЕСТНОЕ ОГРАНИЧЕНИЕ (найдено на /speckit-review): источник ниже — сырые `Заявка.Товары`, БЕЗ
-    корректировок (`extract/corrections.py`). `extracted` же содержит скорректированные значения
-    (`apply_corrections`). Для заявок с корректировкой это даст расхождение qty. Сейчас это замаскировано
-    принудительным `not_covered` (статус «несогласована» не резолвлен) — как только он резолвится и
-    маскировка снимется, этот источник тоже придётся скорректировать (независимо продублировать логику
-    `#Коррект` в SQL, а не переиспользовать `apply_corrections`, чтобы сверка оставалась независимой
-    проверкой, а не тавтологией). Не чинить втихую вместе с резолвом статуса — заводить отдельно.
+    Окно 133, Г2 — прежнее известное ограничение (/speckit-review) закрыто: источник сверки видит
+    то же население, что потребление расчёта, — корректировка ЗАМЕНЯЕТ количество строки заявки
+    (specs/001 spec.md:134), а не суммируется и не игнорируется. Логика `#Коррект` продублирована
+    в SQL НАМЕРЕННО, а не переиспользованием `apply_corrections`: сверка остаётся независимой
+    проверкой, а не тавтологией. CTE `кор` повторяет отбор `extract/corrections.py` (окно 133, Г1:
+    серия = пустой GUID, `зт.AdmDeleted IS NULL`/`кт.AdmDeleted IS NULL`), `COALESCE` даёт ту же
+    замену, которую `apply_corrections` делает по строкам выгрузки.
     """
     aggregate_query = """
-    SELECT COUNT(*) AS cnt, SUM(rt.КоличествоШт) AS qty_pcs, SUM(rt.Количество) AS qty
+    WITH кор AS (
+        SELECT кт.Заявка AS request_ref, кт.Номенклатура AS nomenclature_ref,
+               SUM(кт.КоличествоШт) AS qty_pcs, SUM(кт.Количество) AS qty
+        FROM bigsoft5_bi_storage.dbo.[Документы.КорректировкаЗаявки.Товары] AS кт
+        JOIN bigsoft5_bi_storage.dbo.[Документы.КорректировкаЗаявки] AS к ON к.Ссылка = кт.Ссылка
+        JOIN (
+            SELECT DISTINCT зт.Ссылка AS request_ref
+            FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] AS зт
+            JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] AS з ON з.Ссылка = зт.Ссылка
+            JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] AS ном ON ном.Ссылка = зт.Номенклатура
+            WHERE з.Статус = ? AND з.Дата > ? AND з.Проведен = 0x01
+              AND (ном.ОсновнойПоставщик = ? OR ном.ОсновнойПоставщик = ?)
+              AND з.ДатаУтверждения >= ? AND зт.AdmDeleted IS NULL{cut_qual}
+        ) AS подз ON подз.request_ref = кт.Заявка
+        WHERE к.Проведен = 0x01 AND кт.СерияНоменклатуры = ? AND к.Дата >= ?
+          AND кт.AdmDeleted IS NULL{cut_main}
+        GROUP BY кт.Заявка, кт.Номенклатура
+    )
+    SELECT COUNT(*) AS cnt,
+           SUM(COALESCE(кор.qty_pcs, rt.КоличествоШт)) AS qty_pcs,
+           SUM(COALESCE(кор.qty, rt.Количество)) AS qty
     FROM bigsoft5_bi_storage.dbo.[Документы.Заявка] AS r
     JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] AS rt ON rt.Ссылка = r.Ссылка
-    WHERE r.Проведен = 0x01 AND r.Статус = ? AND r.Дата >= ?{cut}
+    LEFT JOIN кор ON кор.request_ref = r.Ссылка AND кор.nomenclature_ref = rt.Номенклатура
+    WHERE r.Проведен = 0x01 AND r.Статус = ? AND r.Дата >= ? AND rt.AdmDeleted IS NULL{cut}
     """
     row = fetch_all(
         conn,
-        aggregate_query.format(cut=as_of_clause(as_of, "r", "rt")),
-        (STATUS_APPROVED, requests_filter.date1),
+        aggregate_query.format(
+            cut_qual=as_of_clause(as_of, "зт", "з"),
+            cut_main=as_of_clause(as_of, "кт", "к"),
+            cut=as_of_clause(as_of, "r", "rt"),
+        ),
+        (
+            STATUS_APPROVED,
+            date0,
+            SUPPLIER_TOPAZ_KOYUZ,
+            SUPPLIER_KOSTROMA_CHAIN_FACTORY,
+            requests_filter.date1,
+            EMPTY_SERIES,
+            requests_filter.date1,
+            STATUS_APPROVED,
+            requests_filter.date1,
+        ),
     )[0]
+    _log_null_sum_zeroed("requests", row)
     return compare_section(
         section="requests",
-        filter_description=f"Статус=Утвержден (несогласована не резолвлена), Дата>={requests_filter.date1}",
+        filter_description=(
+            f"Статус=Утвержден (несогласована не резолвлена), Дата>={requests_filter.date1}, "
+            "корректировки заменяют количество (#Коррект)"
+        ),
         row_count_extracted=len(extracted),
         row_count_source=row.cnt,
         qty_pcs_extracted=sum(r.qty_pcs for r in extracted),
@@ -317,7 +376,7 @@ def extract_and_reconcile(
         nomenclature = extract_nomenclature(conn, nomenclature_refs)
 
         plans_section = _reconcile_plans(conn, plans_filter, plans, as_of)
-        requests_section = _reconcile_requests(conn, requests_filter, requests, as_of)
+        requests_section = _reconcile_requests(conn, requests_filter, requests, period.date0, as_of)
 
     unresolved_plan_warehouse = sum(1 for p in plans if p.warehouse_ref is None)
     unresolved_request_cw = count_unresolved([r.contractor_warehouse for r in requests])
