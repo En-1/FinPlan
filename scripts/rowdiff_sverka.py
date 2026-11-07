@@ -203,6 +203,13 @@ def main() -> int:
                          "значению. Выключено по умолчанию: с ним прогон на паре 03.09 даёт 411 "
                          "расхождений вместо 415 из Части B, то есть теряет свойство дословного "
                          "воспроизведения прежней сверки")
+    ap.add_argument("--match-empty-period", action="store_true",
+                    help="Правило владельца 07.11 (а), окно 134: поле `Период` сверяется ТОЛЬКО "
+                         "на строках эталона с заполненной датой. Неспаренный эталонный ключ с "
+                         "пустым периодом (пусто или литерал «Мес») сливается со всеми нашими "
+                         "неспаренными ключами, отличающимися от него ТОЛЬКО периодом, — наши "
+                         "значения суммируются, строки из сверки не выбрасываются. Выключено по "
+                         "умолчанию: без флага прогон воспроизводит прежний режим дословно")
     args = ap.parse_args()
 
     if args.equate_empty_ref:
@@ -213,6 +220,28 @@ def main() -> int:
     theirs, theirs_stats = _load(
         args.etalon, ETALON_SHEET, ETALON_MAP, ETALON_QTY, ETALON_MASS, ETALON_BIROM, "1С", fold
     )
+
+
+    # Правило владельца 07.11 (а), окно 134: фаза-2 матчинг по периоду. Индекс 3 ключа — период
+    # (`KEY_FIELDS`). Эталонные ключи с пустым периодом, неспаренные точным ключом, принимают
+    # наши неспаренные ключи, отличающиеся ТОЛЬКО периодом; шт/масса/строки суммируются, строки
+    # из сверки не выбрасываются. Объявлено флагом --match-empty-period, off по умолчанию.
+    phase2_targets = phase2_merged = 0
+    if args.match_empty_period:
+        for tk in [k for k in theirs if k not in ours and k[3] == ""]:
+            candidates = [k for k in ours if k not in theirs
+                          and k[:3] == tk[:3] and k[4:] == tk[4:]]
+            if not candidates:
+                continue
+            acc = ours[tk]  # наша сторона под ключом эталона: создаётся суммой кандидатов
+            for ok in candidates:
+                src_acc = ours.pop(ok)
+                acc[0] += src_acc[0]
+                acc[1] += src_acc[1]
+                acc[2] += src_acc[2]
+                acc[3] |= src_acc[3]
+                phase2_merged += 1
+            phase2_targets += 1
 
     all_keys = sorted(set(ours) | set(theirs))
     counts = defaultdict(int)
@@ -296,6 +325,9 @@ def main() -> int:
         lines.append(name + ": каналы = " + ", ".join(st["каналы"]))
     lines.append("")
     lines.append("=== Результат сверки ===")
+    if args.match_empty_period:
+        lines.append("фаза-2 (правило 07.11 (а)): слито наших ключей {0} в {1} эталонных "
+                     "ключей без периода".format(phase2_merged, phase2_targets))
     lines.append("ключей у нас / у 1С       : {0} / {1}".format(ours_stats["ключей"],
                                                                 theirs_stats["ключей"]))
     lines.append("сверено (объединение)     : {0}".format(len(all_keys)))
