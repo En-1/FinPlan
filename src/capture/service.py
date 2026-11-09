@@ -51,10 +51,10 @@ from src.capture.readiness import (
     verdict,
 )
 from src.capture.store import CaptureStore
-from src.capture.validate import assert_valid, check_balances_rows
+from src.capture.validate import CaptureValidationError, assert_valid, check_balances_rows
 from src.config.settings import AsOfThresholds, CaptureProbeSettings
 from src.config.source_registry import REGISTRY, SourceTable
-from src.models.errors import CaptureInvalidError, CaptureNotReadyError
+from src.models.errors import CaptureNotReadyError
 from src.db.freshness import (
     decide_as_of,
     propagation_check,
@@ -251,7 +251,7 @@ def build_capture(
     # Сентинел `'00000'` и пустой код отсеивает сама проверка (`unresolved_group_codes`,
     # контракт §4.4) — здесь передаётся всё население кодов, без предварительной фильтрации: держать
     # одно правило в двух местах значит получить два места, где его можно забыть.
-    used_codes = {r.analytic_group_code for r in rows}
+    used_codes = {c for c in (r.analytic_group_code for r in rows) if c is not None}
     unknown_codes = unresolved_group_codes(used_codes, register_groups)
     if unknown_codes:
         logger.warning(

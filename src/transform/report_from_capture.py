@@ -21,6 +21,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import logging
 from dataclasses import dataclass, replace
 from datetime import date
@@ -102,9 +104,9 @@ def build_pivot(rows: list[CaptureRow], grain: Grain = "summary") -> list[Report
     summary = to_summary_rows(rows, grain)
     pivot = [
         ReportPivotRow(
-            channel=r.channel,
-            analytic_group_code=r.analytic_group_code,
-            analytic_group_name=r.analytic_group_name,
+            channel=cast(str, r.channel),
+            analytic_group_code=cast(str, r.analytic_group_code),
+            analytic_group_name=cast(str, r.analytic_group_name),
             source_code=r.source_code,
             period=r.period,
             contract_type_d=r.contract_type_d,
@@ -139,8 +141,9 @@ def totals_by_channel(rows: list[CaptureRow]) -> dict[str, tuple[Decimal, Decima
     """Итоги по каналам — раздел `by_channel` сверки (имена уже отчётные)."""
     totals: dict[str, tuple[Decimal, Decimal]] = {}
     for row in rows:
-        pcs, mass = totals.get(row.channel, (Decimal(0), Decimal(0)))
-        totals[row.channel] = (pcs + row.qty_pcs, mass + row.mass_g)
+        ch = cast(str, row.channel)
+        pcs, mass = totals.get(ch, (Decimal(0), Decimal(0)))
+        totals[ch] = (pcs + row.qty_pcs, mass + row.mass_g)
     return totals
 
 

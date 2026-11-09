@@ -129,7 +129,9 @@ def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
         # `check_balances_rows`.
         return check_balances_rows(rows)
 
-    bad_channels = {r.channel for r in rows if r.channel not in REPORT_CHANNELS}
+    bad_channels = {
+        c for c in (r.channel for r in rows) if c is not None and c not in REPORT_CHANNELS
+    }
     if bad_channels:
         violations.append(
             Violation(

@@ -125,7 +125,8 @@ def reconcile_capture(rows: list[CaptureRow], golden_baseline_path: str) -> Laun
         pcs = int(row.qty_pcs.to_integral_value())
         src_pcs[row.source_code] = src_pcs.get(row.source_code, 0) + pcs
         src_mass[row.source_code] = src_mass.get(row.source_code, Decimal(0)) + row.mass_g
-        ch_pcs[row.channel] = ch_pcs.get(row.channel, 0) + pcs
+        ch = cast(str, row.channel)
+        ch_pcs[ch] = ch_pcs.get(ch, 0) + pcs
     return reconcile_totals(src_pcs, src_mass, ch_pcs, golden_baseline_path)
 
 
