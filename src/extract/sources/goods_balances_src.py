@@ -321,15 +321,14 @@ tab AS (
     SELECT u.ks, i.СкладПолучатель, N'Пути', i.СерияНоменклатуры, ser.Владелец, u.vid,
            CAST(NULL AS binary(16)), 'mass', ISNULL(ser.Вес, 0)
     FROM (
-        SELECT i2.СерияНоменклатуры, MAX(u.d) AS d, i2.СкладПолучатель, SUM(i2.qty) AS qty,
-               i2.Номенклатура
+        SELECT i2.СерияНоменклатуры, MAX(u.d) AS d, i2.СкладПолучатель
         FROM tpi i2
         JOIN skl s ON s.Ссылка = i2.СкладПолучатель
         LEFT JOIN ust u ON u.ser = i2.СерияНоменклатуры
         WHERE i2.СкладПолучатель IN (SELECT Ссылка FROM obl WHERE nb = @nb_opt)
           AND s.Наименование LIKE N'%транз%'
           AND i2.СерияНоменклатуры <> 0x00000000000000000000000000000000
-        GROUP BY i2.СерияНоменклатуры, i2.СкладПолучатель, i2.Номенклатура
+        GROUP BY i2.СерияНоменклатуры, i2.СкладПолучатель
     ) i
     LEFT JOIN ust u ON u.ser = i.СерияНоменклатуры AND u.d = i.d
     LEFT JOIN {_SER} ser ON ser.Ссылка = i.СерияНоменклатуры
@@ -403,6 +402,7 @@ LEFT JOIN skl s1 ON s1.Ссылка = t.sklad
 LEFT JOIN skl s2 ON s2.Ссылка = t.skladost
 LEFT JOIN dop d  ON d.Ссылка = t.sklad
 LEFT JOIN {_SER} ser ON ser.Ссылка = t.ser
+OPTION (MAXRECURSION 0)
 """
 
 #: Счётчики AdmDeleted-гигиены (симметрия 133): отфильтрованные строки по каждой таблице-источнику.
