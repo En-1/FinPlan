@@ -4,6 +4,39 @@
 > Круги **дописываются сверху**, прошлые сохраняются дословно — расхождение записей фиксируется, а не
 > редактируется. Незакоммиченный вердикт не существует.
 
+## Круг 2 - проверка после волны 3 (must-fix круга 1)
+
+verdict: **PASS**
+commit: `c95d862`
+base: `07fb9e4` (волна 3 поверх 3f19036: `git diff --stat 3f19036..c95d862` = service/validate/launch_reconcile/report_from_capture + тест)
+предыдущий круг: FAIL (круг 1, `3f19036`) - NameError `CaptureValidationError` на пути отказа INV-B4 + DoD ruff/mypy
+run: 2026-11-10, инкремент `07fb9e4..c95d862`, рабочее дерево чистое (HEAD `dc82c61` - только docs)
+
+Закрытие must-fix круга 1 (все три, реальными прогонами):
+
+1. **NameError -> импорт**: `src/capture/service.py:54` - `from src.capture.validate import CaptureValidationError, assert_valid, check_balances_rows`; точка отказа `:434-439`. Путь отказа INV-B4 выполнен точечным скриптом (`tmp/gate135_invb4_check.py`, без БД: счётчик `massless` считается до валидации, «опоздавшая» zero-mass строка добавлена после - declared=0 против факта=1; сам `check_balances_rows` и точка `raise` - реальные): **raised `CaptureValidationError`, codes=('INV-B4',)**, NameError нет. PASS.
+2. **mypy --strict**: `.venv/Scripts/mypy.exe --strict src` -> `Success: no issues found in 84 source files` (было 10). PASS.
+3. **ruff**: `.venv/Scripts/ruff.exe check src tests` -> `All checks passed!` (было 3). PASS.
+
+Канон: `.venv/Scripts/pytest.exe -m "not data_dependent" -n auto -q` -> **1007 passed, 1 skipped** (0 failed, 2229.73s = 0:37:09, exit 0) = заморозка `1007/0/1`; `--collect-only -q`: 1008/1060 collected, **52 deselected** = заморозка. В этом прогоне `-n auto` дошёл до конца (в круге 1 один прогон упал на live-тесте свежести, повтор `-n 8` был зелёный).
+
+Выборочная сверка трассы круга 1 (6 строк, якоря на `c95d862`; остальные строки круга 1 = PASS - файлы волны 3 их не касались):
+
+- FR-003: `model.py:181` `balances_key`; `balances_grain.py:29, 66, 69` - на месте.
+- FR-005: `fingerprint.py:68` `BALANCES_FIELDS`, `:85` `fields_for`; `service.py:424-431` `assert_valid` - на месте (service.py волной 3 тронут, якоря проверены напрямую).
+- FR-009: AdmDeleted-фильтры `goods_balances_src.py:148, 155, 165, 185, 348`; счётчик `:408-411`, def `:457` - на месте.
+- FR-010: `retention.py:35` `balances: 6` - на месте.
+- FR-012: `scheduled.py:53` `EXIT_BALANCES_FAILED = 32`, `:259` `balances_ok/failed`, `:519-529` argv; `cli.py:1037` команда, `:1101` `rejection_summary` - на месте.
+- INV-B1..B4: `validate.py:84 / :105 / :113` - на месте (validate.py волной 3 тронут только cast-сужением под mypy, якоря не сместились).
+
+Наблюдательные хуки (`--gate .`, stdout): `process-set-budget.mjs` - пусто; `posttool-check.mjs` по всем файлам инкремента - пусто (конфига `.agents/posttool-check.json` нет - молчание норма); `task-spec-complete.mjs` не звался (task-spec файлов в инкременте нет - полный SDD).
+
+### Ограничения и подтверждения круга 1 - без изменений
+
+`data_dependent` (52) - вне гейта; выгрузка/сверка с эталоном 1С (T015) - следующее окно; 1 skipped - унаследованный; числа выгрузки - документально.
+
+Правок после PASS нет (вердикт круга 2 = PASS на `c95d862`).
+
 ## Круг 1 — АКТУАЛЬНЫЙ ВЕРДИКТ
 
 verdict: **FAIL**
