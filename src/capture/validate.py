@@ -13,6 +13,7 @@ from decimal import Decimal
 
 from src.capture.channels import REPORT_CHANNELS
 from src.capture.model import (
+    BALANCES_SOURCES,
     CAPTURE_SOURCES,
     UNRESOLVED_PERIOD,
     CaptureRow,
@@ -61,9 +62,72 @@ def _sample(values: set[str] | list[str], limit: int = 10) -> str:
     return shown if len(ordered) <= limit else f"{shown} … (всего {len(ordered)})"
 
 
+_BALANCES_REF_FIELDS = ("series_ref", "warehouse_ref", "warehouse_rest_ref", "nomenclature_ref")
+
+
+def check_balances_rows(
+    rows: list[CaptureRow], zero_mass_declared: int | None = None
+) -> list[Violation]:
+    """INV-B1, INV-B3, INV-B4 — инварианты строк grain `balances` (фича 007, контракт §4.6).
+
+    Существующие INV-1/INV-9/INV-10 неприменимы к этому grain предметно: у balances-строк
+    `channel`/`analytic_group_*` законно `None` (§4.4 «измерения нет на гранулярности»), а
+    сентинела периода не существует (`period = as_of` по построению). Проверка ветвится по grain
+    в `check_rows` ДО этих инвариантов — иначе оба дали бы ложные отказы на валидных строках.
+    """
+    violations: list[Violation] = []
+
+    bad_sources = {r.source_code for r in rows if r.source_code not in BALANCES_SOURCES}
+    if bad_sources:
+        violations.append(
+            Violation(
+                "INV-B1",
+                f"источники вне состава {{Ост, Пути, Резерв}} (контракт §4.6): {_sample(bad_sources)}. "
+                "Транзит и ПутиКЗХ входят литералами Ост/Пути исходника",
+            )
+        )
+
+    bad_refs: list[str] = []
+    for row in rows:
+        for field in _BALANCES_REF_FIELDS:
+            value = getattr(row, field)
+            if value is not None and len(value) != 16:
+                bad_refs.append(f"{field}={value.hex()}")
+        # Серия и номенклатура — обязательные измерения зерна (§4.6): их отсутствие — дефект
+        # проводки, а не свойство данных (fetch уже подставляет сентинел 0x00…00). Склады могут
+        # быть NULL по построению источника (резерв без КонтрагентСклада, «Пути» без СкладОст).
+        if row.series_ref is None or row.nomenclature_ref is None:
+            bad_refs.append(
+                f"{row.source_code}: series_ref/nomenclature_ref пусты (ожидался сентинел 0x00…00)"
+            )
+    if bad_refs:
+        violations.append(
+            Violation("INV-B3", f"ссылочные поля balances-строк некорректны: {_sample(bad_refs)}")
+        )
+
+    if zero_mass_declared is not None:
+        actual = sum(1 for r in rows if r.qty_pcs > 0 and r.mass_g == 0)
+        if actual != zero_mass_declared:
+            violations.append(
+                Violation(
+                    "INV-B4",
+                    f"счётчик zero_mass_rows={zero_mass_declared} расходится со строками "
+                    f"(пересчёт по захвату: {actual}) — «шт > 0, масса = 0» обязан быть виден "
+                    "в метаданных точно (прецедент окна 121)",
+                )
+            )
+    return violations
+
+
 def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
     """INV-1, INV-3, INV-4, INV-6, INV-9, INV-10 — инварианты состава строк (INV-2 снят, см. ниже)."""
     violations: list[Violation] = []
+
+    if grain == "balances":
+        # Собственные инварианты домена (контракт §4.6); существующие ниже неприменимы к нему
+        # предметно (channel/analytic_group законно None, сентинела периода нет) — см. докстринг
+        # `check_balances_rows`.
+        return check_balances_rows(rows)
 
     bad_channels = {r.channel for r in rows if r.channel not in REPORT_CHANNELS}
     if bad_channels:

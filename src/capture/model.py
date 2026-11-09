@@ -13,7 +13,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-Grain = Literal["summary", "detail"]
+Grain = Literal["summary", "detail", "balances"]  # balances — товарные остатки (фича 007, контракт §4.6)
 
 #: Состояние версии. `pruned` — строки удалены ретенцией, **метаданные и контрольные суммы остались**
 #: (контракт §9: «после истечения ретенции от версии остаются метаданные и контрольные суммы —
@@ -94,6 +94,12 @@ CAPTURE_SOURCES: tuple[str, ...] = (
     "ОстатокПланов",
 )
 
+#: Источники grain `balances` (фича 007, контракт §4.6) — дословные литералы Поле1 единого запроса
+#: остатков. Отдельный кортеж, а не расширение `CAPTURE_SOURCES`: INV-3 проверяет состав версии
+#: каждого grain по СВОЕМУ списку, и смешение списков сделало бы проверку молча неполной для обоих.
+#: Транзит (ОстТранз/ПутиТранз) и ПутиКЗХ входят литералами `Ост`/`Пути` исходника.
+BALANCES_SOURCES: tuple[str, ...] = ("Ост", "Пути", "Резерв")
+
 
 def as_ref(value: bytes | None) -> bytes:
     """Ссылка для записи в захват: `None` → пустая ссылка, иначе — ровно 16 байт."""
@@ -117,9 +123,9 @@ class CaptureRow:
     """
 
     period: date | None
-    channel: str
-    analytic_group_code: str
-    analytic_group_name: str
+    channel: str | None  # None — только grain balances (§4.6): измерения нет на гранулярности
+    analytic_group_code: str | None  # None — только balances (§4.6)
+    analytic_group_name: str | None  # None — только balances (§4.6)
     source_code: str
     contract_type_d: bool
     use_flag: bool
@@ -142,6 +148,14 @@ class CaptureRow:
     nomenclature_ref: bytes | None = None
     plan_type_name: str | None = None
 
+    # --- grain balances (фича 007, контракт §4.6) — заполняются ТОЛЬКО в этом grain; в
+    # `summary`/`detail` равны `None` — измерения нет на гранулярности (§4.4). ---
+    series_ref: bytes | None = None          # СерияНоменклатуры (уровень таб2)
+    warehouse_ref: bytes | None = None       # Склад
+    warehouse_rest_ref: bytes | None = None  # СкладОст (для «Пути» — получатель)
+    wh_type: str | None = None               # ТипСклад (таб2: опт-классификация | направление)
+    wh_type_rest: str | None = None          # ТипСкладОст; NULL допустим по построению таб2
+
     @property
     def summary_key(self) -> tuple[object, ...]:
         return (
@@ -163,8 +177,26 @@ class CaptureRow:
             self.plan_type_name,
         )
 
+    @property
+    def balances_key(self) -> tuple[object, ...]:
+        """Ключ grain `balances` (контракт §4.6): зерно уровня таб2 единого запроса остатков."""
+        return (
+            self.period,
+            self.source_code,
+            self.series_ref,
+            self.nomenclature_ref,
+            self.warehouse_ref,
+            self.warehouse_rest_ref,
+            self.wh_type,
+            self.wh_type_rest,
+        )
+
     def key(self, grain: Grain) -> tuple[object, ...]:
-        return self.summary_key if grain == "summary" else self.detail_key
+        if grain == "summary":
+            return self.summary_key
+        if grain == "balances":
+            return self.balances_key
+        return self.detail_key
 
 
 @dataclass(frozen=True)

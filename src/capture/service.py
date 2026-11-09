@@ -29,8 +29,11 @@ from src.capture.analytic_groups import (
     unresolved_group_refs,
 )
 from src.capture.fingerprint import checksums, fingerprint
+from src.capture.balances_grain import fold_balances
 from src.capture.grains import fold
 from src.capture.model import (
+    BALANCES_SOURCES,
+    CAPTURE_SOURCES,
     EMPTY_GROUP_CODE,
     UNRESOLVED_PERIOD,
     CaptureMeta,
@@ -48,10 +51,10 @@ from src.capture.readiness import (
     verdict,
 )
 from src.capture.store import CaptureStore
-from src.capture.validate import assert_valid
+from src.capture.validate import assert_valid, check_balances_rows
 from src.config.settings import AsOfThresholds, CaptureProbeSettings
 from src.config.source_registry import REGISTRY, SourceTable
-from src.models.errors import CaptureNotReadyError
+from src.models.errors import CaptureInvalidError, CaptureNotReadyError
 from src.db.freshness import (
     decide_as_of,
     propagation_check,
@@ -60,6 +63,7 @@ from src.db.freshness import (
     snapshot,
 )
 from src.models.freshness import AsOfDecision, SourceFreshness
+from src.extract.sources.goods_balances_src import GoodsBalanceRow, adm_deleted_counts
 from src.models.tab_row import TabRow
 from src.transform.context import load_context
 
@@ -94,6 +98,37 @@ _SOURCE_TABLES: dict[str, tuple[str, ...]] = {
         "РегистрыНакопления.РазмещениеВПланы.Обороты",
         "РегистрыНакопления.ОстаткиПланов.Итоги",
     ),
+    # --- grain `balances` (фича 007, контракт §4.6): таблицы домена товарных остатков ---
+    "Ост": (
+        "РегистрыНакопления.ТоварыНаСкладах2.Итоги",
+        "РегистрыНакопления.РезервированиеТоваровСоСклада",
+        "Документы.УстановкаМестаХраненияСерийНоменклатуры",
+        "Документы.УстановкаМестаХраненияСерийНоменклатуры.Товары",
+    ),
+    "Пути": (
+        "РегистрыНакопления.ТоварыВПути.Итоги",
+        "РегистрыНакопления.РезервированиеТоваровСоСклада",
+        "РегистрыНакопления.Продажи",
+        "Документы.РеализацияТоваровУслуг",
+        "Документы.РеализацияТоваровУслуг.Товары",
+        "Документы.УстановкаМестаХраненияСерийНоменклатуры",
+        "Документы.УстановкаМестаХраненияСерийНоменклатуры.Товары",
+    ),
+    "Резерв": (
+        "РегистрыНакопления.ТоварыНаСкладах2.Итоги",
+        "РегистрыНакопления.РезервированиеТоваровСоСклада",
+        "Документы.Заявка",
+        "Справочники.ДоговорыКонтрагентов",
+    ),
+}
+
+#: Состав источников версии ПО GRAIN: ЗЗ-домен — семь (контракт §4.3), balances — три (§4.6).
+#: Без фильтра штампы balances-таблиц попали бы в метаданные существующих grain (и наоборот) —
+#: это меняло бы payload существующих версий, что фича 007 запрещает.
+_GRAIN_SOURCES: dict[str, tuple[str, ...]] = {
+    "summary": tuple(k for k in _SOURCE_TABLES if k in CAPTURE_SOURCES),
+    "detail": tuple(k for k in _SOURCE_TABLES if k in CAPTURE_SOURCES),
+    "balances": BALANCES_SOURCES,
 }
 
 
@@ -117,13 +152,21 @@ class CaptureResult:
 
 
 def _source_stamps(
-    decision: AsOfDecision, freshness: tuple[SourceFreshness, ...], thresholds: AsOfThresholds
+    decision: AsOfDecision,
+    freshness: tuple[SourceFreshness, ...],
+    thresholds: AsOfThresholds,
+    grain: Grain = "detail",
 ) -> tuple[SourceStamp, ...]:
-    """Паспорт каждого из семи источников: класс, свежесть, остаточный разрыв, отсекался ли."""
+    """Паспорт источников ВЕРСИИ: класс, свежесть, остаточный разрыв, отсекался ли.
+
+    `grain` задаёт состав (семь источников ЗЗ-домена либо три balances, §4.3/§4.6); по
+    умолчанию — прежнее поведение (`detail` = семь), поэтому существующие вызовы не меняются.
+    """
     by_table: dict[str, SourceFreshness] = {f.table: f for f in freshness}
     registry: dict[str, SourceTable] = {t.name: t for t in REGISTRY}
     stamps: list[SourceStamp] = []
-    for source_code, tables in _SOURCE_TABLES.items():
+    for source_code in _GRAIN_SOURCES[grain]:
+        tables = _SOURCE_TABLES[source_code]
         # Свежесть источника определяет САМАЯ ОТСТАЮЩАЯ из его таблиц: источник не свежее своего
         # самого старого входа, и брать максимум значило бы объявить свежесть, которой нет.
         vintages = [
@@ -312,7 +355,7 @@ def build_capture(
         status="accepted",
         row_count=len(rows),
         fingerprint=fingerprint(rows, grain),
-        sources=_source_stamps(decision, freshness, thresholds),
+        sources=_source_stamps(decision, freshness, thresholds, grain),
         checksums=sums,
         readiness=readiness,
         created_at=server_now(conn),
@@ -336,6 +379,85 @@ def build_capture(
     )
     return CaptureResult(meta=meta, rows=rows)
 
+
+def build_balances_capture(
+    conn: pyodbc.Connection,
+    tab_goods: list[GoodsBalanceRow],
+    decision: AsOfDecision,
+    freshness: tuple[SourceFreshness, ...],
+    thresholds: AsOfThresholds,
+    readiness: ReadinessVerdict,
+    applied_as_of: datetime | None,
+) -> CaptureResult:
+    """Собрать версию захвата grain `balances` из строк товарного домена (фича 007).
+
+    Симметрично `build_capture`, но без механик ЗЗ-домена (каналы/группы/периоды/чистота — у
+    balances-строк этих измерений нет, §4.6). Счётчики AdmDeleted-гигиены источников печатаются
+    в лог прогоном (симметрия 133); `zero_mass_rows` — в метаданные версии (окно 121).
+    """
+    if decision.as_of is None:
+        raise CaptureRejected(readiness)
+
+    folded = fold_balances(tab_goods, decision.as_of.date())
+    rows = folded.rows
+
+    massless = [r for r in rows if r.qty_pcs > 0 and r.mass_g == 0]
+    if massless:
+        by_source: dict[str, int] = {}
+        for row in massless:
+            by_source[row.source_code] = by_source.get(row.source_code, 0) + 1
+        logger.warning(
+            "Товарные остатки: строк со штуками, но без массы: %d из %d (%s) — вес серии не "
+            "заполнен в справочнике; масса подставлена нулём, число уехало в zero_mass_rows",
+            len(massless), len(rows),
+            ", ".join(f"{k}={v}" for k, v in sorted(by_source.items())),
+        )
+    adm = adm_deleted_counts(conn)
+    adm_total = sum(adm.values())
+    if adm_total:
+        logger.info(
+            "AdmDeleted-гигиена домена: отфильтровано %d строк — в payload их нет, число видимо "
+            "здесь, а не растворено (симметрия 133)",
+            adm_total,
+        )
+
+    sums = checksums(rows)
+    assert_valid(
+        rows,
+        "balances",
+        checksums=sums,
+        declared_as_of=decision.as_of,
+        applied_as_of=applied_as_of,
+    )
+    # INV-B4 — перекрёстный пересчёт счётчика отдельной проверкой (вторая точка против
+    # рассинхрона будущих правок проводки): assert_valid выше B4 не знает.
+    b4 = check_balances_rows(rows, zero_mass_declared=len(massless))
+    if b4:
+        raise CaptureValidationError(
+            "захват balances отклонён:\n" + "\n".join(f"  - {v}" for v in b4),
+            tuple(b4),
+        )
+
+    meta = CaptureMeta(
+        as_of=decision.as_of,
+        grain="balances",
+        as_of_source=decision.source,
+        status="accepted",
+        row_count=len(rows),
+        fingerprint=fingerprint(rows, "balances"),
+        sources=_source_stamps(decision, freshness, thresholds, "balances"),
+        checksums=sums,
+        readiness=readiness,
+        created_at=server_now(conn),
+        created_by=getpass.getuser(),
+        tool_version=TOOL_VERSION,
+        zero_mass_rows=len(massless),
+    )
+    logger.info(
+        "Захват собран: as_of=%s, grain=balances, строк=%d, отпечаток=%s",
+        meta.as_of, meta.row_count, meta.fingerprint[:12],
+    )
+    return CaptureResult(meta=meta, rows=rows)
 
 def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> dict[str, object]:
     """Паспорт УСПЕШНОГО прогона — то, что печатает `capture` и читает планировщик.

@@ -61,7 +61,7 @@ from tenacity import (
 )
 
 from src.capture import model
-from src.capture.fingerprint import _FIELDS, normalize
+from src.capture.fingerprint import _FIELDS, fields_for, normalize
 from src.capture.grains import sort_canonically
 from src.capture.model import EMPTY_GROUP_CODE, CaptureMeta, CaptureRow, Grain
 from src.config.settings import PublisherSettings
@@ -95,6 +95,10 @@ DETAIL_COLUMNS: tuple[str, ...] = _FIELDS
 
 def columns_for(grain: Grain) -> tuple[str, ...]:
     """Колонки провода для гранулярности."""
+    if grain == "balances":
+        # Фича 007 (§4.6): свой набор колонок — из единого источника `fingerprint.fields_for`
+        # (тот же довод, что у SUMMARY/DETAIL: два списка разъехались бы молча).
+        return fields_for("balances")
     return SUMMARY_COLUMNS if grain == "summary" else DETAIL_COLUMNS
 
 

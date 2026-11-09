@@ -863,7 +863,7 @@ def classify_sources_cmd(strict_classes: bool) -> None:
 
 def _capture_options(f: Callable[..., None]) -> Callable[..., None]:
     """Опции захвата: гранулярность, параметры пробы стабильности, каталог версий."""
-    f = click.option("--grain", type=click.Choice(["summary", "detail"]), default="summary",
+    f = click.option("--grain", type=click.Choice(["summary", "detail", "balances"]), default="summary",
                      help="Гранулярность захвата: summary (ежедневно) | detail (еженедельно)")(f)
     f = click.option("--capture-dir", "capture_dir", default=None,
                      help="Каталог версий захвата (иначе FINPLAN_CAPTURE_DIR)")(f)
@@ -1034,8 +1034,101 @@ def capture_cmd(
     )
 
 
+@cli.command("capture-balances")
+@click.option("--publish", is_flag=True, default=False,
+              help="После локального сохранения опубликовать версию через сервис fin-plan "
+                   "(нужны FINPLAN_SERVICE_*)")
+@_capture_options
+def capture_balances_cmd(
+    grain: str, capture_dir: str | None,
+    probe_interval: float | None, probe_attempts: int | None, probe_deadline: float | None,
+    publish: bool,
+) -> None:
+    """Этап 4, домен 1 (фича 007): захват товарных остатков в grain `balances`.
+
+    Поток симметричен `capture`: три проверки завершённости → единый `as_of` (правило 12) →
+    чтение товарных секций единого запроса остатков → свёртка по `balances_key` → INV-B →
+    атомарное сохранение. Периодов окон месяца НЕТ (derive_period не используется), гейты
+    отсечки/гранулярности ЗЗ-формул не применяются — у домена нет формул B6/B9.
+
+    `--grain` игнорируется (команда всегда работает с `balances`): опция наследуется от общих
+    capture-опций ради единого набора флагов поезда.
+
+    Коды возврата: те же, что у `capture` (17 — готовность, 18 — инварианты).
+    """
+    from src.capture.publisher import CapturePublisher
+    from src.capture.service import (
+        build_balances_capture,
+        capture_passport,
+        check_readiness,
+        publish_local,
+    )
+    from src.capture.store import LocalCaptureStore
+    from src.capture.validate import CaptureValidationError, rejection_summary
+    from src.config.settings import (
+        load_capture_dir,
+        load_capture_probe_settings,
+        load_publisher_settings,
+    )
+    from src.extract.sources.goods_balances_src import fetch_goods_balances
+
+    configure_logging()
+    probe_settings = load_capture_probe_settings(probe_interval, probe_attempts, probe_deadline)
+    thresholds = load_as_of_thresholds(None, None)
+    store = LocalCaptureStore(load_capture_dir(capture_dir))
+    publisher_settings = load_publisher_settings() if publish else None
+
+    with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        readiness, decision, freshness = check_readiness(
+            conn, probe_settings, thresholds, period_end=None
+        )
+        if readiness.overall == "failed":
+            previous = store.latest("balances")
+            logger.error(
+                "Захват остатков не выполнен. Действующая версия: %s",
+                f"as_of={previous.as_of}" if previous else "отсутствует",
+            )
+            raise CaptureRejected(readiness)
+
+        logger.info("capture-balances начат: as_of=%s (%s)", decision.as_of, decision.source)
+        tab_goods = fetch_goods_balances(conn)
+        try:
+            result = build_balances_capture(
+                conn, tab_goods, decision, freshness, thresholds, readiness,
+                applied_as_of=decision.as_of,
+            )
+        except CaptureValidationError as exc:
+            click.echo(json.dumps(rejection_summary(exc), ensure_ascii=False, indent=2))
+            raise
+
+    meta = publish_local(store, result)
+
+    def report(published: dict[str, object] | None) -> None:
+        click.echo(json.dumps(capture_passport(meta, published), ensure_ascii=False, indent=2))
+
+    if publisher_settings is None:
+        report(None)
+        return
+
+    try:
+        with CapturePublisher(publisher_settings) as publisher:
+            outcome = publisher.publish(meta, result.rows)
+    except FinplanRunError as exc:
+        report({"error": f"{type(exc).__name__}: {exc}"})
+        raise
+    logger.info("Версия balances опубликована: capture_id=%d, %s",
+                outcome.capture_id, outcome.status_word)
+    report(
+        {
+            "capture_id": outcome.capture_id,
+            "created": outcome.created,
+            "unknown_group_codes": list(outcome.unknown_group_codes),
+        }
+    )
+
+
 @cli.command("capture-list")
-@click.option("--grain", type=click.Choice(["summary", "detail"]), default=None,
+@click.option("--grain", type=click.Choice(["summary", "detail", "balances"]), default=None,
               help="Показать версии только этой гранулярности")
 @click.option("--capture-dir", "capture_dir", default=None)
 def capture_list_cmd(grain: str | None, capture_dir: str | None) -> None:

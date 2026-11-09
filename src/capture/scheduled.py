@@ -48,6 +48,9 @@ logger = logging.getLogger("finplan")
 EXIT_MOMENT_SIGNAL = 30
 EXIT_WATCHDOG_RED = 31
 EXIT_NOT_ARRIVED = 17  # тот же смысл, что у `CaptureNotReadyError`: «попробуй позже, версия не создана»
+#: Шаг товарных остатков (фича 007): основной слепок прошёл, остатки — нет. Код отдельный от
+#: capture-кодов, чтобы журнал и сторож различали, ЧТО именно в прогоне не состоялось.
+EXIT_BALANCES_FAILED = 32
 
 DEFAULT_JOURNAL_PATH = "out/sync-journal.jsonl"
 JOURNAL_SCHEMA = 1
@@ -253,7 +256,7 @@ def build_record(
 
     `batch_closed_at` — `as_of` версии: момент, до которого дожили все агрегаты (`as_of_source` называет
     правило). Измерено: приходом (`arrival`, ожидание) + пробой стабильности (`measured_by.stability`,
-    число проб и время первой/последней). `status`: `ok` | `moment_signal` | `not_arrived` | `capture_failed`.
+    число проб и время первой/последней). `status`: `ok` | `moment_signal` | `not_arrived` | `capture_failed` | `balances_ok` | `balances_failed` (шаг товарных остатков, фича 007; отличим по `grain`).
     `reason` — поле причины для аномалий, которые не называет ни статус, ни код (`meta is None`,
     нечитаемый каталог версий) — should-fix ревью 109, круг 2.
     """
@@ -510,6 +513,25 @@ def _resolve_publish(env: dict[str, str]) -> bool:
     return env.get("CI_PIPELINE_SOURCE") == "schedule"
 
 
+def _resolve_balances(env: dict[str, str]) -> bool:
+    """Запускать ли шаг товарных остатков (фича 007). Регулярный прогон (schedule) — ДА: расписание
+    ТЗ домена — «тем же поездом, после основного слепка». Ручной — НЕТ: шаг тяжёлый (~13 мин на
+    живой BI, замер 09.11) и осознанно запускается командой `capture-balances` руками. Явное
+    `BALANCES_CAPTURE` перекрывает оба умолчания (симметрия `_resolve_publish`)."""
+    raw = env.get("BALANCES_CAPTURE", "").strip()
+    if raw:
+        return raw == "1"
+    return env.get("CI_PIPELINE_SOURCE") == "schedule"
+
+
+def balances_capture_argv(*, publish: bool) -> list[str]:
+    """Аргументы `finplan capture-balances` — без периодов: `derive_period` домену не нужен."""
+    argv = [sys.executable, "-m", "src.cli", "capture-balances"]
+    if publish:
+        argv.append("--publish")
+    return argv
+
+
 def capture_argv(period: PeriodDates, *, grain: str, publish: bool) -> list[str]:
     """Аргументы `finplan capture` из выведенных дат периода (правило №13) и настроек прогона."""
     argv = [
@@ -615,6 +637,32 @@ def run(env: dict[str, str] | None = None) -> int:
     if record["deviation"]["status"] not in ("within", "not_applicable"):
         record["status"] = "moment_signal"
     append_record(journal, record)
+
+    # ── Шаг товарных остатков (фича 007, ТЗ этапа 4 домена 1): ПОСЛЕ успешного основного слепка.
+    # Запускается и при `moment_signal` — момент-сигнал означает «версия принята, окно сдвинулось»,
+    # основной слепок при этом состоялся. Неудача шага не затирает результат основного слепка:
+    # версия основного grain уже в каталоге и журнале, шаг пишет СВОЮ запись и свой код возврата.
+    if _resolve_balances(env):
+        b_argv = balances_capture_argv(publish=publish)
+        b_rc = subprocess.run(b_argv, check=False).returncode  # noqa: S603 — argv из своих констант
+        b_meta, b_meta_error = _safe_latest(store, "balances")
+        if b_rc == 0 and b_meta is not None:
+            b_record = build_record(
+                recorded_at=now, status="balances_ok", arrival=arrival, window=window,
+                meta=b_meta, capture_exit_code=b_rc,
+            )
+            append_record(journal, b_record)
+        else:
+            append_record(
+                journal,
+                build_record(
+                    recorded_at=now, status="balances_failed", arrival=arrival, window=window,
+                    meta=b_meta, capture_exit_code=b_rc,
+                    reason=b_meta_error or "balances_capture_failed",
+                ),
+            )
+            return b_rc if b_rc != 0 else EXIT_BALANCES_FAILED
+
     if record["status"] == "moment_signal":
         d = record["deviation"]
         print(

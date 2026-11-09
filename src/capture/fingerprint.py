@@ -60,6 +60,34 @@ _FIELDS: tuple[str, ...] = (
     "plan_type_name",
 )
 
+#: Поля grain `balances` (фича 007, контракт §4.6). Отдельный набор, а не хвост `_FIELDS`:
+#: добавление полей в общий кортеж удлинило бы каноническую строку существующих grain пятью
+#: пустыми значениями и молча изменило бы их отпечатки (идемпотентность переиздания старых
+#: версий рушится). `channel`/`analytic_group_*` в набор не входят: на этой гранулярности
+#: измерений нет (§4.4), и пустые колонки в проводе balances не едут вовсе.
+BALANCES_FIELDS: tuple[str, ...] = (
+    "period",
+    "source_code",
+    "series_ref",
+    "nomenclature_ref",
+    "warehouse_ref",
+    "warehouse_rest_ref",
+    "wh_type",
+    "wh_type_rest",
+    "contract_type_d",
+    "use_flag",
+    "qty_pcs",
+    "mass_g",
+    "mass_fine_g",
+)
+
+
+def fields_for(grain: Grain) -> tuple[str, ...]:
+    """Канонический набор полей гранулярности — единый источник для отпечатка и провода."""
+    if grain == "balances":
+        return BALANCES_FIELDS
+    return _FIELDS
+
 
 def normalize(value: object) -> str:
     """Значение поля → каноническая строка."""
@@ -85,9 +113,10 @@ def normalize(value: object) -> str:
     return str(value)
 
 
-def row_to_line(row: CaptureRow) -> str:
-    """Каноническое представление строки захвата."""
-    return _FIELD_SEP.join(normalize(getattr(row, name)) for name in _FIELDS)
+def row_to_line(row: CaptureRow, fields: tuple[str, ...] | None = None) -> str:
+    """Каноническое представление строки захвата (`fields=None` — все поля `_FIELDS`)."""
+    names = fields if fields is not None else _FIELDS
+    return _FIELD_SEP.join(normalize(getattr(row, name)) for name in names)
 
 
 def fingerprint(rows: list[CaptureRow], grain: Grain) -> str:
@@ -98,7 +127,7 @@ def fingerprint(rows: list[CaptureRow], grain: Grain) -> str:
     """
     digest = hashlib.sha256()
     for row in sort_canonically(rows, grain):
-        digest.update(row_to_line(row).encode("utf-8"))
+        digest.update(row_to_line(row, fields_for(grain)).encode("utf-8"))
         digest.update(_ROW_SEP.encode("utf-8"))
     return digest.hexdigest()
 
