@@ -637,6 +637,16 @@ def run(env: dict[str, str] | None = None) -> int:
     if record["deviation"]["status"] not in ("within", "not_applicable"):
         record["status"] = "moment_signal"
     append_record(journal, record)
+    if record["status"] == "moment_signal":
+        # Печать ДО шага остатков: неудача шага (ранний return) больше не глушит сигнал
+        # оператору — сигнал относится к основному слепку, а не к остаткам (круг 1 review).
+        d = record["deviation"]
+        print(
+            f"СИГНАЛ: батч BI закрылся в {meta.as_of.time().isoformat(timespec='minutes')} — "
+            f"вне наблюдаемого окна {window.start:%H:%M}–{window.end:%H:%M} ({d['status']}, "
+            f"на {d['minutes_outside']} мин). Время синхронизации сдвинулось; версия принята.",
+            file=sys.stderr,
+        )
 
     # ── Шаг товарных остатков (фича 007, ТЗ этапа 4 домена 1): ПОСЛЕ успешного основного слепка.
     # Запускается и при `moment_signal` — момент-сигнал означает «версия принята, окно сдвинулось»,
@@ -664,13 +674,6 @@ def run(env: dict[str, str] | None = None) -> int:
             return b_rc if b_rc != 0 else EXIT_BALANCES_FAILED
 
     if record["status"] == "moment_signal":
-        d = record["deviation"]
-        print(
-            f"СИГНАЛ: батч BI закрылся в {meta.as_of.time().isoformat(timespec='minutes')} — "
-            f"вне наблюдаемого окна {window.start:%H:%M}–{window.end:%H:%M} ({d['status']}, на {d['minutes_outside']} мин). "
-            "Время синхронизации сдвинулось; версия принята.",
-            file=sys.stderr,
-        )
         return EXIT_MOMENT_SIGNAL
     return 0
 

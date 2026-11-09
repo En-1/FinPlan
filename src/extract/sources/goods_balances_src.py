@@ -263,12 +263,12 @@ tab AS (
     -- «Резерв» главная ветка: (склад опта, контрагент любой) ИЛИ (розничный контрагент-склад);
     -- соединение INNER по Подразделение+Серия; мера исходника — SUM(Вес серии) → kind='mass'
     SELECT rr.КонтрагентСклад, o.Склад, N'Резерв', rr.СерияНоменклатуры, rr.Номенклатура,
-           zvd.vid, rr.ДокументРезервирования, 'mass', SUM(ser.Вес)
+           zvd.vid, rr.ДокументРезервирования, 'mass', SUM(ISNULL(ser.Вес, 0))
     FROM t2i o
     JOIN skl s ON s.Ссылка = o.Склад
     JOIN rez rr ON rr.СерияНоменклатуры = o.СерияНоменклатуры
     JOIN skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
-    JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
+    LEFT JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
     LEFT JOIN zvd ON zvd.req = rr.Заявка
     WHERE (o.Склад IN (SELECT Ссылка FROM obl WHERE nb = @nb_opt)
            OR rr.КонтрагентСклад IN (SELECT Ссылка FROM obl WHERE nb IN (@nb_ret, @nb_ecom)))
@@ -279,12 +279,12 @@ tab AS (
     -- «Резерв» дополнительная ветка ОПТ дословно: Склад.НБ <> &Опт И КонтрагентСклад.НБ = &Опт
     -- (контрагент-склад с НБ=Опт — это склад: НБ в реплике есть только у складов)
     SELECT rr.КонтрагентСклад, o.Склад, N'Резерв', rr.СерияНоменклатуры, rr.Номенклатура,
-           zvd.vid, rr.ДокументРезервирования, 'mass', SUM(ser.Вес)
+           zvd.vid, rr.ДокументРезервирования, 'mass', SUM(ISNULL(ser.Вес, 0))
     FROM t2i o
     JOIN skl s ON s.Ссылка = o.Склад
     JOIN rez rr ON rr.СерияНоменклатуры = o.СерияНоменклатуры
     JOIN skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
-    JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
+    LEFT JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
     LEFT JOIN zvd ON zvd.req = rr.Заявка
     WHERE s.nb <> @nb_opt
       AND rr.КонтрагентСклад IN (SELECT Ссылка FROM skl WHERE nb = @nb_opt)
@@ -295,24 +295,31 @@ tab AS (
     -- Транзит «Ост» (выход ОстТранз): дата установки < ТекДата−2мес → Склад, иначе КонтрагентСклад
     -- установки; СкладОст = Склад остатка; мера — шт (kind='pcs')
     SELECT CASE WHEN u.d < DATEADD(month, -2, tek.d) THEN t.Склад ELSE u.ks END,
-           t.Склад, N'Ост', t.СерияНоменклатуры, t.Номенклатура, u.vid,
+           t.Склад, N'Ост', t.СерияНоменклатуры, t.nom, u.vid,
            CAST(NULL AS binary(16)), 'pcs', t.qty
     FROM (
-        SELECT o.Склад, SUM(o.qty) AS qty, o.СерияНоменклатуры, o.Номенклатура, MAX(u.d) AS d
+        SELECT o.Склад, SUM(o.qty) AS qty, o.СерияНоменклатуры, ser2.Владелец AS nom, MAX(u.d) AS d
         FROM t2i o
         JOIN skl s ON s.Ссылка = o.Склад
+        LEFT JOIN bigsoft5_bi_storage.dbo.[Справочники.СерииНоменклатуры] ser2
+             ON ser2.Ссылка = o.СерияНоменклатуры
         LEFT JOIN ust u ON u.ser = o.СерияНоменклатуры
         WHERE o.Склад IN (SELECT Ссылка FROM obl WHERE nb = @nb_opt)
           AND s.Наименование LIKE N'%транз%'
-        GROUP BY o.Склад, o.СерияНоменклатуры, o.Номенклатура
+          AND NOT EXISTS (  -- анти-резерв канона (ОстТранз, ЕДИНЫЙ 77-126): свободные серии
+              SELECT 1 FROM rez rr
+              JOIN skl rs ON rs.Ссылка = rr.Склад
+              WHERE rs.Подразделение = s.Подразделение
+                AND rr.СерияНоменклатуры = o.СерияНоменклатуры)
+        GROUP BY o.Склад, o.СерияНоменклатуры, ser2.Владелец
     ) t
     LEFT JOIN ust u ON u.ser = t.СерияНоменклатуры AND u.d = t.d
     CROSS JOIN tek
     UNION ALL
     -- Транзит «Пути» (выход ПутиТранз): Склад = КонтрагентСклад установки, СкладОст =
     -- СкладПолучатель, мера исходника — Вес серии (kind='mass'); серия — не пустая ссылка
-    SELECT u.ks, i.СкладПолучатель, N'Пути', i.СерияНоменклатуры, i.Номенклатура, u.vid,
-           CAST(NULL AS binary(16)), 'mass', ser.Вес
+    SELECT u.ks, i.СкладПолучатель, N'Пути', i.СерияНоменклатуры, ser.Владелец, u.vid,
+           CAST(NULL AS binary(16)), 'mass', ISNULL(ser.Вес, 0)
     FROM (
         SELECT i2.СерияНоменклатуры, MAX(u.d) AS d, i2.СкладПолучатель, SUM(i2.qty) AS qty,
                i2.Номенклатура
@@ -325,12 +332,12 @@ tab AS (
         GROUP BY i2.СерияНоменклатуры, i2.СкладПолучатель, i2.Номенклатура
     ) i
     LEFT JOIN ust u ON u.ser = i.СерияНоменклатуры AND u.d = i.d
-    JOIN {_SER} ser ON ser.Ссылка = i.СерияНоменклатуры
+    LEFT JOIN {_SER} ser ON ser.Ссылка = i.СерияНоменклатуры
 ),
 kzh AS (
     -- ПутиКЗХ: реализации ДжеРум (дата > ТекДата−1мес, проведены), серии НЕ в объединённом Таб
     -- (сшивка п. 7.2 анализа), без продаж в оптовой иерархии за месяц; мера — Вес серии
-    SELECT p.ks, p.ser, ser.Владелец AS nom, ser.Вес AS qty
+    SELECT p.ks, p.ser, ser.Владелец AS nom, ISNULL(ser.Вес, 0) AS qty
     FROM (
         SELECT rt.СерияНоменклатуры AS ser, zv.КонтрагентСклад AS ks
         FROM {_REALT} rt
@@ -343,7 +350,7 @@ kzh AS (
           AND NOT EXISTS (SELECT 1 FROM tab tt WHERE tt.ser = rt.СерияНоменклатуры)
         GROUP BY rt.СерияНоменклатуры, zv.КонтрагентСклад
     ) p
-    JOIN {_SER} ser ON ser.Ссылка = p.ser
+    LEFT JOIN {_SER} ser ON ser.Ссылка = p.ser
     LEFT JOIN {_PRODAZH} pr ON pr.СерияНоменклатуры = p.ser
         AND pr.Период > DATEADD(month, -1, (SELECT d FROM tek))
         AND pr.Контрагент IN (SELECT Ссылка FROM opt_h)
@@ -423,7 +430,7 @@ class GoodsBalanceRow:
     qty: Decimal                       # «КоличествоОстаток» исходника (шт у 'pcs', вес у 'mass')
     mass: Decimal                      # Вес серии × шт ('pcs') либо вес ('mass'); NULL-вес → 0
     series_ref: bytes                  # СерияНоменклатуры
-    nomenclature_ref: bytes            # Номенклатура (у КЗХ/транзита — Владелец серии)
+    nomenclature_ref: bytes            # Номенклатура: колонка регистра (Ост/Пути/Резерв); Владелец серии (транзит/КЗХ — по канону)
     warehouse_ref: bytes               # Склад (у Резерва — КонтрагентСклад составного типа)
     warehouse_rest_ref: bytes | None   # СкладОст (нет у «Пути»/КЗХ — NULL)
     wh_type: str | None                # ТипСклад (таб2)
