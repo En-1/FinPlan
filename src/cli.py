@@ -27,6 +27,7 @@ from src.config.resolved_params import (
     PLAN_TYPE_EXCLUDED_RECUT,
     RESERVE_MATCH_MODES,
     STATUS_APPROVED,
+    STATUS_NOT_APPROVED,
     SUPPLIER_KOSTROMA_CHAIN_FACTORY,
     SUPPLIER_TOPAZ_KOYUZ,
 )
@@ -139,8 +140,8 @@ def _reconcile_requests(
     date0: date,
     as_of: datetime | None = None,
 ) -> ReconciliationSection:
-    """Сверка раздела requests — принудительно not_covered из-за нерезолвленного статуса
-    «несогласована» (см. src/config/pending_params.py, найдено на /speckit-verify).
+    """Сверка раздела requests — тот же фильтр статусов, что выгрузка: IN (Утвержден,
+    Не согласован) (резолв владельца 06.11, окно 136, волна 2; см. src/extract/requests.py).
 
     Окно 133, Г2 — прежнее известное ограничение (/speckit-review) закрыто: источник сверки видит
     то же население, что потребление расчёта, — корректировка ЗАМЕНЯЕТ количество строки заявки
@@ -161,7 +162,7 @@ def _reconcile_requests(
             FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] AS зт
             JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] AS з ON з.Ссылка = зт.Ссылка
             JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] AS ном ON ном.Ссылка = зт.Номенклатура
-            WHERE з.Статус = ? AND з.Дата > ? AND з.Проведен = 0x01
+            WHERE з.Статус IN (?, ?) AND з.Дата > ? AND з.Проведен = 0x01
               AND (ном.ОсновнойПоставщик = ? OR ном.ОсновнойПоставщик = ?)
               AND з.ДатаУтверждения >= ? AND зт.AdmDeleted IS NULL{cut_qual}
         ) AS подз ON подз.request_ref = кт.Заявка
@@ -175,7 +176,7 @@ def _reconcile_requests(
     FROM bigsoft5_bi_storage.dbo.[Документы.Заявка] AS r
     JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] AS rt ON rt.Ссылка = r.Ссылка
     LEFT JOIN кор ON кор.request_ref = r.Ссылка AND кор.nomenclature_ref = rt.Номенклатура
-    WHERE r.Проведен = 0x01 AND r.Статус = ? AND r.Дата >= ? AND rt.AdmDeleted IS NULL{cut}
+    WHERE r.Проведен = 0x01 AND r.Статус IN (?, ?) AND r.Дата >= ? AND rt.AdmDeleted IS NULL{cut}
     """
     row = fetch_all(
         conn,
@@ -186,6 +187,7 @@ def _reconcile_requests(
         ),
         (
             STATUS_APPROVED,
+            STATUS_NOT_APPROVED,
             date0,
             SUPPLIER_TOPAZ_KOYUZ,
             SUPPLIER_KOSTROMA_CHAIN_FACTORY,
@@ -193,6 +195,7 @@ def _reconcile_requests(
             EMPTY_SERIES,
             requests_filter.date1,
             STATUS_APPROVED,
+            STATUS_NOT_APPROVED,
             requests_filter.date1,
         ),
     )[0]
@@ -200,7 +203,7 @@ def _reconcile_requests(
     return compare_section(
         section="requests",
         filter_description=(
-            f"Статус=Утвержден (несогласована не резолвлена), Дата>={requests_filter.date1}, "
+            f"Статус=Утвержден + Не согласован (резолв 06.11), Дата>={requests_filter.date1}, "
             "корректировки заменяют количество (#Коррект)"
         ),
         row_count_extracted=len(extracted),

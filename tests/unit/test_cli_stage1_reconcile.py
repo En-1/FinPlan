@@ -1,5 +1,7 @@
 """Unit-тесты сверок этапа 1 в `cli.py` (окно 133): Г2 — сверка заявок по скорректированному
 населению, №4 — симметрия `AdmDeleted` у источника сверки планов, А2/П8 — счётчик NULL SUM.
+Окно 136, волна 2 — источник сверки requests считает тот же фильтр статусов, что выгрузка
+(резолв «Не согласован» 06.11).
 
 `fetch_all` мокается в МОДУЛЕ-ВЛАДЕЛЬЦЕ (`src.cli`): функции сверки вызывают его оттуда, и мок в
 `src.db.connection` проверял бы не тот вызов (правило окна 133: мок покрывает модуль-владелец).
@@ -16,6 +18,7 @@ from src.config.resolved_params import (
     ORG_SILVERLIGHT,
     ORG_ZOLOTO_I_STIL,
     STATUS_APPROVED,
+    STATUS_NOT_APPROVED,
     SUPPLIER_KOSTROMA_CHAIN_FACTORY,
     SUPPLIER_TOPAZ_KOYUZ,
 )
@@ -81,9 +84,11 @@ def test_requests_source_sees_corrected_population(monkeypatch) -> None:
     # `Ссылка`) — коррекция цепляется к шапке `r.Ссылка`; `rt.Заявка` падает на живой БД
     # (SQL 207, поймано интеграционным test_parametrized_run в окне 133)
     assert "кор.request_ref = r.Ссылка AND кор.nomenclature_ref = rt.Номенклатура" in sql
-    # порядок связывания: qual (статус, дата0, ОП, ОП2, дата1) → серия → дата1 main → статус, дата1
+    # порядок связывания: qual (статус×2, дата0, ОП, ОП2, дата1) → серия → дата1 main →
+    # статус×2, дата1 — оба предиката несут оба GUID FR-002 (окно 136, волна 2)
     assert captured["params"] == (
         STATUS_APPROVED,
+        STATUS_NOT_APPROVED,
         date(2026, 1, 1),
         SUPPLIER_TOPAZ_KOYUZ,
         SUPPLIER_KOSTROMA_CHAIN_FACTORY,
@@ -91,7 +96,40 @@ def test_requests_source_sees_corrected_population(monkeypatch) -> None:
         EMPTY_SERIES,
         DATE1,
         STATUS_APPROVED,
+        STATUS_NOT_APPROVED,
         DATE1,
+    )
+
+
+def test_requests_reconcile_passes_both_status_guids(monkeypatch) -> None:
+    """Волна 2 (окно 136, резолв владельца 06.11): источник сверки обязан считать ТОТ ЖЕ фильтр
+    статусов, что выгрузка (`src/extract/requests.py`), — иначе после снятия not_covered раздел
+    requests получает ложный дифференциал ~190,7 тыс. строк. Оба GUID обязаны попасть в
+    параметры ОБОИХ предикатов: qual-CTE `кор` (`з.Статус`) и основной WHERE (`r.Статус`).
+    Зонд: возврат к `Статус = ?` с одним GUID красит все утверждения ниже.
+    """
+    captured: dict[str, object] = {}
+
+    def fake_fetch_all(conn, sql, params):
+        captured["sql"], captured["params"] = sql, params
+        return [SimpleNamespace(cnt=0, qty_pcs=0.0, qty=0.0)]
+
+    monkeypatch.setattr("src.cli.fetch_all", fake_fetch_all)
+
+    section = _reconcile_requests(
+        object(), RequestsFilter(date1=DATE1), [], date0=date(2026, 1, 1), as_of=AS_OF
+    )
+
+    sql = " ".join(str(captured["sql"]).split())
+    assert "з.Статус IN (?, ?)" in sql, "qual-предикат CTE кор: оба статуса FR-002"
+    assert "r.Статус IN (?, ?)" in sql, "основной WHERE: оба статуса FR-002"
+    params = captured["params"]
+    assert params[:2] == (STATUS_APPROVED, STATUS_NOT_APPROVED), "qual: оба GUID по порядку"
+    assert params[8:10] == (STATUS_APPROVED, STATUS_NOT_APPROVED), "main: оба GUID по порядку"
+    assert len(params) == 11, "параметров 11: два предиката по два GUID + семь прочих"
+    assert "Утвержден + Не согласован (резолв 06.11)" in section.filter_description
+    assert "не резолвлена" not in section.filter_description, (
+        "формулировка нерезолвленного статуса вернулась в filter_description"
     )
 
 
