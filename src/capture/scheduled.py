@@ -304,9 +304,9 @@ def build_record(
             as_of_source=meta.as_of_source,
             batch_closed_at=meta.as_of.isoformat() if by_batch else None,
             measured_by={
-                "arrival": "MAX(AdmInserted) не-откатываемых агрегатов >= начало серверных суток",
+                "arrival": "MAX по оси класса (вставка у снимков, касание COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted) у upsert-агрегатов) не-откатываемых таблиц >= начало серверных суток",
                 "stability": {
-                    "method": "две одинаковые пробы подряд (MAX(AdmInserted) + число строк)",
+                    "method": "две одинаковые пробы подряд (MAX по оси класса + число строк)",
                     "probes_taken": stability.get("probes_taken"),
                     "first_probe_at": stability.get("first_probe_at"),
                     "last_probe_at": stability.get("last_probe_at"),

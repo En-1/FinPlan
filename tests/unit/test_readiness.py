@@ -23,7 +23,7 @@ from src.capture.readiness import (
     verdict,
 )
 from src.config.settings import CaptureProbeSettings, load_as_of_thresholds
-from src.config.source_registry import SourceTable
+from src.config.source_registry import BY_NAME, SourceTable, TABLE_REQUEST_BALANCES_TOTALS
 from src.models.freshness import AsOfDecision, PropagationResult, SourceFreshness, SourceGap
 
 TABLE = SourceTable("Документы.План.Товары", "fact", ("B1",))
@@ -382,13 +382,12 @@ def test_take_probe_axis_follows_source_class(monkeypatch: pytest.MonkeyPatch) -
     vintage` — ожидание обязано мерять той же осью, что и `as_of`. Снимок (single-vintage) остаётся
     на вставке: у всей таблицы одна метка `AdmInserted`, вставка и есть момент снимка.
     """
-    upsert = SourceTable(
-        "РегистрыНакопления.ТоварыНаСкладах2.Итоги", "fact", ("bal",),
-        load_mode="upsert_aggregate", cadence="daily",
-    )
-    snap = SourceTable(
-        "РегистрыНакопления.ОстаткиЗаявок.Итоги", "fact", ("B6",),
-        load_mode="snapshot", cadence="daily",
+    # Классификация — боевая, из реестра: если реестр переклассифицирует источник, тест упадёт
+    # здесь, а не будет зелёным, меряя собственную литеральную классификацию.
+    upsert = BY_NAME["РегистрыНакопления.ТоварыНаСкладах2.Итоги"]
+    snap = BY_NAME[TABLE_REQUEST_BALANCES_TOTALS]
+    assert upsert.load_mode == "upsert_aggregate" and snap.load_mode == "snapshot", (
+        "реестр переклассифицировал источник — ось пробы (take_probe) и этот тест разъехались"
     )
     day_start = datetime(2026, 11, 10)
     touch_today = datetime(2026, 11, 10, 4, 27, 35)
