@@ -84,11 +84,11 @@ def test_requests_source_sees_corrected_population(monkeypatch) -> None:
     # `Ссылка`) — коррекция цепляется к шапке `r.Ссылка`; `rt.Заявка` падает на живой БД
     # (SQL 207, поймано интеграционным test_parametrized_run в окне 133)
     assert "кор.request_ref = r.Ссылка AND кор.nomenclature_ref = rt.Номенклатура" in sql
-    # порядок связывания: qual (статус×2, дата0, ОП, ОП2, дата1) → серия → дата1 main →
-    # статус×2, дата1 — оба предиката несут оба GUID FR-002 (окно 136, волна 2)
+    # порядок связывания: qual подз (статус approved-only, дата0, ОП, ОП2, дата1) → серия →
+    # дата1 main → статус×2, дата1 — один GUID в подз (ось корректировок B7, review 136 круг 1),
+    # оба GUID FR-002 только в заявочном main (резолв 06.11, волна 2)
     assert captured["params"] == (
         STATUS_APPROVED,
-        STATUS_NOT_APPROVED,
         date(2026, 1, 1),
         SUPPLIER_TOPAZ_KOYUZ,
         SUPPLIER_KOSTROMA_CHAIN_FACTORY,
@@ -102,11 +102,12 @@ def test_requests_source_sees_corrected_population(monkeypatch) -> None:
 
 
 def test_requests_reconcile_passes_both_status_guids(monkeypatch) -> None:
-    """Волна 2 (окно 136, резолв владельца 06.11): источник сверки обязан считать ТОТ ЖЕ фильтр
-    статусов, что выгрузка (`src/extract/requests.py`), — иначе после снятия not_covered раздел
-    requests получает ложный дифференциал ~190,7 тыс. строк. Оба GUID обязаны попасть в
-    параметры ОБОИХ предикатов: qual-CTE `кор` (`з.Статус`) и основной WHERE (`r.Статус`).
-    Зонд: возврат к `Статус = ?` с одним GUID красит все утверждения ниже.
+    """Волна правок review 136 (круг 1): статусы распределяются ПО ОСЯМ. Заявочная ось
+    (main-контур, `r.Статус`) несёт ОБА GUID FR-002 — резолв 06.11 (волна 2): иначе после снятия
+    not_covered раздел requests получает ложный дифференциал ~190,7 тыс. строк. Ось корректировок
+    B7 (подзапрос `подз`, `з.Статус`) — approved-only, как расчёт (`sources/corrections_src.py:47`)
+    и выгрузка (`src/extract/corrections.py`): резолв 06.11 расширял статусы ТОЛЬКО заявочной оси.
+    Зонд: возврат `IN (?, ?)` в подз или одиночный GUID в main красит все утверждения ниже.
     """
     captured: dict[str, object] = {}
 
@@ -121,12 +122,13 @@ def test_requests_reconcile_passes_both_status_guids(monkeypatch) -> None:
     )
 
     sql = " ".join(str(captured["sql"]).split())
-    assert "з.Статус IN (?, ?)" in sql, "qual-предикат CTE кор: оба статуса FR-002"
+    assert "з.Статус = ?" in sql, "qual-CTE подз: ось корректировок B7 approved-only"
+    assert "з.Статус IN" not in sql, "подз не расширяет статусы: резолв 06.11 — только заявочная ось"
     assert "r.Статус IN (?, ?)" in sql, "основной WHERE: оба статуса FR-002"
     params = captured["params"]
-    assert params[:2] == (STATUS_APPROVED, STATUS_NOT_APPROVED), "qual: оба GUID по порядку"
-    assert params[8:10] == (STATUS_APPROVED, STATUS_NOT_APPROVED), "main: оба GUID по порядку"
-    assert len(params) == 11, "параметров 11: два предиката по два GUID + семь прочих"
+    assert params[0] == STATUS_APPROVED, "подз: единственный GUID — утверждённые"
+    assert params[7:9] == (STATUS_APPROVED, STATUS_NOT_APPROVED), "main: оба GUID по порядку"
+    assert len(params) == 10, "параметров 10: один GUID в подз + два в main + семь прочих"
     assert "Утвержден + Не согласован (резолв 06.11)" in section.filter_description
     assert "не резолвлена" not in section.filter_description, (
         "формулировка нерезолвленного статуса вернулась в filter_description"

@@ -9,6 +9,11 @@ from __future__ import annotations
 
 from datetime import date
 
+from src.config.resolved_params import (
+    STATUS_APPROVED,
+    SUPPLIER_KOSTROMA_CHAIN_FACTORY,
+    SUPPLIER_TOPAZ_KOYUZ,
+)
 from src.extract.corrections import EMPTY_SERIES, CorrectionTotal, apply_corrections, extract_corrections
 from src.models.contractor_warehouse import ContractorWarehouse
 from src.models.request import RequestLine
@@ -71,5 +76,14 @@ def test_extract_filters_series_and_binds_empty_guid(monkeypatch) -> None:
     sql = " ".join(str(captured["sql"]).split())
     params = captured["params"]
     assert "кт.СерияНоменклатуры = ?" in sql, "фильтр серии отсутствует в выгрузке корректировок"
-    # порядок связывания: qual (статус, дата0, ОП, ОП2, дата1) → серия → main (дата1)
-    assert params[5] == EMPTY_SERIES and params.count(EMPTY_SERIES) == 1
+    # полное равенство кортежа (review 136, круг 1): ловит сдвиг порядка связывания И уход от
+    # одностатусного фильтра B7 в qual — расширенный до IN (?, ?) отбор дал бы 8 позиций кортежа
+    assert params == (
+        STATUS_APPROVED,
+        date(2026, 1, 1),
+        SUPPLIER_TOPAZ_KOYUZ,
+        SUPPLIER_KOSTROMA_CHAIN_FACTORY,
+        date(2026, 6, 1),
+        EMPTY_SERIES,
+        date(2026, 6, 1),
+    )

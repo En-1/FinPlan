@@ -148,8 +148,8 @@ def _reconcile_requests(
     (specs/001 spec.md:134), а не суммируется и не игнорируется. Логика `#Коррект` продублирована
     в SQL НАМЕРЕННО, а не переиспользованием `apply_corrections`: сверка остаётся независимой
     проверкой, а не тавтологией. CTE `кор` повторяет отбор `extract/corrections.py` (окно 133, Г1:
-    серия = пустой GUID, `зт.AdmDeleted IS NULL`/`кт.AdmDeleted IS NULL`), `COALESCE` даёт ту же
-    замену, которую `apply_corrections` делает по строкам выгрузки.
+    серия = пустой GUID, `зт.AdmDeleted IS NULL`/`кт.AdmDeleted IS NULL`; review 136, круг 1 —
+    подз approved-only `з.Статус = ?`, ось корректировок B7), `COALESCE` — та же замена по выгрузке.
     """
     aggregate_query = """
     WITH кор AS (
@@ -162,7 +162,7 @@ def _reconcile_requests(
             FROM bigsoft5_bi_storage.dbo.[Документы.Заявка.Товары] AS зт
             JOIN bigsoft5_bi_storage.dbo.[Документы.Заявка] AS з ON з.Ссылка = зт.Ссылка
             JOIN bigsoft5_bi_storage.dbo.[Справочники.Номенклатура] AS ном ON ном.Ссылка = зт.Номенклатура
-            WHERE з.Статус IN (?, ?) AND з.Дата > ? AND з.Проведен = 0x01
+            WHERE з.Статус = ? AND з.Дата > ? AND з.Проведен = 0x01
               AND (ном.ОсновнойПоставщик = ? OR ном.ОсновнойПоставщик = ?)
               AND з.ДатаУтверждения >= ? AND зт.AdmDeleted IS NULL{cut_qual}
         ) AS подз ON подз.request_ref = кт.Заявка
@@ -187,7 +187,6 @@ def _reconcile_requests(
         ),
         (
             STATUS_APPROVED,
-            STATUS_NOT_APPROVED,
             date0,
             SUPPLIER_TOPAZ_KOYUZ,
             SUPPLIER_KOSTROMA_CHAIN_FACTORY,
