@@ -25,6 +25,7 @@ def _guid(hex_str: str) -> bytes:
 
 # --- Документы.Заявка.Статус --- (params.md: @Статус)
 STATUS_APPROVED = _guid("0x82870443cf8850f94a6b4ee722815ea7")  # «Утвержден»
+STATUS_NOT_APPROVED = _guid("0xa1675473ecec326649b4b85516d451ca")  # «Не согласован» (резолв владельца 06.11)
 
 # --- Справочники.Контрагенты.ОсновнойПоставщик --- (params.md: @ОП / @ОП2)
 SUPPLIER_TOPAZ_KOYUZ = _guid("0xbc3c000fea15cd5911dc686d0159c3dc")  # «Топаз ООО КоЮЗ»

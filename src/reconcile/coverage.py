@@ -7,7 +7,9 @@
 зависимость снята. `balances_requests` считался not_covered из-за предполагаемой «формулы нетто» — при
 уточнении с владельцем выяснилось, что формулы нет: оригинальный отчёт 1С сам переносит 4 ресурса
 регистра ОстаткиЗаявок.Остатки как отдельные колонки, без вычисления единого остатка (см.
-src/extract/balances.py) — зависимость тоже снята.
+src/extract/balances.py) — зависимость тоже снята. `requests` зависел от `СтатусНесогласована`
+(найдено на /speckit-verify 2026-07-23) — снят 10.11 окном 136: GUID «Не согласован» 0xa167…51ca
+резолвлен владельцем 06.11 и вошёл в фильтр статусов выгрузки (FR-002, `STATUS_NOT_APPROVED`).
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from src.models.reconciliation_report import ReconciliationSection, SectionName
 # неподтверждённый параметр — не значит "проверка не нужна", значит "сейчас нечего проверять".
 SECTION_DEPENDENCIES: dict[SectionName, tuple[str, ...]] = {
     "plans": (),
-    "requests": ("СтатусНесогласована",),  # найдено на /speckit-verify — см. pending_params.py
+    "requests": (),  # СтатусНесогласована снят окном 136 (резолв владельца 06.11) — см. историю выше
     "balances_requests": (),
     "balances_plans": (),
     "contractor_warehouse_resolution": (),
