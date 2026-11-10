@@ -125,6 +125,89 @@ def test_arrival_deadline_expires_and_names_pending_tables() -> None:
     assert not res.arrived and res.pending_tables and res.waited_seconds <= 5 * 60
 
 
+# ── ось ожидания: касание для upsert-агрегатов, вставка для снимков (FR-032w, окно 137) ─────────
+
+
+class _Row:
+    """Строка ответа пробы: `MAX` оси и число строк в окне."""
+
+    def __init__(self, vintage, rows_recent) -> None:
+        self.vintage = vintage
+        self.rows_recent = rows_recent
+
+
+DAY137 = datetime(2026, 11, 10)
+TOUCH_TODAY = datetime(2026, 11, 10, 4, 27, 35)  # касание upsert-агрегата сегодня (вставка — 14.10)
+SNAP_TODAY = datetime(2026, 11, 10, 8, 30)
+
+
+def _real_probe_on_fake_db(monkeypatch, snap: dict) -> list[str]:
+    """Реальный `take_probe` на фейковой БД: upsert-агрегаты живы по касанию, снимки — по фазе.
+
+    «Вчерашний vintage» кодируется ответом мока, а не параметром: у upsert-агрегата запрос идёт по
+    оси касания и возвращает сегодняшнее касание при старой вставке; у снимка в фазе ожидания фильтр
+    оси вставки пуст и MAX = NULL — ровно то, что вернул бы сервер при vintage=вчера.
+    """
+    queries: list[str] = []
+
+    def fake_fetch_all(_conn, query, params=()):
+        queries.append(query)
+        if "COALESCE" in query:
+            return [_Row(TOUCH_TODAY, 418_325)]
+        return [_Row(SNAP_TODAY, 50_838) if snap["arrived"] else _Row(None, 0)]
+
+    monkeypatch.setattr("src.capture.readiness.fetch_all", fake_fetch_all)
+    monkeypatch.setattr("src.capture.readiness.server_now", lambda _c: DAY137.replace(hour=7, minute=30))
+    monkeypatch.setattr("src.capture.readiness.soft_delete_tables", lambda _c: frozenset())
+    return queries
+
+
+def test_upsert_aggregate_arrives_by_touch_snapshot_by_insert(monkeypatch) -> None:
+    """«Батч пришёл» меряется осью класса источника — той же, что и `as_of` (FR-032w).
+
+    Upsert-агрегаты «вчерашние по вставке, сегодняшние по касанию» не ждут; снимок ждёт, пока его
+    батч не вставлен, и приходит со вставкой. До правки тот же сценарий висел на upsert-агрегате
+    вечно: поезд 10.11 не создал батч 39 именно из-за оси вставки в ожидании.
+    """
+    snap = {"arrived": False}
+    queries = _real_probe_on_fake_db(monkeypatch, snap)
+    clock = Clock()
+
+    def sleep_and_insert_snapshot(seconds: float) -> None:
+        clock.sleep(seconds)
+        snap["arrived"] = True  # между пробами батч снимка вставился
+
+    res = s.wait_for_batch_arrival(
+        None, deadline_minutes=120, interval_seconds=60, sleep=sleep_and_insert_snapshot,
+        monotonic=clock.monotonic,
+        server_now_fn=lambda c: DAY137.replace(hour=7, minute=30),
+    )  # probe — реальный take_probe по умолчанию
+    assert res.arrived and res.probes == 2, "первая проба ждёт снимок, вторая — пришла"
+    assert res.day_start == DAY137
+    assert any("COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted) >= ?" in q for q in queries), (
+        "проба upsert-агрегата обязана идти по оси касания"
+    )
+
+
+def test_snapshot_yesterday_waits_and_live_upserts_stay_out_of_pending(monkeypatch) -> None:
+    """Снимок со вчерашним vintage ждёт и назван в pending; upsert-агрегаты с живым касанием — нет."""
+    queries = _real_probe_on_fake_db(monkeypatch, {"arrived": False})
+    clock = Clock()
+    res = s.wait_for_batch_arrival(
+        None, deadline_minutes=1, interval_seconds=60, sleep=clock.sleep,
+        monotonic=clock.monotonic,
+        server_now_fn=lambda c: DAY137.replace(hour=7, minute=30),
+    )
+    assert not res.arrived
+    upserts = {t.name for t in s.non_rollbackable_tables() if t.load_mode == "upsert_aggregate"}
+    snapshots = {t.name for t in s.non_rollbackable_tables() if t.load_mode == "snapshot"}
+    assert set(res.pending_tables) == snapshots, "ждут только снимки со вчерашним vintage"
+    assert not set(res.pending_tables) & upserts, (
+        "upsert-агрегат с живым касанием обязан считаться пришедшим"
+    )
+    assert any("COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted) >= ?" in q for q in queries)
+
+
 # ── журнал ───────────────────────────────────────────────────────────────────────────────────────
 
 

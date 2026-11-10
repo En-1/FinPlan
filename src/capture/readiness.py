@@ -28,6 +28,7 @@ from src.capture.model import CheckResult, ReadinessVerdict
 from src.config.settings import AsOfThresholds, CaptureProbeSettings
 from src.config.source_registry import REGISTRY, SourceTable
 from src.db.connection import fetch_all
+from src.db.cutoff import touch_expression
 from src.db.freshness import (
     PROPAGATION_PROBE_WINDOW_HOURS,
     TimelinessProbe,
@@ -42,7 +43,11 @@ logger = logging.getLogger("finplan")
 
 @dataclass(frozen=True)
 class Probe:
-    """Снимок состояния источников: свежесть и счётчики строк."""
+    """Снимок состояния источников: свежесть и счётчики строк.
+
+    `vintages[name]` — метка «батч пришёл» по оси, которую выбирает класс источника: вставка у
+    снимков и инкрементальных, касание у upsert-агрегатов (`take_probe`) — симметрично оси `as_of`.
+    """
 
     taken_at: datetime
     vintages: dict[str, datetime | None]
@@ -77,7 +82,7 @@ def take_probe(
     tables: tuple[SourceTable, ...] | None = None,
     window_start: datetime | None = None,
 ) -> Probe:
-    """Снять пробу: `MAX(AdmInserted)` и число строк, загруженных **после `window_start`**.
+    """Снять пробу: `MAX` по оси класса источника и число строк в окне **после `window_start`**.
 
     **Счётчики нужны наравне со свежестью.** `MAX(AdmInserted)` перестаёт расти раньше, чем загрузчик
     закончил дописывать строки той же меткой: замерено, что 8 377 строк `.Обороты` лежат ровно на одном
@@ -97,14 +102,23 @@ def take_probe(
     vintages: dict[str, datetime | None] = {}
     row_counts: dict[str, int] = {}
     for src in targets:
+        # Ось пробы выбирает КЛАСС источника из реестра — та же единственная точка правды, что у
+        # отсечки и `as_of`. Снимок (single-vintage): ось вставки — у всей таблицы одна метка
+        # `AdmInserted`, вставка и есть её момент. UPSERT-агрегат: строки переписываются на месте,
+        # `AdmInserted` навсегда стоит на последней полной перевыгрузке (ТоварыНаСкладах2.Итоги:
+        # vintage 14.10 при живом касании 10.11, окно 137/FR-032w) — ось КАСАНИЯ, той же формулой,
+        # что и `as_of` (`watermark = last_touch or vintage`, src/db/freshness.py). По вставке
+        # «батч пришёл» не наступил бы никогда, а проба стабильности не видела бы переписывание
+        # на месте — счётчики строк той же оси ловят именно его.
+        axis = touch_expression("") if src.load_mode == "upsert_aggregate" else "AdmInserted"
         where = (
-            " WHERE AdmDeleted IS NULL AND AdmInserted >= ?"
+            f" WHERE AdmDeleted IS NULL AND {axis} >= ?"
             if src.name in soft_delete
-            else " WHERE AdmInserted >= ?"
+            else f" WHERE {axis} >= ?"
         )
         row = _fetch_with_deadlock_retry(
             conn,
-            f"SELECT MAX(AdmInserted) AS vintage, COUNT(*) AS rows_recent "
+            f"SELECT MAX({axis}) AS vintage, COUNT(*) AS rows_recent "
             f"FROM bigsoft5_bi_storage.dbo.[{src.name}]{where}",
             params=(start,),
         )

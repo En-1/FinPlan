@@ -18,6 +18,7 @@ from src.capture.readiness import (
     Probe,
     propagation_result,
     stability_probe,
+    take_probe,
     threshold_result,
     verdict,
 )
@@ -370,6 +371,50 @@ def test_take_probe_uses_the_window_boundary_it_was_given(monkeypatch: pytest.Mo
         )
         assert "AdmInserted >= ?" in query, "окно обязано задаваться параметром запроса"
         assert isinstance(params[0], datetime), "в запрос уходит момент, а не выражение сервера"
+
+
+def test_take_probe_axis_follows_source_class(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ось пробы выбирает КЛАСС источника (FR-032w, окно 137): upsert-агрегат — касание, снимок — вставка.
+
+    `ТоварыНаСкладах2.Итоги` — upsert-агрегат: строки переписываются на месте, `AdmInserted` навсегда
+    стоит на перевыгрузке 14.10, при этом касание живое (10.11 04:27). Проба по вставке никогда не
+    увидела бы «батч пришёл», хотя `as_of` этой же таблицы идёт по `watermark = last_touch or
+    vintage` — ожидание обязано мерять той же осью, что и `as_of`. Снимок (single-vintage) остаётся
+    на вставке: у всей таблицы одна метка `AdmInserted`, вставка и есть момент снимка.
+    """
+    upsert = SourceTable(
+        "РегистрыНакопления.ТоварыНаСкладах2.Итоги", "fact", ("bal",),
+        load_mode="upsert_aggregate", cadence="daily",
+    )
+    snap = SourceTable(
+        "РегистрыНакопления.ОстаткиЗаявок.Итоги", "fact", ("B6",),
+        load_mode="snapshot", cadence="daily",
+    )
+    day_start = datetime(2026, 11, 10)
+    touch_today = datetime(2026, 11, 10, 4, 27, 35)
+    queries: list[str] = []
+
+    def fake_fetch_all(_conn: Any, query: str, params: tuple[object, ...] = ()) -> list[Any]:
+        queries.append(query)
+        # Ответ БД для заданного состояния: касание upsert-агрегата сегодня (вставка — давно);
+        # у снимка со вчерашним vintage фильтр оси вставки пуст — MAX = NULL.
+        vintage = touch_today if "COALESCE" in query else None
+        return [_ProbeRow(vintage, 418_325 if "COALESCE" in query else 0)]
+
+    monkeypatch.setattr("src.capture.readiness.fetch_all", fake_fetch_all)
+    monkeypatch.setattr("src.capture.readiness.server_now", lambda _conn: NOW)
+    monkeypatch.setattr("src.capture.readiness.soft_delete_tables", lambda _conn: frozenset())
+
+    result = take_probe(object(), (upsert, snap), day_start)  # type: ignore[arg-type]
+
+    assert result.vintages[upsert.name] == touch_today, (
+        "живое касание не видно пробе — upsert-агрегат со вставкой времён перевыгрузки "
+        "остался бы pending навсегда"
+    )
+    assert result.vintages[snap.name] is None, "снимок со вчерашним vintage обязан ждать"
+    by_name = dict(zip((upsert.name, snap.name), queries))
+    assert "COALESCE(AdmUpdated, AdmUpdatedEx, AdmInserted) >= ?" in by_name[upsert.name]
+    assert "AdmInserted >= ?" in by_name[snap.name]
 
 
 def test_probe_window_covers_yesterdays_batch() -> None:
