@@ -81,7 +81,7 @@ def test_default_window_follows_the_measured_batch_close(monkeypatch) -> None:
     """Дефолт окна наблюдения — по замеренному закрытию батча, а не по наблюдениям лета (окно 138).
 
     Ночной батч 1С→BI закрывается ~06:00 МСК (часы BI-сервера = UTC+3): сдвиг с 07:00 зафиксирован
-    поездом 11.11 — сигнал «early на 119 мин» при as_of 06:12. Низ окна обязан впустить этот момент
+    поездом 11.11 — регистровый факт: батч 39, as_of 06:00:14, early 119 мин против старой границы 08:00.
     без сигнала; верх — прежний `09:15` (поздние закрытия 09:02 наблюдались, запас сохранён).
     """
     monkeypatch.delenv("SYNC_WINDOW_FROM", raising=False)
@@ -91,9 +91,9 @@ def test_default_window_follows_the_measured_batch_close(monkeypatch) -> None:
     assert (window.start, window.end) == (time(6, 0), time(9, 15)), (
         "env не задан — обязана работать измеренная норма, а не летние наблюдения 08:09…09:02"
     )
-    verdict = s.classify_moment(datetime(2026, 11, 11, 6, 12, 1), window)
+    verdict = s.classify_moment(datetime(2026, 11, 11, 6, 0, 14), window)
     assert verdict.status == "within" and not verdict.signal, (
-        "as_of 06:12 поезда 11.11 обязан быть ВНУТРИ окна — иначе каждый ранний батч даёт ложный сигнал"
+        "as_of 06:00:14 батча 39 поезда 11.11 обязан быть ВНУТРИ окна — иначе каждый ранний батч даёт ложный сигнал"
     )
 
 
