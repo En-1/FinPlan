@@ -205,6 +205,8 @@ def check_readiness(
     Свежесть снимается **после** пробы стабильности: считать `as_of` по данным, собранным до
     окончания батча, значило бы объявить момент, которого источники ещё не достигли.
     """
+    # Проба стабильности меряет только as_of-ядро (`non_rollbackable_tables`, окно 138): инкрементальные
+    # документы пишутся днём постоянно, но их метки ПОСЛЕ as_of режутся cutoff'ом и срез не меняют.
     stability = stability_probe(conn, probe_settings)
     freshness = snapshot(conn)
     decision = decide_as_of(freshness, "strict", thresholds, period_end=period_end)  # type: ignore[arg-type]

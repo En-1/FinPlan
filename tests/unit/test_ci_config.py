@@ -199,7 +199,10 @@ def test_watchdog_is_blocking_red_and_shares_the_journal_cache() -> None:
 
 
 def test_run_batch_timeout_covers_arrival_probe_and_capture() -> None:
-    assert CI["run_batch"]["timeout"] == "4h"  # 120 мин ожидания + 45 мин пробы + сборка + запас
+    """Потолок job'а — 6h (окно 138, решение владельца 11.11): 120 мин ожидания + 45 мин пробы +
+    сборка захвата и публикация, с запасом на деградацию SQL: 11.11 шаг остатков отменялся по
+    таймауту 4h при замеренной деградации 2ч15м — потолок поднят, состав job'а не менялся."""
+    assert CI["run_batch"]["timeout"] == "6h"
 
 
 def test_schedule_without_kind_runs_nothing() -> None:

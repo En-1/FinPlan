@@ -6,7 +6,7 @@
 
 | Проверка | Что спрашивает | Откуда берётся |
 |---|---|---|
-| проба стабильности | пишет ли загрузчик прямо сейчас | новая, здесь |
+| проба стабильности | пишет ли загрузчик прямо сейчас в as_of-ядро | новая, здесь |
 | доезд движений | не встала ли загрузка на участке | `freshness.propagation_check` (фича 003) |
 | пороги свежести | не слишком ли стар источник | `decide_as_of` (фича 003) |
 
@@ -26,7 +26,7 @@ import pyodbc
 
 from src.capture.model import CheckResult, ReadinessVerdict
 from src.config.settings import AsOfThresholds, CaptureProbeSettings
-from src.config.source_registry import REGISTRY, SourceTable
+from src.config.source_registry import SourceTable, non_rollbackable_tables
 from src.db.connection import fetch_all
 from src.db.cutoff import touch_expression
 from src.db.freshness import (
@@ -64,9 +64,18 @@ class Probe:
         return changed
 
 
-def _fact_tables() -> tuple[SourceTable, ...]:
-    """Пробуем только фактовые таблицы: справочники меняются месяцами и стабильны по определению."""
-    return tuple(t for t in REGISTRY if t.in_as_of)
+def _stability_tables() -> tuple[SourceTable, ...]:
+    """Таблицы пробы стабильности — as_of-ядро, а не все фактовые (окно 138, решение владельца 11.11).
+
+    Срез закрывают ТОЛЬКО не-откатываемые таблицы — снимки и upsert-агрегаты: `as_of` = MAX их
+    watermark'ов (правило 12, FR-032). Инкрементальные документы (Реализации, Продажи, УстановкиМест)
+    пишутся в BI днём постоянно — затишья по ним не бывает никогда, — но их строки несут метки ПОСЛЕ
+    `as_of` и отсечкой (cutoff) в срез НЕ входят: на срез они не влияют, и требовать по ним тишину
+    значило бы отказывать днёвному захвату по причине, к срезу отношения не имеющей. Ночная
+    неполнота при этом остаётся пойманной: меняется само as_of-ядро (эта проба), а недоехавшие
+    движения раскрывают propagation-предупреждение и порог своевременности.
+    """
+    return non_rollbackable_tables()
 
 
 #: Окно, за которое проба считает строки. Полный `COUNT(*)` по таблицам на 11–43 млн строк не подходит:
@@ -96,7 +105,7 @@ def take_probe(
     выпадение приходилось бы ровно на окно наблюдения. Результат — «батч не стабилизировался» каждый
     день и отказ захвата по причине, которой нет.
     """
-    targets = tables if tables is not None else _fact_tables()
+    targets = tables if tables is not None else _stability_tables()
     soft_delete = soft_delete_tables(conn)
     start = window_start if window_start is not None else _window_start(conn)
     vintages: dict[str, datetime | None] = {}

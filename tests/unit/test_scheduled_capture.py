@@ -77,6 +77,26 @@ def test_deviation_not_applicable_does_not_signal() -> None:
     assert s.Deviation("not_applicable", 0).signal is False
 
 
+def test_default_window_follows_the_measured_batch_close(monkeypatch) -> None:
+    """Дефолт окна наблюдения — по замеренному закрытию батча, а не по наблюдениям лета (окно 138).
+
+    Ночной батч 1С→BI закрывается ~06:00 МСК (часы BI-сервера = UTC+3): сдвиг с 07:00 зафиксирован
+    поездом 11.11 — сигнал «early на 119 мин» при as_of 06:12. Низ окна обязан впустить этот момент
+    без сигнала; верх — прежний `09:15` (поздние закрытия 09:02 наблюдались, запас сохранён).
+    """
+    monkeypatch.delenv("SYNC_WINDOW_FROM", raising=False)
+    monkeypatch.delenv("SYNC_WINDOW_TO", raising=False)
+    assert (s.DEFAULT_WINDOW_FROM, s.DEFAULT_WINDOW_TO) == (time(6, 0), time(9, 15))
+    window = s.load_sync_window()
+    assert (window.start, window.end) == (time(6, 0), time(9, 15)), (
+        "env не задан — обязана работать измеренная норма, а не летние наблюдения 08:09…09:02"
+    )
+    verdict = s.classify_moment(datetime(2026, 11, 11, 6, 12, 1), window)
+    assert verdict.status == "within" and not verdict.signal, (
+        "as_of 06:12 поезда 11.11 обязан быть ВНУТРИ окна — иначе каждый ранний батч даёт ложный сигнал"
+    )
+
+
 # ── ожидание прихода батча ───────────────────────────────────────────────────────────────────────
 
 

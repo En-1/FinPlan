@@ -16,6 +16,7 @@ from src.capture.model import CheckResult
 from src.capture.readiness import (
     PROBE_WINDOW_HOURS,
     Probe,
+    _stability_tables,
     propagation_result,
     stability_probe,
     take_probe,
@@ -23,10 +24,16 @@ from src.capture.readiness import (
     verdict,
 )
 from src.config.settings import CaptureProbeSettings, load_as_of_thresholds
-from src.config.source_registry import BY_NAME, SourceTable, TABLE_REQUEST_BALANCES_TOTALS
+from src.config.source_registry import (
+    BY_NAME,
+    TABLE_REQUEST_BALANCES_TOTALS,
+    non_rollbackable_tables,
+)
 from src.models.freshness import AsOfDecision, PropagationResult, SourceFreshness, SourceGap
 
-TABLE = SourceTable("Документы.План.Товары", "fact", ("B1",))
+#: Столбец проб в моках — таблица as_of-ядра (окно 138): проба стабильности опрашивает только
+#: не-откатываемые, поэтому и мокнутая проба обязана жить на такой же таблице.
+TABLE = BY_NAME[TABLE_REQUEST_BALANCES_TOTALS]
 NOW = datetime(2026, 8, 14, 9, 0, 0)
 
 
@@ -218,7 +225,7 @@ def _decision(
         freshness=freshness,
         limiting_tables=(TABLE.name,),
         warnings=warnings,
-        residual_gaps=(SourceGap(TABLE.name, "incremental", 7),),
+        residual_gaps=(SourceGap(TABLE.name, "snapshot", 7),),
     )
 
 
@@ -427,4 +434,96 @@ def test_probe_window_covers_yesterdays_batch() -> None:
     assert PROBE_WINDOW_HOURS == 24, (
         "размер окна наблюдения меняется только вместе с обоснованием: оно обязано перекрывать "
         "вчерашний батч (наблюдения 08:17 / 08:29 / 08:34 / 09:02)"
+    )
+
+
+# --- Днёвная проба: as_of-ядро, а не все фактовые (окно 138, решение владельца 11.11) -------------
+
+
+class _DaytimeBI:
+    """Фейковая BI днём: инкрементальные документы пишутся постоянно, as_of-ядро — тихо.
+
+    Осознанно отвечает ЛЮБОЙ таблице, а не только опрашиваемым: до окна 138 проба ходила по всем
+    фактовым таблицам, и именно по инкрементальным (Реализации, Продажи, УстановкиМест) она видела
+    вечное движение. Откатись правка к старому набору — класс снова начнёт отдавать меняющиеся
+    ответы дефолтному набору пробы, и тест ниже покраснеет (мутационная чувствительность).
+    """
+
+    def __init__(self, core_changes: bool = False) -> None:
+        self.core_changes = core_changes
+        self.core = {t.name for t in non_rollbackable_tables()}
+        self.calls: dict[str, int] = {}
+
+    def fetch_all(
+        self, _conn: Any, query: str, _params: tuple[object, ...] = ()
+    ) -> list[Any]:
+        name = query.split("[", 1)[1].split("]", 1)[0]
+        n = self.calls.get(name, 0) + 1
+        self.calls[name] = n
+        if name in self.core:
+            rows = 418_325 + n if self.core_changes else 418_325
+            return [_ProbeRow(NOW, rows)]
+        # Инкрементальные документы: пишутся постоянно, каждая проба видит новые строки и метки.
+        return [_ProbeRow(NOW + timedelta(minutes=n), 100 + n)]
+
+
+def _install_daytime(monkeypatch: pytest.MonkeyPatch, db: _DaytimeBI) -> None:
+    """Подменить только выходы за границу модуля: `fetch_all`, `soft_delete_tables`, `server_now`.
+
+    Сам `take_probe` и `stability_probe` — НАСТОЯЩИЕ: проверяется дефолтный набор таблиц пробы,
+    который моком `take_probe` (как в `patched_probe`) не проверяется вовсе.
+    """
+    monkeypatch.setattr("src.capture.readiness.fetch_all", db.fetch_all)
+    monkeypatch.setattr("src.capture.readiness.soft_delete_tables", lambda _conn: frozenset())
+    ticks = iter(NOW + timedelta(minutes=i) for i in range(50))
+    monkeypatch.setattr("src.capture.readiness.server_now", lambda _conn: next(ticks))
+
+
+def test_daytime_incremental_traffic_does_not_block_the_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """День: инкрементальные меняются между пробами, не-откатываемые тихи → стабильность ПРОЙДЕНА.
+
+    До окна 138 это был отказ: дефолтный набор пробы — все 22 фактовые, и днёвная запись документов
+    (Реализации, Продажи, УстановкиМест — затишья по ним не бывает никогда) держала его в вечном
+    движении. Но строки инкрементальных с метками ПОСЛЕ `as_of` режутся cutoff'ом и в срез не
+    входят: на срез они не влияют (поезд 11.11, решение владельца — снять дневной запрет).
+    """
+    db = _DaytimeBI()
+    _install_daytime(monkeypatch, db)
+    # tables НЕ передаётся: проверяется именно ДЕФОЛТНЫЙ набор пробы, как зовёт её `check_readiness`.
+    result = stability_probe(object(), _settings(), sleep=lambda _s: None)  # type: ignore[arg-type]
+    assert result.status == "passed", (
+        f"днёвный трафик инкрементальных документов не должен блокировать стабильность: {result.detail}"
+    )
+    assert set(db.calls) <= db.core, (
+        "проба опросила таблицы вне as_of-ядра — днёвная запись документов снова блокирует захват"
+    )
+
+
+def test_non_rollbackable_change_between_probes_blocks_the_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Не-откатываемая меняется между пробами → стабильность НЕ пройдена.
+
+    Ядро смысла гейта: не-откатываемые (снимки + upsert-агрегаты) закрывают срез — `as_of` = MAX их
+    watermark'ов. Их движение между пробами значит, что ночной батч ещё пишет и срез НЕ закрыт:
+    захват обязан ждать. Сужение набора (окно 138) не имеет права ослабить эту защиту.
+    """
+    db = _DaytimeBI(core_changes=True)
+    _install_daytime(monkeypatch, db)
+    result = stability_probe(object(), _settings(attempts=2), sleep=lambda _s: None)  # type: ignore[arg-type]
+    assert result.status == "failed"
+    assert "число строк" in str(result.facts["changed_tables"])
+
+
+def test_stability_probe_defaults_to_the_as_of_core() -> None:
+    """Дефолтный набор пробы — `non_rollbackable_tables()`: ровно то, что задаёт `as_of` (FR-032).
+
+    Тот же список, что у `wait_for_batch_arrival` (окно 137): симметрия «ждали приход — тем же
+    ядром мерили тишину». Мок-тесты выше эту связку не видят — здесь она проверена напрямую.
+    """
+    assert _stability_tables() == non_rollbackable_tables()
+    assert all(not t.rollbackable for t in _stability_tables()), (
+        "в наборе пробы оказалась откатываемая таблица — её днёвное движение снова заблокирует захват"
     )
