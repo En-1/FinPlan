@@ -11,6 +11,8 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 
+import pytest
+
 from src.capture.fingerprint import checksums, fingerprint, normalize, row_to_line
 from src.capture.model import EMPTY_REF, CaptureRow
 
@@ -40,6 +42,19 @@ def _row(
 def test_decimal_form_does_not_change_the_normalized_value() -> None:
     """`Decimal('1.0')` и `Decimal('1.00')` равны по значению, но различны по байтам."""
     assert normalize(Decimal("1.0")) == normalize(Decimal("1.00")) == "1.000"
+
+
+def test_source_scale_zeros_are_normalized_not_refused() -> None:
+    """Хвостовые нули шкалы источника — не точность: Вес из СерииНоменклатуры приходит как
+    Decimal('2.120000') при значении 2.12 (живой прогон 12.11 падал на этом ложном срабатывании
+    защиты; настоящая четвёртая цифра — ниже)."""
+    assert normalize(Decimal("2.120000")) == "2.120"
+
+
+def test_real_fourth_significant_digit_is_still_refused() -> None:
+    """Принцип I цел: реальная четвёртая значащая цифра — незадекларированная точность."""
+    with pytest.raises(ValueError, match="точнее numeric"):
+        normalize(Decimal("2.1234"))
 
 
 def test_bool_and_none_are_unambiguous() -> None:

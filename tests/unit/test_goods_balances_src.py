@@ -1,0 +1,369 @@
+"""Фикстуры товарного домена grain `balances` на SQL-текстах и синтетике (окно 139).
+
+Образец — «предикаты в SQL» окна 137 (`test_admdeleted_gate.py`): проверяется не «в тексте есть
+подстрока» (это доказывало бы само себя), а адресные предикаты продуктивного текста, и каждая
+мутация обязана краснить конкретную проверку — мутация вносится в реальную константу модуля,
+проверка применяется к ней же. Расчётные фикстуры (свёртка, контрольные суммы Ост/Резерв) гоняют
+синтетику через продакшн-функции модуля и `fold_balances`/`checksums` — без БД.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import date
+from decimal import Decimal
+
+import pytest
+
+from src.extract.sources import goods_balances_src as gbs
+
+
+# --- REQ-1: актуальное состояние «ТоварыВПути» — по букве виртуальной таблицы .Остатки ---------
+
+def _require_tpi_actual_state(phase1_sql: str) -> None:
+    """Предикаты актуального состояния TPI: сентинел-бакет + ненулевой остаток (замер 12.11:
+    без HAVING таблица даёт 14,19 млн комбинаций зерна при ненулевых 19 446 — аномалия 11.11)."""
+    tpi_into = phase1_sql.split("INTO #tpi", 1)[1].split(";", 1)[0]
+    assert "i.Период = @sentinel" in tpi_into, "TPI обязан читать бакет-сентинел актуальных итогов"
+    assert "i.AdmDeleted IS NULL" in tpi_into, "TPI обязан соблюдать AdmDeleted-гигиену"
+    assert "HAVING SUM(i.КоличествоШт) <> 0" in tpi_into, (
+        "TPI обязан отбрасывать нулевые остатки — семантика виртуальной таблицы 1С .Остатки"
+    )
+
+
+def test_tpi_probe_selects_actual_state_bucket_and_nonzero() -> None:
+    """Зафиксированная механика ветки «Пути»: сентинел + живое + ненулевое (буква .Остатки 1С)."""
+    _require_tpi_actual_state(gbs._PHASE1)
+
+
+def test_tpi_probe_having_mutation_is_red() -> None:
+    """Мутация «убран последний бакет/актуальное состояние» (снятие HAVING нулей) обязана краснить
+    REQ-1 — без неё ветка «Пути» возвращается к 9,47 млн строк поезда 11.11."""
+    mutated = gbs._PHASE1.replace("HAVING SUM(i.КоличествоШт) <> 0", "", 1)
+    assert mutated != gbs._PHASE1, "мутация не применилась — проверка была бы зелёной по построению"
+    with pytest.raises(AssertionError):
+        _require_tpi_actual_state(mutated)
+
+
+def test_tpi_probe_sentinel_mutation_is_red() -> None:
+    """Мутация «снят выбор сентинел-бакета» — история итогов вместо актуального состояния."""
+    mutated = gbs._PHASE1.replace("WHERE i.Период = @sentinel AND i.AdmDeleted IS NULL AND n.ТипНоменклатуры = @tnom\nGROUP BY i.СкладПолучатель",
+                                  "WHERE i.AdmDeleted IS NULL AND n.ТипНоменклатуры = @tnom\nGROUP BY i.СкладПолучатель", 1)
+    assert mutated != gbs._PHASE1, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_tpi_actual_state(mutated)
+
+
+def test_t2i_probe_keeps_confirmed_semantics_without_having() -> None:
+    """Симметрия с замером ТЗ 09.11: #t2i читает сентинел+живое БЕЗ HAVING-нуля — живые строки
+    сентинела = подтверждённое ТЗ состояние (430 285). Появление HAVING у t2i — отдельное решение
+    владельца, не этой правки: фикстура ловит его как расхождение с зафиксированной семантикой."""
+    t2i_into = gbs._PHASE1.split("INTO #t2i", 1)[1].split(";", 1)[0]
+    assert "i.Период = @sentinel" in t2i_into
+    assert "i.AdmDeleted IS NULL" in t2i_into
+    assert "HAVING" not in t2i_into
+
+
+# --- REQ-2: фильтры веток «Пути» — построчно против ЕДИНОГО (ЗапросОстатки_ЕДИНЫЙ.txt) ----------
+
+def _require_puti_opt(body: str) -> None:
+    """«Пути» ОПТ (~394–423 ЕДИНОГО): область Опт + НЕ %Возвр% + НЕ %ГП% + НЕ %транз% + НЕ %пробир%."""
+    assert "WHERE nb = @nb_opt" in body
+    for f in ("%Возвр%", "%ГП%", "%транз%", "%пробир%"):
+        assert f"s.Наименование NOT LIKE N'{f}'" in body, f"у «Пути» ОПТ пропал фильтр {f}"
+
+
+def _require_puti_rozn(body: str) -> None:
+    """«Пути» РОЗН (~429–453): область Розница/Еком, фильтров наименований НЕТ (дословно)."""
+    assert "WHERE nb IN (@nb_ret, @nb_ecom)" in body
+    assert "Наименование" not in body, "у «Пути» РОЗН не должно быть фильтров наименований"
+
+
+def _require_puti_transit(body: str) -> None:
+    """ПутиТранз (~130–163): %транз% + НЕ пустая серия (0x0…0 — ЗНАЧЕНИЕ(ПустаяСсылка))."""
+    assert "s.Наименование LIKE N'%транз%'" in body
+    assert "i2.СерияНоменклатуры <> 0x00000000000000000000000000000000" in body
+
+
+def test_puti_branch_filters_match_1c_letter() -> None:
+    bodies = dict(gbs._BRANCHES)
+    _require_puti_opt(bodies["«Пути» ОПТ"])
+    _require_puti_rozn(bodies["«Пути» РОЗН"])
+    _require_puti_transit(bodies["Транзит «Пути» (ПутиТранз)"])
+
+
+def test_transit_filter_mutation_is_red() -> None:
+    """Мутация «снят фильтр транз» — красит проверку буквы ПутиТранз."""
+    original = dict(gbs._BRANCHES)["Транзит «Пути» (ПутиТранз)"]
+    mutated = original.replace("AND s.Наименование LIKE N'%транз%'", "", 1)
+    assert mutated != original, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_puti_transit(mutated)
+
+
+def test_puti_opt_filter_mutation_is_red() -> None:
+    """Мутация «снят фильтр пробир» — красит проверку буквы «Пути» ОПТ."""
+    original = dict(gbs._BRANCHES)["«Пути» ОПТ"]
+    mutated = original.replace("AND s.Наименование NOT LIKE N'%пробир%'", "", 1)
+    assert mutated != original, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_puti_opt(mutated)
+
+
+# --- REQ-5: анти-соединения — hash-join по дедуплицированным ключам, семантика NOT EXISTS ------
+
+def _require_ost_antijoin(body: str) -> None:
+    """«Ост» ОПТ: анти-соединение резерва обязано остаться (LEFT JOIN rezpd … IS NULL) — выкидывание
+    анти-соединения отдало бы зарезервированные серии в свободный остаток."""
+    assert "LEFT JOIN rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры" in body
+    assert "AND z.ser IS NULL" in body
+
+
+def test_ost_branch_antijoin_present() -> None:
+    _require_ost_antijoin(dict(gbs._BRANCHES)["«Ост» ОПТ"])
+
+
+def test_antijoin_mutation_is_red() -> None:
+    """Мутация «анти-соединение выкинуто» (снято z.ser IS NULL вместе с соединением)."""
+    original = dict(gbs._BRANCHES)["«Ост» ОПТ"]
+    mutated = original.replace(
+        "LEFT JOIN rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры\n", ""
+    ).replace("      AND z.ser IS NULL\n", "")
+    assert "rezpd" not in mutated, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_ost_antijoin(mutated)
+
+
+def test_rezpd_is_deduplicated() -> None:
+    """Правая сторона hash-анти-соединения дедуплицирована — иначе LEFT JOIN … IS NULL раздувал
+    бы строку на каждый дубль ключа резерва (семантика NOT EXISTS это запрещает)."""
+    assert "SELECT DISTINCT rs.Подразделение AS pod, rr.СерияНоменклатуры AS ser" in gbs._AUX
+    assert "SELECT DISTINCT o2.СерияНоменклатуры AS ser" in gbs._AUX  # ОстДляПроверки — тоже
+
+
+# --- REQ-4: ветки вычитаются по одной, каждая — законченный запрос с общим хвостом таб2 ---------
+
+def test_branches_are_separate_queries_with_common_tail() -> None:
+    """У2: 10 веток (9 членов UNION + ПутиКЗХ), каждая — DECLARE → каталоги → tab → проекция таб2."""
+    assert len(gbs._BRANCHES) == 10
+    for name, body in gbs._BRANCHES:
+        sql = gbs._branch_sql(body)
+        assert sql.count("DECLARE @nb_opt") == 1, name
+        assert "WITH tek AS" in sql, name
+        assert "FROM tab t" in sql, name
+        assert "OPTION (MAXRECURSION 0)" in sql, name
+    assert dict(gbs._BRANCHES)["ПутиКЗХ"].count("#tabser") == 1
+
+
+def test_phase1_materializes_each_source_once() -> None:
+    """У4: каждая большая таблица читается ОДНОЙ проходкой в фазе 1 — счётчики на выходе батча."""
+    assert gbs._PHASE1.count(f"FROM {gbs._T2I} i") == 1
+    assert gbs._PHASE1.count(f"FROM {gbs._TPI} i") == 1
+    assert gbs._PHASE1.count(f"FROM {gbs._REZ} r") == 1
+    assert gbs._PHASE1.startswith("SET NOCOUNT ON;")
+    assert "INTO #t2i" in gbs._PHASE1 and "INTO #tpi" in gbs._PHASE1
+    assert "INTO #rez" in gbs._PHASE1 and "INTO #ust" in gbs._PHASE1
+    assert "INTO #kzh_real" in gbs._PHASE1 and "INTO #kzh_sales" in gbs._PHASE1
+    assert gbs._PHASE1.count(f"FROM {gbs._REALT} rt") == 1  # КЗХ-источники — тоже одной проходкой
+    assert gbs._PHASE1.count(f"FROM {gbs._PRODAZH} pr") == 1
+
+
+def test_phase1_literal_batch_has_no_markers_and_single_source_of_values() -> None:
+    """Фаза 1 уходит батчем БЕЗ параметров (ODBC-подготовленный батч теряет созданные им #tmp
+    при освобождении хэндла — замер окна 139), а литералы подставляются из того же кортежа
+    `goods_balances_params()`: смена значения меняет фазу 1 и ветки одним источником."""
+    sql = gbs._phase1_sql_literal()
+    assert "?" not in sql, "фаза 1 обязана исполняться напрямую, без подготовленного хэндла"
+    for value in gbs.goods_balances_params():
+        assert gbs._sql_literal(value) in sql, f"литерал {value!r} не подставлен"
+
+
+class _FakeCursor:
+    def __init__(self, conn: _FakeConn) -> None:
+        self._conn = conn
+        self.fast_executemany = False
+
+    def execute(self, sql: str, *args: object) -> None:
+        self._conn.executed.append(sql)
+
+    def close(self) -> None:
+        pass
+
+
+class _Row:
+    def __init__(self, **kw: object) -> None:
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+def _fake_branch_rows() -> dict[str, list[_Row]]:
+    """Синтетика веток: по строке на ветку с различимыми сериями/блоками."""
+    def row(source: str, ser: bytes, qty: str) -> _Row:
+        return _Row(
+            source_code=source, qty=Decimal(qty), mass=Decimal(qty),
+            series_ref=ser, nomenclature_ref=b"\x01" * 16, warehouse_ref=b"\x02" * 16,
+            warehouse_rest_ref=b"\x02" * 16 if source == "Ост" else None,
+            wh_type="Опт", wh_type_rest=None, contract_type_d=0, measure_kind="pcs",
+        )
+
+    return {
+        name: [row("Ост" if i < 3 else ("Пути" if i in (3, 4, 8) else "Резерв"),
+                   bytes([i]) * 16, "2")]
+        for i, (name, _) in enumerate(gbs._BRANCHES)
+    }
+
+
+class _FakeConn:
+    """Соединение-шпион: возвращает по ветке её синтетику, помнит SQL-вызовы и INSERT-ы #tabser."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+        self.executed: list[str] = []
+        self.inserted: list[bytes] = []
+        self.by_sql_text = _fake_branch_rows()
+        self.cursors = 0
+
+    def cursor(self) -> _FakeCursor:
+        self.cursors += 1
+        return _FakeCursor(self)
+
+    def fetch_all(self, query: str, params: tuple[object, ...]) -> list[_Row]:
+        self.calls.append((query, params))
+        for name, rows in self.by_sql_text.items():
+            if gbs._branch_sql(dict(gbs._BRANCHES)[name]) == query:
+                return rows
+        return [_Row(tbl="#t2i", cnt=1), _Row(tbl="#tpi", cnt=1),
+                _Row(tbl="#rez", cnt=1), _Row(tbl="#ust", cnt=1)]
+
+
+def test_fetch_goods_balances_reads_branches_separately(monkeypatch) -> None:
+    """У2 (расчётная, синтетика): fetch-ей ровно фаза 1 + 10 веток; #tabser собран из СЫРЫХ серий
+    веток 1–9 (ПутиКЗХ в множество НЕ входит — его анти-соединение смотрит на ветки, не на себя);
+    каждая ветка замаплена в GoodsBalanceRow с исходным блоком."""
+    conn = _FakeConn()
+    def _spy(conn_arg: object, query: str, params: tuple[object, ...] = ()) -> list[_Row]:
+        return conn.fetch_all(query, params)
+    monkeypatch.setattr(gbs, "fetch_all", _spy)
+    result = gbs.fetch_goods_balances(conn)
+
+    assert len(conn.calls) == 1 + len(gbs._BRANCHES), "фаза 1 + по одному fetch на ветку"
+    # Порядок: первый вызов — фаза 1 (батч без параметров, литералы подставлены), далее ветки
+    assert conn.calls[0][0] == gbs._phase1_sql_literal()
+    assert conn.calls[0][1] == ()
+    assert len(gbs.goods_balances_params()) == 9
+    for i, (name, body) in enumerate(gbs._BRANCHES, start=1):
+        assert conn.calls[i][0] == gbs._branch_sql(body), f"ветка {i} {name}"
+
+    # #tabser: сырые серии веток 1–9 (индексы 0..8), КЗХ-ветка не участвует; чанковые
+    # INSERT-литералы разбираются из зафиксированных батчей
+    inserted = [bytes.fromhex(h) for h in re.findall(r"\(0x([0-9A-F]{32})\)", "".join(conn.executed))]
+    expected = {bytes([i]) * 16 for i in range(9)}
+    assert set(inserted) == expected
+    assert inserted == sorted(expected), "вставка отсортирована (стабильный батч)"
+    assert conn.cursors == 1, "#tabser собран одним курсором"
+
+    assert len(result) == len(gbs._BRANCHES)
+    assert all(isinstance(r, gbs.GoodsBalanceRow) for r in result)
+    sources = {r.source for r in result}
+    assert sources == {"Ост", "Пути", "Резерв"}
+
+
+def test_tabser_join_replaces_not_exists_over_union() -> None:
+    """У3: анти-соединение КЗХ переписано в LEFT JOIN #tabser … IS NULL (бывший NOT EXISTS по
+    объединению Таб, которого после разбивки на ветки не существует); предикаты кандидатов
+    (ДжеРум/проведённость/месяц/AdmDeleted ТЧ) теперь живут в #kzh_real фазы 1 — дословно."""
+    kzh = dict(gbs._BRANCHES)["ПутиКЗХ"]
+    assert "NOT EXISTS" not in kzh
+    assert "LEFT JOIN #tabser ts ON ts.ser = kr.ser" in kzh
+    assert "WHERE ts.ser IS NULL" in kzh
+    kzh_real = gbs._PHASE1.split("INTO #kzh_real", 1)[1].split(";", 1)[0]
+    assert "rl.Контрагент = @jerum" in kzh_real
+    assert "rl.Проведен = 0x01" in kzh_real
+    assert "rt.AdmDeleted IS NULL" in kzh_real
+    assert "rl.Дата > @kzh_from" in kzh_real
+    assert "GROUP BY rt.СерияНоменклатуры, zv.КонтрагентСклад" in kzh_real
+    assert "DECLARE @kzh_from datetime2 = DATEADD(month, -1, (SELECT MAX(Период) FROM" in gbs._PHASE1
+
+
+# --- У4 (окно 139, хвост): ветка 10 читает фазовые #kzh_*, а не живые источники -------------------
+
+def _require_b10_from_kzh_tmp(body: str) -> None:
+    """Ветка 10 («ПутиКЗХ») соединяет только материализованные фазой 1 агрегаты: прямые JOIN живых
+    Реализаций/Продаж стоили 3939,6 с на 4833 строки (run3) и обязаны исчезнуть из текста ветки."""
+    assert "FROM #kzh_real kr" in body
+    assert "LEFT JOIN #kzh_sales pq ON pq.ser = kr.ser" in body
+    for live in (gbs._REALT, gbs._REAL, gbs._PRODAZH, gbs._ZAV):
+        assert live not in body, f"ветка 10 читает живой источник {live}"
+    assert "HAVING SUM(pq.q) IS NULL" in body  # «без продаж» ≡ SUM(КоличествоШт) IS NULL исходника
+
+
+def test_b10_reads_phase1_kzh_aggregates() -> None:
+    _require_b10_from_kzh_tmp(dict(gbs._BRANCHES)["ПутиКЗХ"])
+
+
+def test_b10_kzh_mutation_is_red() -> None:
+    """Мутация «возвращён прямой JOIN живых Продаж» обязана краснить проверку У4."""
+    kzh = dict(gbs._BRANCHES)["ПутиКЗХ"]
+    mutated = kzh.replace("LEFT JOIN #kzh_sales pq ON pq.ser = kr.ser",
+                          f"LEFT JOIN {gbs._PRODAZH} pq ON pq.СерияНоменклатуры = kr.ser")
+    assert mutated != kzh, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_b10_from_kzh_tmp(mutated)
+
+
+# --- REQ-6: регресс контрольных сумм «Ост»/«Резерв» (синтетика, байт-в-байт) -------------------
+
+def _fixture_rows() -> list[gbs.GoodsBalanceRow]:
+    """Синтетика блоков «Ост»/«Резерв»: две сворачиваемые строки Ост (один ключ) + одна Резерв."""
+    ost_a = gbs.GoodsBalanceRow(
+        source="Ост", qty=Decimal("3"), mass=Decimal("300.5"), series_ref=b"\x0a" * 16,
+        nomenclature_ref=b"\x0b" * 16, warehouse_ref=b"\x0c" * 16,
+        warehouse_rest_ref=b"\x0c" * 16, wh_type="Опт", wh_type_rest=None,
+        contract_type_d=False, measure_kind="pcs",
+    )
+    ost_b = gbs.GoodsBalanceRow(
+        source="Ост", qty=Decimal("3"), mass=Decimal("100.25"), series_ref=b"\x0a" * 16,
+        nomenclature_ref=b"\x0b" * 16, warehouse_ref=b"\x0c" * 16,
+        warehouse_rest_ref=b"\x0c" * 16, wh_type="Опт", wh_type_rest=None,
+        contract_type_d=False, measure_kind="pcs",
+    )
+    rez = gbs.GoodsBalanceRow(
+        source="Резерв", qty=Decimal("2"), mass=Decimal("45.5"),
+        series_ref=b"\x0d" * 16, nomenclature_ref=b"\x0e" * 16,
+        warehouse_ref=b"\x0f" * 16, warehouse_rest_ref=b"\x0c" * 16,
+        wh_type="Опт", wh_type_rest=None, contract_type_d=True, measure_kind="mass",
+    )
+    return [ost_a, ost_b, rez]
+
+
+def test_ost_rezerv_checksums_regression() -> None:
+    """Контрольные суммы блоков Ост/Резерв на фикс-синтетике: свёртка и суммы мер не меняются от
+    правок вычитки (фактический след «Ост»/«Резерв» живого прогона 11.11: 337 165/724,9 кг и
+    773/1,8 кг — числа здесь синтетические, буквенные — ниже в docstring)."""
+    from src.capture.balances_grain import fold_balances
+    from src.capture.fingerprint import checksums
+
+    rows = fold_balances(_fixture_rows(), date(2026, 11, 12)).rows
+    sums = checksums(rows)
+    assert sums["Ост"].row_count == 1  # ost_a и ost_b свернулись в один ключ
+    assert sums["Ост"].sum_qty_pcs == Decimal("6")
+    assert sums["Ост"].sum_mass_g == Decimal("400.75")
+    assert sums["Резерв"].row_count == 1
+    assert sums["Резерв"].sum_qty_pcs == Decimal("2")
+    assert sums["Резерв"].sum_mass_g == Decimal("45.5")
+
+
+def test_ost_rezerv_rows_survive_fetch_restructure_byte_exact() -> None:
+    """Отображение ветки в GoodsBalanceRow не изменилось от разбивки UNION: NULL-масса → 0,
+    NULL-ссылки → 0^16, NULL-СкладОст → None (уровень _to_rows)."""
+    raw = _Row(
+        source_code="Ост", qty=None, mass=None, series_ref=None, nomenclature_ref=None,
+        warehouse_ref=None, warehouse_rest_ref=None, wh_type=None, wh_type_rest=None,
+        contract_type_d=None, measure_kind="pcs",
+    )
+    by_source: dict[str, int] = {}
+    rows = gbs._to_rows([raw], by_source)
+    assert rows[0].qty == Decimal(0) and rows[0].mass == Decimal(0)
+    assert rows[0].series_ref == b"\x00" * 16
+    assert rows[0].warehouse_rest_ref is None
+    assert by_source == {"Ост": 1}

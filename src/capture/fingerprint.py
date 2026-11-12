@@ -96,6 +96,13 @@ def normalize(value: object) -> str:
     if isinstance(value, bool):
         return "1" if value else "0"
     if isinstance(value, Decimal):
+        # Шкала источника несёт хвостовые нули: Decimal('2.120000') (Вес справочника
+        # СерииНоменклатуры, живой прогон 12.11) имеет exponent −6 при ЗНАЧЕНИИ 2.12 — это масштаб
+        # декларации, а не четвёртая значащая цифра. Значение, представимое в numeric(18,3) без
+        # изменения, приводится к канонической шкале до проверки точности (2.120000 → 2.120).
+        if value == value.quantize(_SCALE, rounding=ROUND_HALF_UP):
+            value = value.quantize(_SCALE, rounding=ROUND_HALF_UP)
+            return str(value)
         exponent = value.as_tuple().exponent
         if isinstance(exponent, int) and exponent < -3:
             # Меры объявлены как numeric(18,3) (контракт §4.1). Значение с четвёртым знаком означает,
