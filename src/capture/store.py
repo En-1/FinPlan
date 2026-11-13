@@ -93,6 +93,9 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
         "unresolved_period_rows": meta.unresolved_period_rows,
         "period_unresolved_zeroed_rows": meta.period_unresolved_zeroed_rows,
         "zero_mass_rows": meta.zero_mass_rows,
+        # Окно 141: отброшенные условием «Остаток > 0» — той же конвенцией, что и zero_mass_rows.
+        "negative_qty_rows": meta.negative_qty_rows,
+        "zero_qty_rows": meta.zero_qty_rows,
         # А1 (окно 131): битая группа — металл fallback из `ОсновнойМеталл`. Версиям до окна ключа
         # нет; чтение ниже даёт 0 той же конвенцией, что и у остальных счётчиков.
         "metal_from_main_metal_rows": meta.metal_from_main_metal_rows,
@@ -164,6 +167,9 @@ def _meta_from_json(data: Any) -> CaptureMeta:
         unresolved_period_rows=int(data.get("unresolved_period_rows") or 0),
         period_unresolved_zeroed_rows=int(data.get("period_unresolved_zeroed_rows") or 0),
         zero_mass_rows=int(data.get("zero_mass_rows") or 0),
+        # Окно 141: версии до окна ключей не имеют и читаются нулём (та же конвенция).
+        negative_qty_rows=int(data.get("negative_qty_rows") or 0),
+        zero_qty_rows=int(data.get("zero_qty_rows") or 0),
         # А1 (окно 131): битая группа — металл fallback из `ОсновнойМеталл`; версии до окна ключа
         # не имеют и читаются нулём — та же конвенция, что и у `zero_mass_rows` выше.
         metal_from_main_metal_rows=int(data.get("metal_from_main_metal_rows") or 0),

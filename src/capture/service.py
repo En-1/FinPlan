@@ -454,6 +454,8 @@ def build_balances_capture(
         created_by=getpass.getuser(),
         tool_version=TOOL_VERSION,
         zero_mass_rows=len(massless),
+        negative_qty_rows=folded.negative_qty_rows,
+        zero_qty_rows=folded.zero_qty_rows,
     )
     logger.info(
         "Захват собран: as_of=%s, grain=balances, строк=%d, отпечаток=%s",
@@ -486,6 +488,8 @@ def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> 
         "unresolved_period_rows": meta.unresolved_period_rows,
         "period_unresolved_zeroed_rows": meta.period_unresolved_zeroed_rows,
         "zero_mass_rows": meta.zero_mass_rows,
+        "negative_qty_rows": meta.negative_qty_rows,
+        "zero_qty_rows": meta.zero_qty_rows,
         "metal_from_main_metal_rows": meta.metal_from_main_metal_rows,
         "checksums": {
             source: {

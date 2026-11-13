@@ -192,18 +192,21 @@ def test_fold_balances_skips_foreign_sources_with_counter() -> None:
 
 
 def test_fold_balances_negative_qty_is_not_zero_mass() -> None:
-    """Мутация «>= 0» вместо «> 0» в предикате zero-mass ловится здесь: отрицательный остаток —
-    данные, а не подстановка нулевого веса; счётчик «шт > 0, масса = 0» его не считает
+    """Мутация «>= 0» вместо «> 0» в предикате zero-mass ловится здесь; после окна 141
+    отрицательный остаток в результат не доходит вовсе — счётчик zero-mass его не считает
     (выжившая мутация зондирования, T013)."""
     folded = fold_balances([_gbr(qty="-1", mass="0", series=b"\x21" * 16)], _AS_OF)
     assert folded.zero_mass_rows == 0
-    assert folded.rows[0].qty_pcs == Decimal(-1)
+    assert folded.rows == []
+    assert folded.negative_qty_rows == 1
 
 
-def test_fold_balances_keeps_negative_qty() -> None:
-    """Отрицательные остатки — данные, а не мусор: фильтра «шт > 0» у домена нет (дословность)."""
+def test_fold_balances_drops_negative_qty() -> None:
+    """Окно 141 (решение владельца 13.11): условие «Остаток > 0» — нетто-отрицательный остаток
+    ключа считается ошибкой учёта и в захват не едет; дословность отменена этим решением."""
     folded = fold_balances([_gbr(qty="-1", mass="0")], _AS_OF)
-    assert folded.rows[0].qty_pcs == Decimal(-1)
+    assert folded.rows == []
+    assert folded.negative_qty_rows == 1
 
 
 # ── отпечаток и провод: набор полей ПО GRAIN (регрессия существующих) ────────────────────────────

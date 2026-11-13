@@ -60,6 +60,11 @@ class BalancesFoldResult:
     #: «шт > 0, масса = 0» — вес серии не заполнен в справочнике (прецедент окна 121):
     #: payload не меняется, ноль остаётся нулём, дефект виден в метаданных.
     zero_mass_rows: int
+    #: Окно 141 (условие «Остаток > 0», решение владельца 13.11): нетто-отрицательные остатки
+    #: ключей — ошибки учёта; в захват не едут, видны счётчиком (симметрия `zero_mass_rows`).
+    negative_qty_rows: int
+    #: Окно 141: нулевые остатки (шт=0, масса=0) — пустые строки, в захват не едут.
+    zero_qty_rows: int
     #: Строк домена вне состава {Ост, Пути, Резерв} — отбрасываются явно со счётчиком,
     #: а не «не доезжают» (тот же довод, что у ЗЗ-`fold`: молчаливое расхождение состава —
     #: то, что должен ловить инвариант состава, а не создавать).
@@ -69,8 +74,11 @@ class BalancesFoldResult:
 def fold_balances(rows: list[GoodsBalanceRow], as_of: date) -> BalancesFoldResult:
     """Свернуть строки товарного домена в захват grain `balances`.
 
-    Фильтра «шт > 0» НЕТ — дословность исходника: отрицательные остатки снимка — данные, а не
-    мусор (у ЗЗ-домена фильтр повторял `.sel`; у единого запроса остатков его нет).
+    Свёртка дословна; условие «Остаток > 0» (окно 141, решение владельца 13.11) применяется
+    ПОСТ-свёртки к нетто-остатку ключа: отрицательный — ошибка учёта, нулевой (шт=0, масса=0) —
+    пустой; оба в захват не едут и видны счётчиками. Pre-фильтр исходных строк не вводится:
+    компоненты одного ключа гасятся свёрткой раньше условия (до окна фильтра не было вовсе —
+    дословность отменена решением владельца, повод — 422 row_invalid приёмника на publish 13.11).
     """
     acc: dict[tuple[object, ...], CaptureRow] = {}
     skipped_sources: dict[str, int] = {}
@@ -89,15 +97,29 @@ def fold_balances(rows: list[GoodsBalanceRow], as_of: date) -> BalancesFoldResul
                 qty_pcs=existing.qty_pcs + capture_row.qty_pcs,
                 mass_g=existing.mass_g + capture_row.mass_g,
             )
-    result = list(acc.values())
+    folded_all = list(acc.values())
+    # Окно 141 (условие «Остаток > 0», решение владельца 13.11): нетто-отрицательный остаток
+    # ключа — ошибка учёта, нулевой (шт=0, масса=0) — пустой; в захват не едут, видны счётчиками.
+    negative_qty = sum(1 for r in folded_all if r.qty_pcs < 0)
+    zero_qty = sum(1 for r in folded_all if r.qty_pcs == 0)
+    result = [r for r in folded_all if r.qty_pcs > 0]
     zero_mass = sum(1 for r in result if r.qty_pcs > 0 and r.mass_g == 0)
     logger.info(
         "Свёртка захвата (balances): строк=%d из таб2=%d (источников вне состава {%s}: %s); "
-        "zero-mass (шт>0, масса=0) — %d строк",
+        "zero-mass (шт>0, масса=0) — %d строк; Остаток > 0 (окно 141): отрицательных %d, "
+        "нулевых %d — в захват не едут",
         len(result),
         len(rows),
         ", ".join(BALANCES_SOURCES),
         ", ".join(f"{k}={v}" for k, v in sorted(skipped_sources.items())) or "нет",
         zero_mass,
+        negative_qty,
+        zero_qty,
     )
-    return BalancesFoldResult(rows=result, zero_mass_rows=zero_mass, skipped_sources=skipped_sources)
+    return BalancesFoldResult(
+        rows=result,
+        zero_mass_rows=zero_mass,
+        negative_qty_rows=negative_qty,
+        zero_qty_rows=zero_qty,
+        skipped_sources=skipped_sources,
+    )
