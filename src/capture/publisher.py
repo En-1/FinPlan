@@ -61,7 +61,7 @@ from tenacity import (
 )
 
 from src.capture import model
-from src.capture.fingerprint import _FIELDS, fields_for, normalize
+from src.capture.fingerprint import _FIELDS, fields_for, normalize, wire_value
 from src.capture.grains import sort_canonically
 from src.capture.model import EMPTY_GROUP_CODE, CaptureMeta, CaptureRow, Grain
 from src.config.settings import PublisherSettings
@@ -168,7 +168,9 @@ def rows_csv(rows: list[CaptureRow], grain: Grain) -> str:
     writer = csv.writer(buffer, delimiter=_DELIMITER, lineterminator="\n")
     writer.writerow(columns)
     for row in sort_canonically(rows, grain):
-        writer.writerow([normalize(getattr(row, name)) for name in columns])
+        # Окно 140: у balances mass_fine_g — пустая ячейка (мера не объявлена, мандат 121/ТЗ §8.2);
+        # у summary/detail значение едет как есть.
+        writer.writerow([normalize(wire_value(row, name, grain)) for name in columns])
     return buffer.getvalue()
 
 
@@ -206,7 +208,14 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
         "row_count": meta.row_count,
         "checksums": {
             "qty_pcs": normalize(total_qty), "mass_g": normalize(total_mass),
-            "mass_fine_g": normalize(total_mass_fine),
+            # Окно 140 (ТЗ §8.2): у balances мера чистоты не объявлена — ключа в checksums НЕТ
+            # (= NULL у приёмника); «0.000» их CHECK отвергает (§6.2). Та же семантика, что у
+            # локального архива (`store`: ключ выпадает при `mass_fine_declared=False`).
+            **(
+                {"mass_fine_g": normalize(total_mass_fine)}
+                if meta.grain != "balances"
+                else {}
+            ),
         },
         "loaded_by": meta.created_by,
         "source_diagnostics": {
@@ -248,7 +257,13 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
                     "row_count": c.row_count,
                     "qty_pcs": normalize(c.sum_qty_pcs),
                     "mass_g": normalize(c.sum_mass_g),
-                    "mass_fine_g": normalize(c.sum_mass_fine_g),
+                    # Окно 140: ключ суммы чистоты — только у версий с объявленной мерой
+                    # (семантика окна 121, прецедент `store.py` meta.json).
+                    **(
+                        {"mass_fine_g": normalize(c.sum_mass_fine_g)}
+                        if c.mass_fine_declared
+                        else {}
+                    ),
                 }
                 for source, c in sorted(meta.checksums.items())
             },

@@ -423,7 +423,7 @@ def build_balances_capture(
             adm_total,
         )
 
-    sums = checksums(rows)
+    sums = checksums(rows, "balances")  # окно 140: мера чистоты не объявлена (ТЗ §8.2)
     assert_valid(
         rows,
         "balances",

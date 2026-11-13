@@ -120,10 +120,24 @@ def normalize(value: object) -> str:
     return str(value)
 
 
-def row_to_line(row: CaptureRow, fields: tuple[str, ...] | None = None) -> str:
+def wire_value(row: CaptureRow, name: str, grain: Grain | None = None) -> object:
+    """Значение поля строки в проводе/отпечатке с учётом гранулярности.
+
+    Масса в чистоте для balances не объявлена (мандат 121): пустая ячейка + NULL-ключ, ТЗ §8.2.
+    Модель остаётся не-Optional `Decimal(0)` — «не объявлена» передаётся формой провода и меты,
+    а не числом: «0.000» приёмник обязан отвергнуть (CHECK §6.2), пустая ячейка означает NULL.
+    """
+    if grain == "balances" and name == "mass_fine_g":
+        return None
+    return getattr(row, name)
+
+
+def row_to_line(
+    row: CaptureRow, fields: tuple[str, ...] | None = None, grain: Grain | None = None
+) -> str:
     """Каноническое представление строки захвата (`fields=None` — все поля `_FIELDS`)."""
     names = fields if fields is not None else _FIELDS
-    return _FIELD_SEP.join(normalize(getattr(row, name)) for name in names)
+    return _FIELD_SEP.join(normalize(wire_value(row, name, grain)) for name in names)
 
 
 def fingerprint(rows: list[CaptureRow], grain: Grain) -> str:
@@ -134,23 +148,27 @@ def fingerprint(rows: list[CaptureRow], grain: Grain) -> str:
     """
     digest = hashlib.sha256()
     for row in sort_canonically(rows, grain):
-        digest.update(row_to_line(row, fields_for(grain)).encode("utf-8"))
+        digest.update(row_to_line(row, fields_for(grain), grain).encode("utf-8"))
         digest.update(_ROW_SEP.encode("utf-8"))
     return digest.hexdigest()
 
 
-def checksums(rows: list[CaptureRow]) -> dict[str, Checksum]:
+def checksums(rows: list[CaptureRow], grain: Grain | None = None) -> dict[str, Checksum]:
     """Контрольные суммы по каждому источнику: число строк и суммы обеих мер.
 
     Считаются по источникам, а не только итогом: итог скрывает компенсирующие расхождения (один
     источник вырос, другой упал на столько же), а именно их и нужно видеть при сравнении версий.
     """
+    # Масса в чистоте для balances не объявлена (мандат 121): NULL-ключ, ТЗ §8.2 — та же семантика
+    # `mass_fine_declared=False`, что у версий до сквозной проводимости меры (окно 121).
+    fine_declared = grain != "balances"
     return {
         source: Checksum(
             row_count=len(source_rows),
             sum_qty_pcs=sum((r.qty_pcs for r in source_rows), Decimal(0)),
             sum_mass_g=sum((r.mass_g for r in source_rows), Decimal(0)),
             sum_mass_fine_g=sum((r.mass_fine_g for r in source_rows), Decimal(0)),
+            mass_fine_declared=fine_declared,
         )
         for source, source_rows in sorted(by_source(rows).items())
     }

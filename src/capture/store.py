@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from src.capture import model
-from src.capture.fingerprint import _FIELDS, normalize
+from src.capture.fingerprint import _FIELDS, normalize, wire_value
 from src.capture.grains import sort_canonically
 from src.capture.model import (
     CaptureMeta,
@@ -200,8 +200,10 @@ def _meta_from_json(data: Any) -> CaptureMeta:
     )
 
 
-def _row_to_record(row: CaptureRow) -> list[str]:
-    return [normalize(getattr(row, name)) for name in _FIELDS]
+def _row_to_record(row: CaptureRow, grain: Grain) -> list[str]:
+    # Окно 140: у balances mass_fine_g — пустая ячейка (мера не объявлена, ТЗ §8.2): архив
+    # согласован с проводом; чтение пустой ячейки уже даёт Decimal(0) (окно 110).
+    return [normalize(wire_value(row, name, grain)) for name in _FIELDS]
 
 
 def _record_to_row(record: dict[str, str], grain: Grain) -> CaptureRow:
@@ -245,7 +247,7 @@ def write_rows_csv_gz(path: Path, rows: list[CaptureRow], grain: Grain) -> None:
     writer = csv.writer(buffer, delimiter=_DELIMITER, lineterminator="\n")
     writer.writerow(_FIELDS)
     for row in sort_canonically(rows, grain):
-        writer.writerow(_row_to_record(row))
+        writer.writerow(_row_to_record(row, grain))
     path.write_bytes(gzip.compress(buffer.getvalue().encode("utf-8-sig")))
 
 
