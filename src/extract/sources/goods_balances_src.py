@@ -598,7 +598,7 @@ class GoodsBalanceRow:
     series_ref: bytes                  # СерияНоменклатуры
     nomenclature_ref: bytes            # Номенклатура: колонка регистра (Ост/Пути/Резерв); Владелец серии (транзит/КЗХ — по канону)
     warehouse_ref: bytes               # Склад (у Резерва — КонтрагентСклад составного типа)
-    warehouse_rest_ref: bytes | None   # СкладОст (нет у «Пути»/КЗХ — NULL)
+    warehouse_rest_ref: bytes | None   # СкладОст; пусто → сентинел 0^16 в отображении (окно 142, §13.3)
     wh_type: str | None                # ТипСклад (таб2)
     wh_type_rest: str | None           # ТипСкладОст (NULL по построению для не-складов)
     contract_type_d: bool              # Подряд (ВидДоговора = &Подряд; ЕСТЬNULL(…, ЛОЖЬ))
@@ -637,7 +637,9 @@ def _to_rows(rows: Iterable[pyodbc.Row], by_source: dict[str, int]) -> list[Good
             series_ref=bytes(r.series_ref) if r.series_ref else b"\x00" * 16,
             nomenclature_ref=bytes(r.nomenclature_ref) if r.nomenclature_ref else b"\x00" * 16,
             warehouse_ref=bytes(r.warehouse_ref) if r.warehouse_ref else b"\x00" * 16,
-            warehouse_rest_ref=bytes(r.warehouse_rest_ref) if r.warehouse_rest_ref else None,
+            # Окно 142: правило приёмника §13.3 — ссылки ровно 32 hex, пустая = сентинел 32 нуля
+            # (пустая ячейка у «Путей» дала бы 422 row_invalid; симметрия с :637–639).
+            warehouse_rest_ref=bytes(r.warehouse_rest_ref) if r.warehouse_rest_ref else b"\x00" * 16,
             wh_type=str(r.wh_type) if r.wh_type is not None else None,
             wh_type_rest=str(r.wh_type_rest) if r.wh_type_rest is not None else None,
             contract_type_d=bool(r.contract_type_d),

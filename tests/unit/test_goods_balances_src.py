@@ -355,7 +355,8 @@ def test_ost_rezerv_checksums_regression() -> None:
 
 def test_ost_rezerv_rows_survive_fetch_restructure_byte_exact() -> None:
     """Отображение ветки в GoodsBalanceRow не изменилось от разбивки UNION: NULL-масса → 0,
-    NULL-ссылки → 0^16, NULL-СкладОст → None (уровень _to_rows)."""
+    NULL-ссылки → 0^16 — ВСЕ четыре, включая СкладОст (окно 142: правило приёмника §13.3,
+    пустая ячейка ссылки = 422 row_invalid)."""
     raw = _Row(
         source_code="Ост", qty=None, mass=None, series_ref=None, nomenclature_ref=None,
         warehouse_ref=None, warehouse_rest_ref=None, wh_type=None, wh_type_rest=None,
@@ -365,5 +366,8 @@ def test_ost_rezerv_rows_survive_fetch_restructure_byte_exact() -> None:
     rows = gbs._to_rows([raw], by_source)
     assert rows[0].qty == Decimal(0) and rows[0].mass == Decimal(0)
     assert rows[0].series_ref == b"\x00" * 16
-    assert rows[0].warehouse_rest_ref is None
+    assert rows[0].nomenclature_ref == b"\x00" * 16
+    assert rows[0].warehouse_ref == b"\x00" * 16
+    assert rows[0].warehouse_rest_ref == b"\x00" * 16
+    assert rows[0].wh_type is None and rows[0].wh_type_rest is None
     assert by_source == {"Ост": 1}
