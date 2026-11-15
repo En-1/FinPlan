@@ -134,48 +134,9 @@ _CATALOG = f"""
 WITH tek AS (
     SELECT MAX(Период) AS d FROM {_KURS}
 ),
-skl AS (
-    SELECT s.Ссылка, s.Родитель, s.Наименование, s.НаправлениеБизнеса AS nb,
-           s.Подразделение, p.Наименование AS pod_name
-    FROM {_SKL} s
-    LEFT JOIN {_POD} p ON p.Ссылка = s.Подразделение
-),
-dop AS (
-    -- ДопРозн, РОЗН дословно (решение владельца №1; задвоенное условие « ТТ%» ветки секций
-    -- сохранено намеренно). ДОПУЩЕНИЕ: анти-фильтр «НЕ ГруппировкаСклада ПОДОБНО "Магазины
-    -- ОСП%" ИЛИ NULL» ОПУЩЕН — справочник ГруппировкиСкладов не синхронизирован в BI.
-    SELECT DISTINCT podn.Ссылка, @nb_ret AS nb
-    FROM (
-        SELECT s.Ссылка
-        FROM {_SKL} s
-        LEFT JOIN {_POD} p  ON p.Ссылка = s.Подразделение
-        LEFT JOIN {_POD} pp ON pp.Ссылка = p.Родитель
-        WHERE (s.Наименование LIKE N'%розн%'
-                OR p.Наименование LIKE N'%розн%'
-                OR pp.Наименование LIKE N' ТТ%')
-          AND s.НаправлениеБизнеса <> @nb_ret
-          AND s.НаправлениеБизнеса <> @nb_ecom
-        UNION ALL
-        SELECT DISTINCT s.Родитель
-        FROM {_SKL} s
-        LEFT JOIN {_POD} p  ON p.Ссылка = s.Подразделение
-        LEFT JOIN {_POD} pp ON pp.Ссылка = p.Родитель
-        WHERE (s.Наименование LIKE N'%розн%'
-                OR p.Наименование LIKE N'%розн%'
-                OR pp.Наименование LIKE N' ТТ%'
-                OR pp.Наименование LIKE N' ТТ%')
-          AND s.Наименование LIKE N'%секц%'
-    ) podn
-    WHERE podn.Ссылка IS NOT NULL
-),
-obl AS (
-    SELECT Ссылка, nb FROM skl WHERE nb IN (@nb_opt, @nb_ret, @nb_ecom)
-    UNION
-    SELECT Ссылка, @nb_ret FROM dop
-),
 shish AS (
-    -- «Склад В ИЕРАРХИИ(&ШиШ)»: глубина под ШиШ = 1 (замер 2026-11-09: 72 узла, уровней 2)
-    SELECT Ссылка FROM skl WHERE Ссылка = @shish OR Родитель = @shish
+    -- «Склад В ИЕРАРХИИ(&ШиШ)»: читает материализованный фазой 1 #skl (окно 143)
+    SELECT Ссылка FROM #skl WHERE Ссылка = @shish OR Родитель = @shish
 ),
 {_OPT_H_CTE}
 """
@@ -183,33 +144,7 @@ shish AS (
 #: Вспомогательные дедупликации над материализованными агрегатами фазы 1 — правые стороны
 #: hash-анти-соединений (У3): одна строка на ключ вместо коррелированного NOT EXISTS по живым
 #: строкам на каждую внешнюю строку.
-_AUX = f""",
-zvd AS (
-    -- Заявка → Договор → ВидДоговора (колонка Таб «ЗаявкаДоговорКонтрагентаВидДоговора»)
-    SELECT DISTINCT r.Заявка AS req, dv.ВидДоговора AS vid
-    FROM #rez r
-    LEFT JOIN {_ZAV} zv ON zv.Ссылка = r.Заявка
-    LEFT JOIN {_DOG} dv ON dv.Ссылка = zv.ДоговорКонтрагента
-),
-rezpd AS (
-    -- Ключи резерва (Подразделение склада, Серия), по одному на ключ: анти-соединение «свободно
-    -- от резерва» веток «Ост» (≡ исходный NOT EXISTS rez по Подразделение+Серия)
-    SELECT DISTINCT rs.Подразделение AS pod, rr.СерияНоменклатуры AS ser
-    FROM #rez rr
-    JOIN skl rs ON rs.Ссылка = rr.Склад
-),
-rozzd AS (
-    -- ОстДляПроверки: серии с живым розничным остатком области на НЕ-«%ответ%» складе,
-    -- свободные от резерва (внутреннее анти-соединение исходной ветки — здесь по rezpd)
-    SELECT DISTINCT o2.СерияНоменклатуры AS ser
-    FROM #t2i o2
-    JOIN skl s2 ON s2.Ссылка = o2.Склад
-    LEFT JOIN rezpd z2 ON z2.pod = s2.Подразделение AND z2.ser = o2.СерияНоменклатуры
-    WHERE o2.Склад IN (SELECT Ссылка FROM obl WHERE nb IN (@nb_ret, @nb_ecom))
-      AND s2.Наименование NOT LIKE N'%ответ%'
-      AND z2.ser IS NULL
-)
-"""
+
 
 #: Фаза 1 (У4): агрегаты источников — в #tmp одной проходкой каждой таблицы. SET NOCOUNT ON,
 #: чтобы единственным результатом батча был итоговый SELECT счётчиков (fetch_all ждёт result set).
@@ -225,6 +160,12 @@ IF OBJECT_ID('tempdb..#ust') IS NOT NULL DROP TABLE #ust;
 IF OBJECT_ID('tempdb..#tabser') IS NOT NULL DROP TABLE #tabser;
 IF OBJECT_ID('tempdb..#kzh_real') IS NOT NULL DROP TABLE #kzh_real;
 IF OBJECT_ID('tempdb..#kzh_sales') IS NOT NULL DROP TABLE #kzh_sales;
+IF OBJECT_ID('tempdb..#skl') IS NOT NULL DROP TABLE #skl;
+IF OBJECT_ID('tempdb..#dop') IS NOT NULL DROP TABLE #dop;
+IF OBJECT_ID('tempdb..#obl') IS NOT NULL DROP TABLE #obl;
+IF OBJECT_ID('tempdb..#rezpd') IS NOT NULL DROP TABLE #rezpd;
+IF OBJECT_ID('tempdb..#rozzd') IS NOT NULL DROP TABLE #rozzd;
+IF OBJECT_ID('tempdb..#zvd') IS NOT NULL DROP TABLE #zvd;
 
 -- ТоварыНаСкладах2.Остатки := снимок .Итоги@сентинель; «КоличествоОстаток» = КоличествоШт.
 -- HAVING-нуля НЕТ и не должно быть: живые строки сентинела = подтверждённое ТЗ состояние
@@ -299,17 +240,111 @@ GROUP BY pr.СерияНоменклатуры;
 CREATE CLUSTERED INDEX IX_kzh_real ON #kzh_real (ser);
 CREATE CLUSTERED INDEX IX_kzh_sales ON #kzh_sales (ser);
 
+-- Окно 143 (механика 139/КЗХ): каталоги и анти-ключи домена — материализация фазы 1.
+-- До окна они были инлайн-CTE и пересобирались КАЖДЫМ fetch веток (ветка 2 «Ост» РОЗН:
+-- 559,5–995,8 с на 247 501 строку — nested loops по CTE); теперь один расчёт на домен
+-- + кластерные индексы tempdb.
+SELECT s.Ссылка, s.Родитель, s.Наименование, s.НаправлениеБизнеса AS nb,
+       s.Подразделение, p.Наименование AS pod_name
+INTO #skl
+FROM {_SKL} s
+LEFT JOIN {_POD} p ON p.Ссылка = s.Подразделение;
+
+CREATE CLUSTERED INDEX IX_skl ON #skl (Ссылка);
+
+-- ДопРозн, РОЗН дословно (решение владельца №1; задвоенное условие « ТТ%» ветки секций
+-- сохранено намеренно). ДОПУЩЕНИЕ: анти-фильтр «НЕ ГруппировкаСклада ПОДОБНО "Магазины
+-- ОСП%" ИЛИ NULL» ОПУЩЕН — справочник ГруппировкиСкладов не синхронизирован в BI.
+SELECT DISTINCT podn.Ссылка, @nb_ret AS nb
+INTO #dop
+FROM (
+    SELECT s.Ссылка
+    FROM {_SKL} s
+    LEFT JOIN {_POD} p  ON p.Ссылка = s.Подразделение
+    LEFT JOIN {_POD} pp ON pp.Ссылка = p.Родитель
+    WHERE (s.Наименование LIKE N'%розн%'
+            OR p.Наименование LIKE N'%розн%'
+            OR pp.Наименование LIKE N' ТТ%')
+      AND s.НаправлениеБизнеса <> @nb_ret
+      AND s.НаправлениеБизнеса <> @nb_ecom
+    UNION ALL
+    SELECT DISTINCT s.Родитель
+    FROM {_SKL} s
+    LEFT JOIN {_POD} p  ON p.Ссылка = s.Подразделение
+    LEFT JOIN {_POD} pp ON pp.Ссылка = p.Родитель
+    WHERE (s.Наименование LIKE N'%розн%'
+            OR p.Наименование LIKE N'%розн%'
+            OR pp.Наименование LIKE N' ТТ%'
+            OR pp.Наименование LIKE N' ТТ%')
+      AND s.Наименование LIKE N'%секц%'
+) podn
+WHERE podn.Ссылка IS NOT NULL;
+
+CREATE CLUSTERED INDEX IX_dop ON #dop (Ссылка);
+
+-- Область веток (obl): склады трёх НБ ∪ ДопРозн — по одному (Ссылка, nb) на ключ
+SELECT Ссылка, nb
+INTO #obl
+FROM (
+    SELECT Ссылка, nb FROM #skl WHERE nb IN (@nb_opt, @nb_ret, @nb_ecom)
+    UNION
+    SELECT Ссылка, @nb_ret AS nb FROM #dop
+) ob;
+
+CREATE CLUSTERED INDEX IX_obl ON #obl (Ссылка, nb);
+
+-- Анти-ключи резерва (rezpd), по одному на ключ: правые стороны hash-анти-соединений
+-- «свободно от резерва» веток «Ост» (≡ исходный NOT EXISTS rez по Подразделение+Серия)
+SELECT DISTINCT rs.Подразделение AS pod, rr.СерияНоменклатуры AS ser
+INTO #rezpd
+FROM #rez rr
+JOIN #skl rs ON rs.Ссылка = rr.Склад;
+
+CREATE CLUSTERED INDEX IX_rezpd ON #rezpd (pod, ser);
+
+-- ОстДляПроверки (rozzd): серии с живым розничным остатком области на НЕ-«%ответ%» складе,
+-- свободные от резерва (внутреннее анти-соединение исходной ветки — здесь по #rezpd)
+SELECT DISTINCT o2.СерияНоменклатуры AS ser
+INTO #rozzd
+FROM #t2i o2
+JOIN #skl s2 ON s2.Ссылка = o2.Склад
+LEFT JOIN #rezpd z2 ON z2.pod = s2.Подразделение AND z2.ser = o2.СерияНоменклатуры
+WHERE o2.Склад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
+  AND s2.Наименование NOT LIKE N'%ответ%'
+  AND z2.ser IS NULL;
+
+CREATE CLUSTERED INDEX IX_rozzd ON #rozzd (ser);
+
+-- Заявка → Договор → ВидДоговора (zvd): дедуп по заявке (колонка Таб)
+SELECT DISTINCT r.Заявка AS req, dv.ВидДоговора AS vid
+INTO #zvd
+FROM #rez r
+LEFT JOIN {_ZAV} zv ON zv.Ссылка = r.Заявка
+LEFT JOIN {_DOG} dv ON dv.Ссылка = zv.ДоговорКонтрагента;
+
+CREATE CLUSTERED INDEX IX_zvd ON #zvd (req);
+
+-- Ветка 2: соединения #t2i×#skl/#rezpd по складу+серии — кластерный индекс (образец IX_kzh_*)
+CREATE CLUSTERED INDEX IX_t2i ON #t2i (Склад, СерияНоменклатуры);
+
 SELECT N'#t2i' AS tbl, COUNT(*) AS cnt FROM #t2i
 UNION ALL SELECT N'#tpi', COUNT(*) FROM #tpi
 UNION ALL SELECT N'#rez', COUNT(*) FROM #rez
 UNION ALL SELECT N'#ust', COUNT(*) FROM #ust
 UNION ALL SELECT N'#kzh_real', COUNT(*) FROM #kzh_real
-UNION ALL SELECT N'#kzh_sales', COUNT(*) FROM #kzh_sales;
+UNION ALL SELECT N'#kzh_sales', COUNT(*) FROM #kzh_sales
+UNION ALL SELECT N'#skl', COUNT(*) FROM #skl
+UNION ALL SELECT N'#dop', COUNT(*) FROM #dop
+UNION ALL SELECT N'#obl', COUNT(*) FROM #obl
+UNION ALL SELECT N'#rezpd', COUNT(*) FROM #rezpd
+UNION ALL SELECT N'#rozzd', COUNT(*) FROM #rozzd
+UNION ALL SELECT N'#zvd', COUNT(*) FROM #zvd;
 """
 
 # --- Ветки единого запроса (У2): тела членов UNION ALL `таб` — по одному fetch на ветку -------
 # Тела дословны исходному единому запросу с точностью до имён материализованных агрегатов
-# (#t2i/#tpi/#rez/#ust) и переписанных в hash-join анти-соединений (rezpd/rozzd, У3).
+# (#t2i/#tpi/#rez/#ust), переписанных в hash-join анти-соединений и каталогов фазы 1
+# (#skl/#obl/#rezpd/#rozzd/#zvd; У3/окно 143 — материализация CTE, механика 139).
 
 _B1 = """
     -- «Ост» ОПТ: область опта, свободные от резерва (анти-соединение по Подразделение склада +
@@ -318,9 +353,9 @@ _B1 = """
            o.Номенклатура AS nom, CAST(NULL AS binary(16)) AS vid,
            CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind, SUM(o.qty) AS qty
     FROM #t2i o
-    JOIN skl s ON s.Ссылка = o.Склад
-    LEFT JOIN rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
-    WHERE o.Склад IN (SELECT Ссылка FROM obl WHERE nb = @nb_opt)
+    JOIN #skl s ON s.Ссылка = o.Склад
+    LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
+    WHERE o.Склад IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
       AND s.Наименование NOT LIKE N'%транз%'
       AND s.Наименование NOT LIKE N'%клейм%'
       AND z.ser IS NULL
@@ -334,9 +369,9 @@ _B2 = """
            CAST(NULL AS binary(16)) AS vid, CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind,
            SUM(o.qty) AS qty
     FROM #t2i o
-    JOIN skl s ON s.Ссылка = o.Склад
-    LEFT JOIN rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
-    WHERE o.Склад IN (SELECT Ссылка FROM obl WHERE nb IN (@nb_ret, @nb_ecom))
+    JOIN #skl s ON s.Ссылка = o.Склад
+    LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
+    WHERE o.Склад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
       AND s.Наименование NOT LIKE N'%ответ%'
       AND z.ser IS NULL
     GROUP BY o.Склад, o.СерияНоменклатуры, o.Номенклатура
@@ -349,10 +384,10 @@ _B3 = """
            CAST(NULL AS binary(16)) AS vid, CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind,
            SUM(o.qty) AS qty
     FROM #t2i o
-    JOIN skl s ON s.Ссылка = o.Склад
-    LEFT JOIN rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
-    LEFT JOIN rozzd w ON w.ser = o.СерияНоменклатуры
-    WHERE o.Склад IN (SELECT Ссылка FROM obl WHERE nb IN (@nb_ret, @nb_ecom))
+    JOIN #skl s ON s.Ссылка = o.Склад
+    LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
+    LEFT JOIN #rozzd w ON w.ser = o.СерияНоменклатуры
+    WHERE o.Склад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
       AND s.Наименование LIKE N'%ответ%'
       AND z.ser IS NULL
       AND w.ser IS NULL
@@ -365,8 +400,8 @@ _B4 = """
            i.СерияНоменклатуры AS ser, i.Номенклатура AS nom, CAST(NULL AS binary(16)) AS vid,
            CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind, SUM(i.qty) AS qty
     FROM #tpi i
-    JOIN skl s ON s.Ссылка = i.СкладПолучатель
-    WHERE i.СкладПолучатель IN (SELECT Ссылка FROM obl WHERE nb = @nb_opt)
+    JOIN #skl s ON s.Ссылка = i.СкладПолучатель
+    WHERE i.СкладПолучатель IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
       AND s.Наименование NOT LIKE N'%Возвр%'
       AND s.Наименование NOT LIKE N'%ГП%'
       AND s.Наименование NOT LIKE N'%транз%'
@@ -380,7 +415,7 @@ _B5 = """
            i.СерияНоменклатуры AS ser, i.Номенклатура AS nom, CAST(NULL AS binary(16)) AS vid,
            CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind, SUM(i.qty) AS qty
     FROM #tpi i
-    WHERE i.СкладПолучатель IN (SELECT Ссылка FROM obl WHERE nb IN (@nb_ret, @nb_ecom))
+    WHERE i.СкладПолучатель IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
     GROUP BY i.СкладПолучатель, i.СерияНоменклатуры, i.Номенклатура
 """
 
@@ -392,13 +427,13 @@ _B6 = f"""
            zvd.vid AS vid, rr.ДокументРезервирования AS dokrez, 'mass' AS kind,
            SUM(ISNULL(ser.Вес, 0)) AS qty
     FROM #t2i o
-    JOIN skl s ON s.Ссылка = o.Склад
+    JOIN #skl s ON s.Ссылка = o.Склад
     JOIN #rez rr ON rr.СерияНоменклатуры = o.СерияНоменклатуры
-    JOIN skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
+    JOIN #skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
     LEFT JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
-    LEFT JOIN zvd ON zvd.req = rr.Заявка
-    WHERE (o.Склад IN (SELECT Ссылка FROM obl WHERE nb = @nb_opt)
-           OR rr.КонтрагентСклад IN (SELECT Ссылка FROM obl WHERE nb IN (@nb_ret, @nb_ecom)))
+    LEFT JOIN #zvd ON zvd.req = rr.Заявка
+    WHERE (o.Склад IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
+           OR rr.КонтрагентСклад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom)))
       AND rr.ost > 0
     GROUP BY rr.КонтрагентСклад, o.Склад, rr.СерияНоменклатуры, rr.Номенклатура, zvd.vid,
              rr.ДокументРезервирования
@@ -412,13 +447,13 @@ _B7 = f"""
            zvd.vid AS vid, rr.ДокументРезервирования AS dokrez, 'mass' AS kind,
            SUM(ISNULL(ser.Вес, 0)) AS qty
     FROM #t2i o
-    JOIN skl s ON s.Ссылка = o.Склад
+    JOIN #skl s ON s.Ссылка = o.Склад
     JOIN #rez rr ON rr.СерияНоменклатуры = o.СерияНоменклатуры
-    JOIN skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
+    JOIN #skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
     LEFT JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
-    LEFT JOIN zvd ON zvd.req = rr.Заявка
+    LEFT JOIN #zvd ON zvd.req = rr.Заявка
     WHERE s.nb <> @nb_opt
-      AND rr.КонтрагентСклад IN (SELECT Ссылка FROM skl WHERE nb = @nb_opt)
+      AND rr.КонтрагентСклад IN (SELECT Ссылка FROM #skl WHERE nb = @nb_opt)
       AND rr.ost > 0
     GROUP BY rr.КонтрагентСклад, o.Склад, rr.СерияНоменклатуры, rr.Номенклатура, zvd.vid,
              rr.ДокументРезервирования
@@ -433,12 +468,12 @@ _B8 = f"""
     FROM (
         SELECT o.Склад, SUM(o.qty) AS qty, o.СерияНоменклатуры, ser2.Владелец AS nom, MAX(u.d) AS d
         FROM #t2i o
-        JOIN skl s ON s.Ссылка = o.Склад
+        JOIN #skl s ON s.Ссылка = o.Склад
         LEFT JOIN {_SER} ser2
              ON ser2.Ссылка = o.СерияНоменклатуры
         LEFT JOIN #ust u ON u.ser = o.СерияНоменклатуры
-        LEFT JOIN rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
-        WHERE o.Склад IN (SELECT Ссылка FROM obl WHERE nb = @nb_opt)
+        LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
+        WHERE o.Склад IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
           AND s.Наименование LIKE N'%транз%'
           AND z.ser IS NULL
         GROUP BY o.Склад, o.СерияНоменклатуры, ser2.Владелец
@@ -456,9 +491,9 @@ _B9 = f"""
     FROM (
         SELECT i2.СерияНоменклатуры, MAX(u.d) AS d, i2.СкладПолучатель
         FROM #tpi i2
-        JOIN skl s ON s.Ссылка = i2.СкладПолучатель
+        JOIN #skl s ON s.Ссылка = i2.СкладПолучатель
         LEFT JOIN #ust u ON u.ser = i2.СерияНоменклатуры
-        WHERE i2.СкладПолучатель IN (SELECT Ссылка FROM obl WHERE nb = @nb_opt)
+        WHERE i2.СкладПолучатель IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
           AND s.Наименование LIKE N'%транз%'
           AND i2.СерияНоменклатуры <> 0x00000000000000000000000000000000
         GROUP BY i2.СерияНоменклатуры, i2.СкладПолучатель
@@ -545,9 +580,9 @@ SELECT
     END AS wh_type_rest,
     t.kind AS measure_kind
 FROM tab t
-LEFT JOIN skl s1 ON s1.Ссылка = t.sklad
-LEFT JOIN skl s2 ON s2.Ссылка = t.skladost
-LEFT JOIN dop d  ON d.Ссылка = t.sklad
+LEFT JOIN #skl s1 ON s1.Ссылка = t.sklad
+LEFT JOIN #skl s2 ON s2.Ссылка = t.skladost
+LEFT JOIN #dop d  ON d.Ссылка = t.sklad
 LEFT JOIN {_SER} ser ON ser.Ссылка = t.ser
 OPTION (MAXRECURSION 0)
 """
@@ -555,7 +590,7 @@ OPTION (MAXRECURSION 0)
 
 def _branch_sql(body: str) -> str:
     """Собрать полный запрос ветки: параметры → каталоги → ветка как `tab` → проекция таб2."""
-    return _SQL_DECLARE + _CATALOG + _AUX + ",\ntab AS (" + body + ")\n" + _TAIL
+    return _SQL_DECLARE + _CATALOG + ",\ntab AS (" + body + ")\n" + _TAIL
 
 
 def _sql_literal(value: object) -> str:

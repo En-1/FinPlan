@@ -115,7 +115,7 @@ def test_puti_opt_filter_mutation_is_red() -> None:
 def _require_ost_antijoin(body: str) -> None:
     """«Ост» ОПТ: анти-соединение резерва обязано остаться (LEFT JOIN rezpd … IS NULL) — выкидывание
     анти-соединения отдало бы зарезервированные серии в свободный остаток."""
-    assert "LEFT JOIN rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры" in body
+    assert "LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры" in body
     assert "AND z.ser IS NULL" in body
 
 
@@ -127,7 +127,7 @@ def test_antijoin_mutation_is_red() -> None:
     """Мутация «анти-соединение выкинуто» (снято z.ser IS NULL вместе с соединением)."""
     original = dict(gbs._BRANCHES)["«Ост» ОПТ"]
     mutated = original.replace(
-        "LEFT JOIN rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры\n", ""
+        "LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры\n", ""
     ).replace("      AND z.ser IS NULL\n", "")
     assert "rezpd" not in mutated, "мутация не применилась"
     with pytest.raises(AssertionError):
@@ -136,9 +136,10 @@ def test_antijoin_mutation_is_red() -> None:
 
 def test_rezpd_is_deduplicated() -> None:
     """Правая сторона hash-анти-соединения дедуплицирована — иначе LEFT JOIN … IS NULL раздувал
-    бы строку на каждый дубль ключа резерва (семантика NOT EXISTS это запрещает)."""
-    assert "SELECT DISTINCT rs.Подразделение AS pod, rr.СерияНоменклатуры AS ser" in gbs._AUX
-    assert "SELECT DISTINCT o2.СерияНоменклатуры AS ser" in gbs._AUX  # ОстДляПроверки — тоже
+    бы строку на каждый дубль ключа резерва (семантика NOT EXISTS это запрещает). Окно 143:
+    ключи материализуются фазой 1 (#rezpd/#rozzd), не инлайн-CTE."""
+    assert "SELECT DISTINCT rs.Подразделение AS pod, rr.СерияНоменклатуры AS ser" in gbs._PHASE1
+    assert "SELECT DISTINCT o2.СерияНоменклатуры AS ser" in gbs._PHASE1  # ОстДляПроверки — тоже
 
 
 # --- REQ-4: ветки вычитаются по одной, каждая — законченный запрос с общим хвостом таб2 ---------
