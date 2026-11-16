@@ -20,48 +20,61 @@ from src.extract.sources import goods_balances_src as gbs
 
 # --- REQ-1: актуальное состояние «ТоварыВПути» — по букве виртуальной таблицы .Остатки ---------
 
-def _require_tpi_actual_state(phase1_sql: str) -> None:
-    """Предикаты актуального состояния TPI: сентинел-бакет + ненулевой остаток (замер 12.11:
-    без HAVING таблица даёт 14,19 млн комбинаций зерна при ненулевых 19 446 — аномалия 11.11)."""
-    tpi_into = phase1_sql.split("INTO #tpi", 1)[1].split(";", 1)[0]
-    assert "i.Период = @sentinel" in tpi_into, "TPI обязан читать бакет-сентинел актуальных итогов"
-    assert "i.AdmDeleted IS NULL" in tpi_into, "TPI обязан соблюдать AdmDeleted-гигиену"
-    assert "HAVING SUM(i.КоличествоШт) <> 0" in tpi_into, (
-        "TPI обязан отбрасывать нулевые остатки — семантика виртуальной таблицы 1С .Остатки"
+def _require_residual_from_movements(into_marker: str, phase1_sql: str) -> None:
+    """Окно 145: остаток = пересчёт ИЗ ДВИЖЕНИЙ (аналог виртуальной .Остатки 1С) — «вечный»
+    итог .Итоги@сентинел терял ~88 % резервных серий (сверка 135, drafts/sverka-135)."""
+    block = phase1_sql.split(into_marker, 1)[1].split(";", 1)[0]
+    assert "Активность = 0x01" in block, "остаток обязан читать только активные движения"
+    assert "d.AdmDeleted IS NULL" in block, "AdmDeleted-гигиена движений"
+    assert "CASE WHEN d.ВидДвижения = 0 THEN d.КоличествоШт ELSE -d.КоличествоШт END" in block, (
+        "знак движения: приход − расход (как у #rez)"
+    )
+    assert "HAVING SUM(CASE WHEN d.ВидДвижения = 0" in block, (
+        "остаток обязан отбрасывать нулевые — семантика виртуальной .Остатки 1С"
+    )
+    assert ".Итоги" not in block and "@sentinel" not in block, (
+        "источник — движения, не «вечный» итог (окно 145)"
     )
 
 
-def test_tpi_probe_selects_actual_state_bucket_and_nonzero() -> None:
-    """Зафиксированная механика ветки «Пути»: сентинел + живое + ненулевое (буква .Остатки 1С)."""
-    _require_tpi_actual_state(gbs._PHASE1)
+def _t2i_into() -> str:
+    return gbs._PHASE1.split("INTO #t2i", 1)[1].split(";", 1)[0]
 
 
-def test_tpi_probe_having_mutation_is_red() -> None:
-    """Мутация «убран последний бакет/актуальное состояние» (снятие HAVING нулей) обязана краснить
-    REQ-1 — без неё ветка «Пути» возвращается к 9,47 млн строк поезда 11.11."""
-    mutated = gbs._PHASE1.replace("HAVING SUM(i.КоличествоШт) <> 0", "", 1)
-    assert mutated != gbs._PHASE1, "мутация не применилась — проверка была бы зелёной по построению"
-    with pytest.raises(AssertionError):
-        _require_tpi_actual_state(mutated)
+def _tpi_into() -> str:
+    return gbs._PHASE1.split("INTO #tpi", 1)[1].split(";", 1)[0]
 
 
-def test_tpi_probe_sentinel_mutation_is_red() -> None:
-    """Мутация «снят выбор сентинел-бакета» — история итогов вместо актуального состояния."""
-    mutated = gbs._PHASE1.replace("WHERE i.Период = @sentinel AND i.AdmDeleted IS NULL AND n.ТипНоменклатуры = @tnom\nGROUP BY i.СкладПолучатель",
-                                  "WHERE i.AdmDeleted IS NULL AND n.ТипНоменклатуры = @tnom\nGROUP BY i.СкладПолучатель", 1)
+def test_residuals_read_movements_tpi() -> None:
+    """TPI: движения + ненулевой остаток (аномалия 11.11 — 9,47 млн строк без HAVING)."""
+    _require_residual_from_movements("INTO #tpi", gbs._PHASE1)
+
+
+def test_residuals_read_movements_t2i() -> None:
+    """T2I: движения + ненулевой остаток — до окна 145 сентинел-итог терял серии и БЕЗ HAVING
+    нёс обнулившиеся строки (сверка 135)."""
+    _require_residual_from_movements("INTO #t2i", gbs._PHASE1)
+
+
+def test_having_mutation_is_red() -> None:
+    """Мутация «снятие HAVING нулей» (M2) — возврат к миллионам нулевых комбинаций."""
+    having_clause = "HAVING SUM(CASE WHEN d.ВидДвижения = 0 THEN d.КоличествоШт ELSE -d.КоличествоШт END) <> 0"
+    mutated = gbs._PHASE1.replace(having_clause, "1 = 1", 1)
     assert mutated != gbs._PHASE1, "мутация не применилась"
     with pytest.raises(AssertionError):
-        _require_tpi_actual_state(mutated)
+        _require_residual_from_movements("INTO #t2i", mutated)
 
 
-def test_t2i_probe_keeps_confirmed_semantics_without_having() -> None:
-    """Симметрия с замером ТЗ 09.11: #t2i читает сентинел+живое БЕЗ HAVING-нуля — живые строки
-    сентинела = подтверждённое ТЗ состояние (430 285). Появление HAVING у t2i — отдельное решение
-    владельца, не этой правки: фикстура ловит его как расхождение с зафиксированной семантикой."""
-    t2i_into = gbs._PHASE1.split("INTO #t2i", 1)[1].split(";", 1)[0]
-    assert "i.Период = @sentinel" in t2i_into
-    assert "i.AdmDeleted IS NULL" in t2i_into
-    assert "HAVING" not in t2i_into
+def test_movements_source_mutation_is_red() -> None:
+    """Мутация M1 «вернули .Итоги@сентинел» — источник-регресс ловится пином окна 145."""
+    t2i = _t2i_into()
+    mutated_t2i = t2i.replace(f"FROM {gbs._T2M} d", "FROM " + gbs._T2M + ".Итоги d").replace(
+        "WHERE d.Активность = 0x01 AND d.AdmDeleted IS NULL AND n.ТипНоменклатуры = @tnom",
+        "WHERE d.Период = @sentinel AND d.AdmDeleted IS NULL AND n.ТипНоменклатуры = @tnom", 1)
+    assert mutated_t2i != t2i, "мутация не применилась"
+    mutated = gbs._PHASE1.replace(t2i, mutated_t2i, 1)
+    with pytest.raises(AssertionError):
+        _require_residual_from_movements("INTO #t2i", mutated)
 
 
 # --- REQ-2: фильтры веток «Пути» — построчно против ЕДИНОГО (ЗапросОстатки_ЕДИНЫЙ.txt) ----------
@@ -158,8 +171,8 @@ def test_branches_are_separate_queries_with_common_tail() -> None:
 
 def test_phase1_materializes_each_source_once() -> None:
     """У4: каждая большая таблица читается ОДНОЙ проходкой в фазе 1 — счётчики на выходе батча."""
-    assert gbs._PHASE1.count(f"FROM {gbs._T2I} i") == 1
-    assert gbs._PHASE1.count(f"FROM {gbs._TPI} i") == 1
+    assert gbs._PHASE1.count(f"FROM {gbs._T2M} d") == 1  # окно 145: движения, не итоги
+    assert gbs._PHASE1.count(f"FROM {gbs._TPM} d") == 1
     assert gbs._PHASE1.count(f"FROM {gbs._REZ} r") == 1
     assert gbs._PHASE1.startswith("SET NOCOUNT ON;")
     assert "INTO #t2i" in gbs._PHASE1 and "INTO #tpi" in gbs._PHASE1
