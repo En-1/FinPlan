@@ -10,6 +10,9 @@ SHA: e24f9f1 (инкремент — 386389c..e24f9f1, диф гейтам: tmp/
 ТЕСТЫ: .venv/Scripts/pytest.exe -m "not data_dependent" -n auto -> 1062 passed / 1 skipped / 0 failed
        + 52 deselected (3694,77 с; три прогона: 145 2 fail → фикс реестра → 1 fail → фикс снимка
        AdmDeleted -> чисто; финальный полный прогон на итоговом коде)
+ПОКРЫТИЕ ПАТЧА ГЕЙТАМ (уточнение по should-fix review): tmp/145-diff.patch покрывает src/tests;
+       документные файлы диапазона 386389c..e24f9f1 (docs/04-control-tips.md, templates/
+       planning-chat-prompt.md) — внешний коммит соседей 146a11e, вне предмета окна.
 СОСТАВ ЧИСЛА: 1062 = канон 144 (1062) − 3 старых пина сентинел-семантики (tpi×2, t2i×1)
               + 4 новых (residuals_read_movements×2, having_mutation, movements_source_mutation);
               +1 = 1063? НЕТ: факт 1062 — старых удалено 4 (включая sentinel-mutation), новых 4.
