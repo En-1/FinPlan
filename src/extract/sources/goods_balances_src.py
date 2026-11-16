@@ -431,7 +431,7 @@ _B6 = f"""
     JOIN #rez rr ON rr.СерияНоменклатуры = o.СерияНоменклатуры
     JOIN #skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
     LEFT JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
-    LEFT JOIN #zvd ON zvd.req = rr.Заявка
+    LEFT JOIN #zvd zvd ON zvd.req = rr.Заявка
     WHERE (o.Склад IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
            OR rr.КонтрагентСклад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom)))
       AND rr.ost > 0
@@ -451,7 +451,7 @@ _B7 = f"""
     JOIN #rez rr ON rr.СерияНоменклатуры = o.СерияНоменклатуры
     JOIN #skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
     LEFT JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
-    LEFT JOIN #zvd ON zvd.req = rr.Заявка
+    LEFT JOIN #zvd zvd ON zvd.req = rr.Заявка
     WHERE s.nb <> @nb_opt
       AND rr.КонтрагентСклад IN (SELECT Ссылка FROM #skl WHERE nb = @nb_opt)
       AND rr.ost > 0

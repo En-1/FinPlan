@@ -54,7 +54,9 @@ def test_tail_and_special_branches_use_materializations() -> None:
     assert "LEFT JOIN #skl s2 ON s2.Ссылка = t.skladost" in gbs._TAIL
     assert "LEFT JOIN #dop d  ON d.Ссылка = t.sklad" in gbs._TAIL
     assert "LEFT JOIN #rozzd w ON w.ser = o.СерияНоменклатуры" in dict(gbs._BRANCHES)["«Ост» РОЗН «%ответ%»"]
-    assert "LEFT JOIN #zvd ON zvd.req = rr.Заявка" in dict(gbs._BRANCHES)["«Резерв» главная"]
+    # Окно 144: алиас обязателен — без него колонки zvd.* не биндятся (vivo 16.11, 42000)
+    assert "LEFT JOIN #zvd zvd ON zvd.req = rr.Заявка" in dict(gbs._BRANCHES)["«Резерв» главная"]
+    assert "LEFT JOIN #zvd zvd ON zvd.req = rr.Заявка" in dict(gbs._BRANCHES)["«Резерв» доп ОПТ"]
     # shish/opt_h/tek — малы, остаются CTE (читают #skl, не живой справочник)
     assert "SELECT Ссылка FROM #skl WHERE Ссылка = @shish OR Родитель = @shish" in gbs._CATALOG
     assert not hasattr(gbs, "_AUX")  # _AUX удалён (окно 143): ключи — фаза 1
