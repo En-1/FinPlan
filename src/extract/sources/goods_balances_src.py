@@ -752,7 +752,7 @@ def fetch_goods_balances(conn: pyodbc.Connection) -> list[GoodsBalanceRow]:
 #: Счётчики AdmDeleted-гигиены (симметрия 133): отфильтрованные строки по каждой таблице-источнику.
 _ADM_COUNTS_SQL = f"""
 -- Окно 145: гигиена считает ЧИТАЕМЫЕ источники (движения); сентинел-плейсхолдеры ушли
-SELECT N'РегистрыНакопления.ТоварыНаСкладах2', COUNT(*) FROM {_T2M}
+SELECT N'РегистрыНакопления.ТоварыНаСкладах2' AS tbl, COUNT(*) AS cnt FROM {_T2M}
 WHERE Активность = 0x01 AND AdmDeleted IS NOT NULL
 UNION ALL SELECT N'РегистрыНакопления.ТоварыВПути', COUNT(*) FROM {_TPM}
 WHERE Активность = 0x01 AND AdmDeleted IS NOT NULL
