@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from src.extract.sources import goods_balances_src as gbs
 
 _CTE_REF = re.compile(r"(?:JOIN|FROM|CROSS JOIN) (?:skl|obl|rezpd|rozzd|zvd|dop)\b")
@@ -63,10 +65,51 @@ def test_tail_and_special_branches_use_materializations() -> None:
 
 
 def test_obl_is_union_of_three_nb_and_dop() -> None:
-    """Область веток дословна: склады трёх НБ UNION ДопРозн (nb розницы), дедуп UNION'ом."""
-    assert "SELECT Ссылка, nb FROM #skl WHERE nb IN (@nb_opt, @nb_ret, @nb_ecom)" in gbs._PHASE1
-    assert "SELECT Ссылка, @nb_ret AS nb FROM #dop" in gbs._PHASE1
+    """Область веток: склады трёх НБ ∪ ДопРозн (nb розницы); окно 147 — по одному складу
+    на ключ (анти-соединение #dop со #skl-областью, сверка 135 класс А)."""
+    obl = gbs._PHASE1.split("INTO #obl", 1)[1].split(";", 1)[0]
+    assert "SELECT Ссылка, nb FROM #skl WHERE nb IN (@nb_opt, @nb_ret, @nb_ecom)" in obl
+    assert "SELECT d.Ссылка, @nb_ret AS nb" in obl
     # ДопРозн-подзапрос дословно перенесён (LIKE '%розн%'/' ТТ%'/секции, решение владельца №1)
     assert "s.Наименование LIKE N'%розн%'" in gbs._PHASE1
     assert "pp.Наименование LIKE N' ТТ%'" in gbs._PHASE1
     assert "s.Наименование LIKE N'%секц%'" in gbs._PHASE1
+
+
+# --- Окно 147 (сверка 135, класс А): дедуп #obl — « ТТ»-секция ровно одной строкой -------------
+
+def _require_obl_dedup(phase1_sql: str) -> None:
+    """#obl: строки #skl (nb IN opt/ret/ecom) приоритетны; #dop добавляет только склады вне
+    #skl-области — анти-соединение по Ссылка. Иначе оптовая « ТТ»-секция входит двумя строками
+    (opt из #skl + ret из #dop) и ветки «Ост» ОПТ/РОЗН удваивают её массу."""
+    obl = phase1_sql.split("INTO #obl", 1)[1].split(";", 1)[0]
+    assert "SELECT Ссылка, nb FROM #skl WHERE nb IN (@nb_opt, @nb_ret, @nb_ecom)" in obl
+    assert "FROM #dop d" in obl, "#dop-ветка обязана остаться (ДопРозн, решение владельца №1)"
+    assert "WHERE NOT EXISTS" in obl, "#dop обязан анти-соединяться со #skl-областью"
+    assert "k.Ссылка = d.Ссылка" in obl, "анти-соединение именно по Ссылка"
+    assert "k.nb IN (@nb_opt, @nb_ret, @nb_ecom)" in obl, "анти-ключ — вся #skl-область трёх НБ"
+
+
+def test_obl_tt_section_enters_once_with_nb_opt() -> None:
+    """Окно 147 / REQ-2: оптовая « ТТ»-секция (НБ=Опт, родитель « ТТ%», имя «%секц%») входит
+    в #obl ровно одной строкой с nb=Опт — приоритет строки #skl (nb берётся из справочника =
+    Опт), вторая строка от #dop исключена анти-соединением. Корень ×2 сверки 135: Ростов
+    «Золотой Вавилон» — эталон движений 2 780,92 г, захват был 5 561,84 = ровно ×2."""
+    _require_obl_dedup(gbs._PHASE1)
+
+
+def test_obl_union_without_dedup_mutation_is_red() -> None:
+    """Мутация M1 «вернули UNION без дедупа» — возврат ×2-класса, проверка обязана краснеть."""
+    obl = gbs._PHASE1.split("INTO #obl", 1)[1].split(";", 1)[0]
+    dedup = (
+        "    SELECT d.Ссылка, @nb_ret AS nb\n"
+        "    FROM #dop d\n"
+        "    WHERE NOT EXISTS (SELECT 1 FROM #skl k\n"
+        "                      WHERE k.Ссылка = d.Ссылка\n"
+        "                        AND k.nb IN (@nb_opt, @nb_ret, @nb_ecom))"
+    )
+    mutated_obl = obl.replace(dedup, "    SELECT Ссылка, @nb_ret AS nb FROM #dop", 1)
+    assert mutated_obl != obl, "мутация не применилась"
+    mutated = gbs._PHASE1.replace(obl, mutated_obl, 1)
+    with pytest.raises(AssertionError):
+        _require_obl_dedup(mutated)
