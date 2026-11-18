@@ -10,6 +10,11 @@
 // а не падает на общий для всех сессий кэш — отказ из-за чужой сессии хуже, чем пропуск проверки.
 // Команды git не дедуплицируются никогда: их результат меняется без изменения mtime файлов
 // (индекс, HEAD, remote).
+// Запись дедупликации живёт TTL_MS (v1.1): session_id переживает нештатное завершение и resume
+// (инцидент loader 17-18.11, эскалация 2026-11-18) — убитая без SessionEnd сессия оставляет кэш,
+// а следующее окно с тем же id может не иметь прочитанного в контексте (чистый старт/компакция),
+// и вечная запись дала бы ложный отказ. Хук не знает, живо ли содержимое в контексте, поэтому
+// выбор в сторону fail-open: срок вышел — повтор пропускается и запись перезатирается.
 //
 // Проверка 2 — ПОРОГ ДИАПАЗОНА. Чтение файла целиком (инструментом shell: cat/type/Get-Content без
 // ограничивающих флагов, less/more, sort) при длине больше RANGE_LIMIT строк отклоняется с предложением
@@ -33,6 +38,7 @@ import { tmpdir, homedir } from 'node:os';
 
 const DEDUP = true;        // выключатель проверки 1 целиком
 const RANGE_LIMIT = 600;   // порог проверки 2, строк; 0 выключает
+const TTL_MS = 6 * 60 * 60 * 1000; // срок жизни записи дедупликации (v1.1), мс; 0 = бессрочно
 
 // Прямые слеши + буква диска в нижнем регистре — иначе C:/x и c:/x дают разные ключи кэша на Windows.
 const norm = (p) => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `${d.toLowerCase()}:`);
@@ -78,6 +84,12 @@ function loadCache(path) {
 // отказ в сторону fail-open, а не ложный отказ. SessionEnd-хук плагина подчищает файлы кэша.
 function saveCache(path, cache) {
   try {
+    // v1.1: просроченные (и записанные старой версией — без `at`) записи не пишутся назад:
+    // файл не растёт от мёртвых воплощений session_id, пережившего нештатное завершение.
+    if (TTL_MS > 0) {
+      const cut = Date.now() - TTL_MS;
+      for (const [k, v] of cache.entries) if (typeof v?.at !== 'number' || v.at < cut) cache.entries.delete(k);
+    }
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, JSON.stringify({ seq: cache.seq, entries: [...cache.entries] }));
   } catch { /* fail-open: кэш — оптимизация, не источник истины */ }
@@ -153,7 +165,9 @@ function parseBashCommand(rawCmd) {
   const nonFlags = rest.filter((t) => !t.startsWith('-'));
 
   switch (cmdName) {
-    case 'cd': {
+    case 'cd':
+    case 'set-location': // pwsh: полный командлет того же действия (урок мета-окна 6 — был пропущен парсером)
+    case 'sl': {         // короткий алиас pwsh
       const arg = nonFlags[0];
       if (arg === '-') return { kind: 'cd', dir: null }; // OLDPWD нам неизвестен — не отслеживаем (безопасный откат: последующие цели просто не проверяются, ложного отказа это не даёт)
       return { kind: 'cd', dir: arg || '~' }; // без аргумента cd уходит в HOME
@@ -340,17 +354,21 @@ try {
       }
     }
 
-    // Проверка 1 — дедупликация.
+    // Проверка 1 — дедупликация. Свежесть записи (v1.1): просроченная по TTL запись не блокирует —
+    // содержимое могло выпасть из контекста (resume после нештатного завершения, компакция).
     if (cache) {
+      const now = Date.now();
       const prev = cache.entries.get(target.key);
-      if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size && prev.rangeSig === target.rangeSig) {
+      const fresh = TTL_MS > 0 ? typeof prev?.at === 'number' && now - prev.at < TTL_MS : true;
+      if (prev && fresh && prev.mtimeMs === st.mtimeMs && prev.size === st.size && prev.rangeSig === target.rangeSig) {
         refuse(
           `ГЕЙТ (read-guard): «${target.absPath}» уже прочитан без изменений на ходу ${prev.seq}.\n` +
-          `Файл не менялся (mtime и size совпадают) — используйте уже полученное содержимое вместо повтора.`
+          `Файл не менялся (mtime и size совпадают) — используйте уже полученное содержимое вместо повтора.` +
+          (TTL_MS > 0 ? `\nЗапись кэша живёт ${Math.round(TTL_MS / 3600000)} ч — по истечении повтор будет пропущен.` : ``)
         );
       }
       cache.seq += 1;
-      cache.entries.set(target.key, { mtimeMs: st.mtimeMs, size: st.size, rangeSig: target.rangeSig, seq: cache.seq });
+      cache.entries.set(target.key, { mtimeMs: st.mtimeMs, size: st.size, rangeSig: target.rangeSig, seq: cache.seq, at: now });
     }
   }
 

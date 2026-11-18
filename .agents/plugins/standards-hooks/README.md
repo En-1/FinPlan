@@ -75,7 +75,9 @@ exit 0.
    флагами. `powershell -Command "Get-Content …"` внутрь не разбирается — пропускается (fail-open
    по направлению). POSIX-набор (cat/head/tail/sed/…) сохранён — актуален при `GOOSE_SHELL=bash`.
 4. **Кэш дедупликации** — `os.tmpdir()/goose-read-guard/<session_id>.json`, подчищается
-   `session-end.mjs`.
+   `session-end.mjs`. Запись живёт `TTL_MS` (v1.1, 6 ч): session_id переживает нештатное завершение
+   и resume (эскалация loader 2026-11-18), SessionEnd при этом не приходит — просроченные записи
+   не блокируют повторы (fail-open) и выпадают при следующей записи кэша.
 5. **Процессный набор** для `process-set-budget` = AGENTS.md + `.goosehints` + ярус `ai/`
    (в Claude — CLAUDE.md/AGENTS.md + `ai/`); порог 50k / цель 35k и база яруса 10906 байт —
    без изменений.

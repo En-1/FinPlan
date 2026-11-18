@@ -5,7 +5,7 @@
 // Запуск: node scripts/test-read-guard.mjs — из корня плагина.
 // Печатает число пройденных проверок — оно идёт в отчёт и в вердикт гейта.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, utimesSync, statSync, mkdirSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +22,20 @@ writeFileSync(smallFile, 'line1\nline2\nline3\n');
 const bigLines = Array.from({ length: 700 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
 const bigFile = join(work, 'big.md');
 writeFileSync(bigFile, bigLines);
+
+// Копия norm() из read-guard.mjs — ключ кэша в тесте должен совпасть с хуковым.
+const norm = (p) => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `${d.toLowerCase()}:`);
+const cacheDir = join(tmpdir(), 'goose-read-guard');
+const cacheFileFor = (sid) => join(cacheDir, `${sid}.json`);
+// Гигиена самотеста: SessionEnd в тестах не приходит — хвосты прогонов чистим сами (до и после).
+const cleanTestCaches = () => {
+  try {
+    for (const e of readdirSync(cacheDir, { withFileTypes: true })) {
+      if (e.isFile() && e.name.startsWith('test-')) rmSync(join(cacheDir, e.name), { force: true });
+    }
+  } catch { /* каталога ещё нет — нечего чистить */ }
+};
+cleanTestCaches();
 
 let passed = 0;
 let failed = 0;
@@ -149,7 +163,39 @@ const shellReq = (command, sid) => {
   check('npm run -> пропуск (0), не read-only команда', res.code === 0, `code=${res.code}`);
 }
 
+// 12. TTL записи (v1.1): просроченная запись прошлого воплощения того же session_id -> пропуск
+//     (fail-open), свежая перезапись -> дедупликация снова работает.
+{
+  const sid = `${sessionId}-ttl`;
+  const st = statSync(smallFile);
+  mkdirSync(cacheDir, { recursive: true });
+  // 2×TTL подогнано под константу хука (6 ч); при смене TTL_MS — поправить здесь.
+  // Ключ = bash:cat:<норм-путь>: для cmd `type` парсер даёт kind 'cat'.
+  writeFileSync(cacheFileFor(sid), JSON.stringify({ seq: 9, entries: [[
+    `bash:cat:${norm(smallFile)}`,
+    { mtimeMs: st.mtimeMs, size: st.size, rangeSig: 'full', seq: 1, at: Date.now() - 2 * 6 * 3600 * 1000 },
+  ]] }));
+  const first = run(shellReq(`type ${smallFile}`, sid));
+  check('TTL истёк -> повтор пропущен (0), fail-open', first.code === 0, `code=${first.code}`);
+  const second = run(shellReq(`type ${smallFile}`, sid));
+  check('свежая запись после пропуска -> отказ (2)', second.code === 2, `code=${second.code}`);
+}
+
+// 13. Set-Location (pwsh, v1.1): меняет каталог для ПОСЛЕДУЮЩИХ сегментов — одноимённый файл
+//     подкаталога не должен ложно дедуплицироваться с файлом от cwd сессии (урок мета-окна 6).
+{
+  const sub = join(work, 'sub');
+  mkdirSync(sub, { recursive: true });
+  const subFile = join(sub, 'small.md');
+  writeFileSync(subFile, 'a\nb\n');
+  const sid = `${sessionId}-setloc`;
+  run(shellReq(`type ${smallFile}`, sid)); // прочли work/small.md — кэш заселён
+  const res = run(shellReq(`Set-Location ${sub}; type small.md`, sid));
+  check('Set-Location + type одноимённого файла из подкаталога -> пропуск (0)', res.code === 0, `code=${res.code} ${res.stderr}`);
+}
+
 rmSync(work, { recursive: true, force: true });
+cleanTestCaches();
 
 console.log(`\nИтог: ${passed} пройдено, ${failed} провалено (всего ${passed + failed}).`);
 process.exit(failed ? 1 : 0);
