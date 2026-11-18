@@ -64,10 +64,16 @@ def test_tail_and_special_branches_use_materializations() -> None:
     assert not hasattr(gbs, "_AUX")  # _AUX удалён (окно 143): ключи — фаза 1
 
 
+def _obl_into(phase1_sql: str) -> str:
+    """Блок #obl фазы 1: сегмент от `INTO #obl` до точки с запятой (окно 150, nit review 147:
+    три вызова одним методом вместо тройного split-литерала)."""
+    return phase1_sql.split("INTO #obl", 1)[1].split(";", 1)[0]
+
+
 def test_obl_is_union_of_three_nb_and_dop() -> None:
     """Область веток: склады трёх НБ ∪ ДопРозн (nb розницы); окно 147 — по одному складу
     на ключ (анти-соединение #dop со #skl-областью, сверка 135 класс А)."""
-    obl = gbs._PHASE1.split("INTO #obl", 1)[1].split(";", 1)[0]
+    obl = _obl_into(gbs._PHASE1)
     assert "SELECT Ссылка, nb FROM #skl WHERE nb IN (@nb_opt, @nb_ret, @nb_ecom)" in obl
     assert "SELECT d.Ссылка, @nb_ret AS nb" in obl
     # ДопРозн-подзапрос дословно перенесён (LIKE '%розн%'/' ТТ%'/секции, решение владельца №1)
@@ -82,7 +88,7 @@ def _require_obl_dedup(phase1_sql: str) -> None:
     """#obl: строки #skl (nb IN opt/ret/ecom) приоритетны; #dop добавляет только склады вне
     #skl-области — анти-соединение по Ссылка. Иначе оптовая « ТТ»-секция входит двумя строками
     (opt из #skl + ret из #dop) и ветки «Ост» ОПТ/РОЗН удваивают её массу."""
-    obl = phase1_sql.split("INTO #obl", 1)[1].split(";", 1)[0]
+    obl = _obl_into(phase1_sql)
     assert "SELECT Ссылка, nb FROM #skl WHERE nb IN (@nb_opt, @nb_ret, @nb_ecom)" in obl
     assert "FROM #dop d" in obl, "#dop-ветка обязана остаться (ДопРозн, решение владельца №1)"
     assert "WHERE NOT EXISTS" in obl, "#dop обязан анти-соединяться со #skl-областью"
@@ -100,7 +106,7 @@ def test_obl_tt_section_enters_once_with_nb_opt() -> None:
 
 def test_obl_union_without_dedup_mutation_is_red() -> None:
     """Мутация M1 «вернули UNION без дедупа» — возврат ×2-класса, проверка обязана краснеть."""
-    obl = gbs._PHASE1.split("INTO #obl", 1)[1].split(";", 1)[0]
+    obl = _obl_into(gbs._PHASE1)
     dedup = (
         "    SELECT d.Ссылка, @nb_ret AS nb\n"
         "    FROM #dop d\n"
@@ -128,6 +134,10 @@ def _require_ust_dedup(phase1_sql: str) -> None:
     assert "ROW_NUMBER() OVER (PARTITION BY t.СерияНоменклатуры" in block, "нумерация именно по серии"
     assert "ORDER BY u.Дата DESC, u.Ссылка DESC) AS rn" in block, (
         "первая строка — максимальная дата, тай-брейк — стойкий ключ (ссылка документа)")
+    # Окно 150 (should-fix review 148): перенесённые предикаты пинятся тоже — рефакторинг
+    # CTE с потерей фильтра не должен оставлять пин зелёным.
+    assert "u.Проведен = 0x01" in block, "только проведённые установки (перенесённый предикат)"
+    assert "t.AdmDeleted IS NULL" in block, "AdmDeleted-гигиена ТЧ установок (перенесённый предикат)"
     assert "FROM ust\nWHERE rn = 1;" in phase1_sql, "в #ust уходит ровно одна строка на серию (rn = 1)"
 
 
@@ -158,6 +168,24 @@ def test_ust_without_dedup_mutation_is_red() -> None:
         f"WHERE t.AdmDeleted IS NULL;"
     )
     mutated = gbs._PHASE1.replace(block, plain, 1)
+    assert mutated != gbs._PHASE1, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_ust_dedup(mutated)
+
+
+def test_ust_dedup_proveden_predicate_mutation_is_red() -> None:
+    """Окно 150 (should-fix review 148): мутация «снят перенесённый предикат Проведен» —
+    в #ust ушли бы непроведённые установки, пин дедупа обязан краснеть."""
+    mutated = gbs._PHASE1.replace("AND u.Проведен = 0x01", "AND 1 = 1", 1)
+    assert mutated != gbs._PHASE1, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_ust_dedup(mutated)
+
+
+def test_ust_dedup_admdeleted_predicate_mutation_is_red() -> None:
+    """Окно 150 (should-fix review 148): мутация «снят перенесённый предикат AdmDeleted ТЧ» —
+    в #ust ушли бы удалённые строки ТЧ, пин дедупа обязан краснеть."""
+    mutated = gbs._PHASE1.replace("WHERE t.AdmDeleted IS NULL", "WHERE 1 = 1", 1)
     assert mutated != gbs._PHASE1, "мутация не применилась"
     with pytest.raises(AssertionError):
         _require_ust_dedup(mutated)

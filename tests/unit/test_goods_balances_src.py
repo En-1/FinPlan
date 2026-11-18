@@ -420,6 +420,11 @@ def test_b10_nullks_cut_and_counter_on_spy(monkeypatch, caplog) -> None:
     nullks_logs = [r.getMessage() for r in caplog.records if "NULL-ks" in r.getMessage()]
     assert len(nullks_logs) == 1, "счётчик — ОДНОЙ строкой logger.info"
     assert "отсечено=1" in nullks_logs[0]
+    names = [n for n, _ in gbs._BRANCHES]
+    assert f"ветка {names.index('ПутиКЗХ') + 1}/{len(names)} ПутиКЗХ" in nullks_logs[0], (
+        "лог счётчика несёт фактический индекс/имя ветки (окно 150, nit review 149), "
+        "не хардкод «ветка 10»"
+    )
 
 
 def test_b10_nullks_cut_mutation_is_red(monkeypatch) -> None:
@@ -434,6 +439,41 @@ def test_b10_nullks_cut_mutation_is_red(monkeypatch) -> None:
     conn = _NullKsSpyConn()
     with pytest.raises(AssertionError):
         _require_b10_no_nullks_rows(_run_nullks_scenario(monkeypatch, conn))
+
+
+# --- Окно 150: зеркало счётчика NULL-ks дословно повторяет kzh-подзапрос ветки 10 ---------------
+
+
+def _kzh_subquery(sql: str) -> str:
+    """Текст kzh-подзапроса — сегмент между `FROM (` и `) kzh`, без строк комментариев
+    (в ветке 10 внутри подзапроса поясняющие комментарии, в зеркале их нет)."""
+    body = sql.split("FROM (", 1)[1].split(") kzh", 1)[0]
+    return "\n".join(ln for ln in body.splitlines() if not ln.lstrip().startswith("--"))
+
+
+def _require_nullks_counter_mirrors_b10(counter_sql: str) -> None:
+    """Окно 150 / nit review 149: `_KZH_NULLKS_COUNT` — ручное зеркало kzh-подзапроса `_B10`
+    с ОБРАЩЁННЫМ предикатом (`kr.ks IS NULL` вместо `IS NOT NULL`); все остальные узлы —
+    джойны, WHERE, GROUP BY, HAVING — обязаны совпадать дословно: иначе счётчик посчитает не
+    ту популяцию, что отсекается фильтром ветки 10."""
+    b10 = _kzh_subquery(dict(gbs._BRANCHES)["ПутиКЗХ"]).replace(
+        "AND kr.ks IS NOT NULL", "AND kr.ks IS NULL", 1)
+    assert b10 == _kzh_subquery(counter_sql), (
+        "_KZH_NULLKS_COUNT разошлось с kzh-подзапросом _B10 (зеркало обязано быть дословным)"
+    )
+
+
+def test_kzh_nullks_counter_mirrors_b10_exactly() -> None:
+    _require_nullks_counter_mirrors_b10(gbs._KZH_NULLKS_COUNT)
+
+
+def test_kzh_nullks_mirror_mutation_is_red() -> None:
+    """Мутация «зеркало правили в одиночку» (в счётчике снят HAVING «без продаж») — без пина
+    симметрии расхождение зеркала ловилось только ревью, не тестами."""
+    mutated = gbs._KZH_NULLKS_COUNT.replace("HAVING SUM(pq.q) IS NULL", "", 1)
+    assert mutated != gbs._KZH_NULLKS_COUNT, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_nullks_counter_mirrors_b10(mutated)
 
 
 # --- REQ-6: регресс контрольных сумм «Ост»/«Резерв» (синтетика, байт-в-байт) -------------------
