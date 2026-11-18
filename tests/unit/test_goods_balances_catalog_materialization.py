@@ -113,3 +113,51 @@ def test_obl_union_without_dedup_mutation_is_red() -> None:
     mutated = gbs._PHASE1.replace(obl, mutated_obl, 1)
     with pytest.raises(AssertionError):
         _require_obl_dedup(mutated)
+
+
+# --- Окно 148 (сверка 135, контроль 18.11): дедуп #ust — одна строка установок на серию ------------
+
+
+def _require_ust_dedup(phase1_sql: str) -> None:
+    """#ust: одна строка на серию — максимальная дата, тай-брейк по ссылке документа.
+    ТЧ УстановкаМестаХранения содержит многократные (серия, дата) (повторные строки,
+    ссылки-дубли); _B8/_B9 джойнят #ust по ser внутри подзапроса и по (ser, d=MAX) снаружи —
+    каждая лишняя строка #ust размножала строку транзитного остатка."""
+    assert "WITH ust AS (" in phase1_sql, "#ust обязан строиться через CTE с ROW_NUMBER-дедупом (окно 148)"
+    block = phase1_sql.partition("WITH ust AS (")[2].partition("WHERE rn = 1;")[0]
+    assert "ROW_NUMBER() OVER (PARTITION BY t.СерияНоменклатуры" in block, "нумерация именно по серии"
+    assert "ORDER BY u.Дата DESC, u.Ссылка DESC) AS rn" in block, (
+        "первая строка — максимальная дата, тай-брейк — стойкий ключ (ссылка документа)")
+    assert "FROM ust\nWHERE rn = 1;" in phase1_sql, "в #ust уходит ровно одна строка на серию (rn = 1)"
+
+
+def test_ust_series_with_duplicate_install_rows_enters_transit_once() -> None:
+    """Окно 148 / REQ-2: серия с несколькими строками установок (в т. ч. одной максимальной
+    даты) входит в ветки транзита _B8 «Ост»/_B9 «Пути» ровно один раз — ROW_NUMBER по
+    (d DESC, Ссылка DESC), фильтр rn = 1. Корень ×2-класса сверки 135 от 18.11: казанский
+    транзит — 578 строк «Ост» на 27 серий (повторы до 338), Σ 5 629,58 г против эталона
+    2 810,16 г. У 1С внешний уровень ОстТранз/ПутиТранз свёрнут СГРУППИРОВАТЬ ПО без
+    агрегатов (неявный DISTINCT) — семантика «одна установка на серию» (docs/drafts/
+    sverka-135-2026-11-18.md)."""
+    _require_ust_dedup(gbs._PHASE1)
+
+
+def test_ust_without_dedup_mutation_is_red() -> None:
+    """Мутация M1 «вернули #ust без дедупа» (все строки ТЧ установок, как до окна 148) —
+    возврат фан-аута транзита, проверка обязана краснеть."""
+    start = gbs._PHASE1.index("WITH ust AS (")
+    end = gbs._PHASE1.index("WHERE rn = 1;", start) + len("WHERE rn = 1;")
+    block = gbs._PHASE1[start:end]
+    plain = (
+        f"SELECT t.СерияНоменклатуры AS ser, u.Дата AS d, u.КонтрагентСклад AS ks, dv.ВидДоговора AS vid\n"
+        f"INTO #ust\n"
+        f"FROM {gbs._USTT} t\n"
+        f"JOIN {gbs._UST} u ON u.Ссылка = t.Ссылка AND u.Проведен = 0x01\n"
+        f"LEFT JOIN {gbs._ZAV} zv ON zv.Ссылка = u.ДокументОснование\n"
+        f"LEFT JOIN {gbs._DOG} dv ON dv.Ссылка = zv.ДоговорКонтрагента\n"
+        f"WHERE t.AdmDeleted IS NULL;"
+    )
+    mutated = gbs._PHASE1.replace(block, plain, 1)
+    assert mutated != gbs._PHASE1, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_ust_dedup(mutated)
