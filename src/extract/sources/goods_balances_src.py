@@ -555,6 +555,29 @@ _B10 = f"""
         LEFT JOIN #kzh_sales pq ON pq.ser = kr.ser
         LEFT JOIN {_SER} ser ON ser.Ссылка = kr.ser
         WHERE ts.ser IS NULL
+          -- Окно 149: строки без адресата не выпускаются — вид основания реализаций Джерум
+          -- (0x2F36) не джойнится к «Документы.Заявка» → ks NULL → сентинел «GUID:0000» в проводе
+          -- (+9 670,68 г только-наш класс сверки); docs/drafts/sverka-135-2026-11-18.md
+          AND kr.ks IS NOT NULL
+        GROUP BY kr.ks, kr.ser, ser.Владелец, ser.Вес
+        HAVING SUM(pq.q) IS NULL
+    ) kzh
+"""
+
+#: Окно 149 (REQ-2): наблюдаемость отсечки — та же ветка 10 с обращённым предикатом
+#: (`kr.ks IS NULL`) под COUNT: ровно те строки, которые НЕ вышли из `_B10`. Одна строка
+#: лога рядом с логом ветки 10; провод, `CaptureMeta`/`meta_payload` и паспорт не трогаются —
+#: внутренний фильтр домена, соседям не виден.
+_KZH_NULLKS_COUNT = f"""
+    SELECT COUNT(*) AS cnt
+    FROM (
+        SELECT kr.ks AS ks, kr.ser AS ser, ser.Владелец AS nom, ISNULL(ser.Вес, 0) AS qty
+        FROM #kzh_real kr
+        LEFT JOIN #tabser ts ON ts.ser = kr.ser
+        LEFT JOIN #kzh_sales pq ON pq.ser = kr.ser
+        LEFT JOIN {_SER} ser ON ser.Ссылка = kr.ser
+        WHERE ts.ser IS NULL
+          AND kr.ks IS NULL
         GROUP BY kr.ks, kr.ser, ser.Владелец, ser.Вес
         HAVING SUM(pq.q) IS NULL
     ) kzh
@@ -762,6 +785,13 @@ def fetch_goods_balances(conn: pyodbc.Connection) -> list[GoodsBalanceRow]:
             "Товарные остатки, ветка %d/%d %s: строк=%d, время=%.1f с",
             idx, len(_BRANCHES), name, len(rows), time.perf_counter() - t_branch,
         )
+        if name == "ПутиКЗХ":  # окно 149 (REQ-2): счётчик отсечённых NULL-ks кандидатов
+            cut_nullks = int(fetch_all(conn, _KZH_NULLKS_COUNT)[0].cnt)
+            logger.info(
+                "Товарные остатки, ветка 10 ПутиКЗХ: NULL-ks кандидатов отсечено=%d "
+                "(kr.ks IS NOT NULL, окно 149)",
+                cut_nullks,
+            )
 
     logger.info(
         "Товарные остатки: строк=%d по блокам (%s); двухфазная вычитка %.1f с; примечание: ветвь "

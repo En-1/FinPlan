@@ -260,7 +260,9 @@ def test_fetch_goods_balances_reads_branches_separately(monkeypatch) -> None:
     monkeypatch.setattr(gbs, "fetch_all", _spy)
     result = gbs.fetch_goods_balances(conn)
 
-    assert len(conn.calls) == 1 + len(gbs._BRANCHES), "фаза 1 + по одному fetch на ветку"
+    assert len(conn.calls) == 1 + len(gbs._BRANCHES) + 1, (
+        "фаза 1 + по одному fetch на ветку + счётчик NULL-ks после ветки 10 (окно 149)"
+    )
     # Порядок: первый вызов — фаза 1 (батч без параметров, литералы подставлены), далее ветки
     assert conn.calls[0][0] == gbs._phase1_sql_literal()
     assert conn.calls[0][1] == ()
@@ -323,6 +325,115 @@ def test_b10_kzh_mutation_is_red() -> None:
     assert mutated != kzh, "мутация не применилась"
     with pytest.raises(AssertionError):
         _require_b10_from_kzh_tmp(mutated)
+
+
+# --- Окно 149: NULL-ks строки ПутиКЗХ не выпускаются (фильтр + счётчик) -------------------------
+
+def _require_b10_nullks_filter(body: str) -> None:
+    """REQ-1: NULL-ks кандидаты отсечены в том же WHERE, что и анти-соединение #tabser, —
+    основания реализаций Джерум (вид 0x2F36) не джойнятся к «Документы.Заявка» → ks NULL →
+    сентинел «GUID:0000» в проводе (+9 670,68 г только-наш класс сверки, замер 18.11)."""
+    where = body.split("WHERE ts.ser IS NULL", 1)[1].split("GROUP BY", 1)[0]
+    assert "kr.ks IS NOT NULL" in where, "ветка 10 обязана не выпускать NULL-ks кандидатов"
+
+
+def test_b10_nullks_filter_present() -> None:
+    _require_b10_nullks_filter(dict(gbs._BRANCHES)["ПутиКЗХ"])
+
+
+def test_b10_nullks_filter_mutation_is_red() -> None:
+    """REQ-1: мутация «удалить kr.ks IS NOT NULL» обязана краснить пин фильтра."""
+    kzh = dict(gbs._BRANCHES)["ПутиКЗХ"]
+    mutated = kzh.replace("AND kr.ks IS NOT NULL", "")
+    assert mutated != kzh, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_b10_nullks_filter(mutated)
+
+
+def _b10_kzh_candidate_rows() -> list[_Row]:
+    """Синтетика выхода kzh-подзапроса ветки 10 ДО фильтра окна 149: кандидат с адресатом
+    (ks → warehouse_ref) и NULL-ks кандидат (warehouse_ref=None — в `_to_rows` стал бы
+    сентинелом 0^16, класс «GUID:0000» замера 18.11: 4031 строка / 100 %)."""
+    def row(warehouse_ref: bytes | None) -> _Row:
+        return _Row(
+            source_code="Пути", qty=Decimal("5"), mass=Decimal("5"),
+            series_ref=b"\x09" * 16, nomenclature_ref=b"\x01" * 16,
+            warehouse_ref=warehouse_ref, warehouse_rest_ref=None,
+            wh_type="КЗХ", wh_type_rest=None, contract_type_d=0, measure_kind="mass",
+        )
+
+    return [row(b"\x02" * 16), row(None)]
+
+
+class _NullKsSpyConn(_FakeConn):
+    """Шпион окна 149 (REQ-2): ветке 10 отдаёт обоих кандидатов, если предиката в тексте
+    ветки нет (до окна/мутация), иначе — только с адресатом (сервер отсёк NULL-ks); запрос
+    счётчика `_KZH_NULLKS_COUNT` отвечает числом отсечённых (=1 в синтетике)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.by_sql_text["ПутиКЗХ"] = _b10_kzh_candidate_rows()
+        self.counter_queries = 0
+
+    def fetch_all(self, query: str, params: tuple[object, ...] = ()) -> list[_Row]:
+        self.calls.append((query, params))
+        if query == gbs._KZH_NULLKS_COUNT:
+            self.counter_queries += 1
+            return [_Row(cnt=1)]
+        for name, rows in self.by_sql_text.items():
+            if gbs._branch_sql(dict(gbs._BRANCHES)[name]) == query:
+                if name == "ПутиКЗХ" and "kr.ks IS NOT NULL" in query:
+                    return [r for r in rows if r.warehouse_ref is not None]
+                return rows
+        return [_Row(tbl="#t2i", cnt=1), _Row(tbl="#tpi", cnt=1),
+                _Row(tbl="#rez", cnt=1), _Row(tbl="#ust", cnt=1)]
+
+
+def _run_nullks_scenario(monkeypatch, conn: _NullKsSpyConn) -> list[gbs.GoodsBalanceRow]:
+    def _spy(conn_arg: object, query: str, params: tuple[object, ...] = ()) -> list[_Row]:
+        return conn.fetch_all(query, params)
+
+    monkeypatch.setattr(gbs, "fetch_all", _spy)
+    return gbs.fetch_goods_balances(conn)
+
+
+def _require_b10_no_nullks_rows(result: list[gbs.GoodsBalanceRow]) -> None:
+    """Отсечённые строки не входят в результат: у ветки 10 (серия b'09'×16) один кандидат —
+    с адресатом, сентинел-строк 0^16 нет."""
+    b10 = [r for r in result if r.series_ref == b"\x09" * 16]
+    assert len(b10) == 1, "NULL-ks кандидат обязан не входить в результат ветки 10"
+    assert b10[0].warehouse_ref == b"\x02" * 16
+    assert all(r.warehouse_ref != b"\x00" * 16 for r in b10)
+
+
+def test_b10_nullks_cut_and_counter_on_spy(monkeypatch, caplog) -> None:
+    """REQ-2 (синтетика шпиона): отсечённые строки не входят в результат; счётчик — один
+    запрос `_KZH_NULLKS_COUNT` ПОСЛЕ fetch ветки 10 и одна строка лога с числом отсечённых."""
+    conn = _NullKsSpyConn()
+    with caplog.at_level("INFO"):
+        result = _run_nullks_scenario(monkeypatch, conn)
+
+    _require_b10_no_nullks_rows(result)
+    assert conn.counter_queries == 1, "счётчик NULL-ks — ровно один запрос"
+    assert conn.calls[-1][0] == gbs._KZH_NULLKS_COUNT, "счётчик после ветки 10"
+    assert conn.calls[-2][0] == gbs._branch_sql(dict(gbs._BRANCHES)["ПутиКЗХ"])
+    nullks_logs = [r.getMessage() for r in caplog.records if "NULL-ks" in r.getMessage()]
+    assert len(nullks_logs) == 1, "счётчик — ОДНОЙ строкой logger.info"
+    assert "отсечено=1" in nullks_logs[0]
+
+
+def test_b10_nullks_cut_mutation_is_red(monkeypatch) -> None:
+    """REQ-1 (поведенческая мутация): без предиката NULL-ks кандидат возвращается веткой 10 —
+    та же проверка «отсечённые не входят в результат» обязана краснеть."""
+    mutated = tuple(
+        (name, body.replace("AND kr.ks IS NOT NULL", "") if name == "ПутиКЗХ" else body)
+        for name, body in gbs._BRANCHES
+    )
+    assert mutated != gbs._BRANCHES, "мутация не применилась"
+    monkeypatch.setattr(gbs, "_BRANCHES", mutated)
+    conn = _NullKsSpyConn()
+    with pytest.raises(AssertionError):
+        _require_b10_no_nullks_rows(_run_nullks_scenario(monkeypatch, conn))
 
 
 # --- REQ-6: регресс контрольных сумм «Ост»/«Резерв» (синтетика, байт-в-байт) -------------------
