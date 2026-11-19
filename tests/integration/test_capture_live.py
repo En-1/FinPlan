@@ -1,6 +1,6 @@
 """Захват на живой BI: состав, объём, разрешимость групп, совпадение момента — SC-003…SC-006.
 
-Проверяет то, что не проверяется на фикстурах: что семь источников действительно приходят из BI, что
+Проверяет то, что не проверяется на фикстурах: что восемь источников действительно приходят из BI, что
 сводный слой имеет ожидаемый порядок величины, что все коды групп разрешаются, а объявленный `as_of`
 совпадает с применённым.
 
@@ -92,11 +92,14 @@ def capture(register_groups: dict[str, tuple[str, bool]]):  # type: ignore[no-un
     return result
 
 
-def test_capture_contains_only_the_seven_sources(capture) -> None:  # type: ignore[no-untyped-def]
-    """FR-008: `ЗаяФакт` и `Коррект` исключены; посторонних источников не появляется."""
+def test_capture_contains_only_the_declared_sources(capture) -> None:  # type: ignore[no-untyped-def]
+    """FR-008 (редакция окна 151): состав — заявленный `CAPTURE_SOURCES`; `Коррект` исключён.
+
+    `ЗаяФакт` включён в захват окном 151 и допущен здесь; посторонних источников не появляется.
+    """
     sources = {r.source_code for r in capture.rows}
     assert sources <= set(CAPTURE_SOURCES), f"лишние источники: {sources - set(CAPTURE_SOURCES)}"
-    assert "ЗаяФакт" not in sources and "Коррект" not in sources
+    assert "Коррект" not in sources
 
 
 def test_summary_row_count_is_in_the_expected_order(capture) -> None:  # type: ignore[no-untyped-def]
@@ -178,7 +181,7 @@ def test_declared_as_of_matches_the_applied_one(capture) -> None:  # type: ignor
 
 
 def test_metadata_carries_class_and_gap_for_every_source(capture) -> None:  # type: ignore[no-untyped-def]
-    """FR-019: класс и остаточный разрыв — по каждому из семи источников, включая нулевые."""
+    """FR-019: класс и остаточный разрыв — по каждому из восьми источников, включая нулевые."""
     stamps = {s.source_code: s for s in capture.meta.sources}
     assert set(stamps) == set(CAPTURE_SOURCES)
     for stamp in stamps.values():

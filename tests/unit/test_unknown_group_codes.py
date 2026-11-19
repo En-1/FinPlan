@@ -67,8 +67,8 @@ def test_invariants_still_reject_a_genuinely_broken_row() -> None:
     Без этой проверки предыдущая ничего не значила бы — она проходила бы и на инвариантах,
     выключенных целиком.
     """
-    assert "ЗаяФакт" not in CAPTURE_SOURCES
-    broken = [summary_row(source_code="ЗаяФакт")]
+    assert "Коррект" not in CAPTURE_SOURCES  # ЗаяФакт включён окном 151 — посторонний теперь Коррект
+    broken = [summary_row(source_code="Коррект")]
     codes = [v.code for v in check_rows(broken, "summary")]
     assert "INV-3" in codes
 

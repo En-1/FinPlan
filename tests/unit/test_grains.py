@@ -7,15 +7,20 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import date
 from decimal import Decimal
 
 from src.capture.analytic_groups import AnalyticGroup
+import pytest
+
 from src.capture.grains import by_source, fold, sort_canonically, totals
-from src.capture.model import EMPTY_GROUP_CODE
+from src.capture.model import CAPTURE_SOURCES, EMPTY_GROUP_CODE
 from src.capture.model import EMPTY_REF
+from src.extract.contractor_warehouse_attrs import KsAttr
 from src.models.tab_row import TabRow
 from src.transform.aggregate import aggregate
+from src.transform.channel import BUSINESS_RETAIL
 from src.transform.context import TransformContext
 
 GROUP_REF = b"\x11" * 16
@@ -26,11 +31,20 @@ CW_REF = b"\x55" * 16
 
 GROUPS = {GROUP_REF: AnalyticGroup(code="00002", name="Массовка")}
 
+# КС с розничным направлением бизнеса: канал «Розница» без авторезерва даёт заявочной
+# строке `use_flag = 1` (ветка 3 `compute_birom`) — иначе `ЗаяФакт` вылетал бы из `summary`
+# гашением `use_flag`, и тест состава проверял бы не состав, а признак запуска.
+CW_RETAIL = b"\x66" * 16
+RETAIL_KS = KsAttr(cw_ref=CW_RETAIL, kind="Склад", business_direction=BUSINESS_RETAIL)
 
-def _ctx() -> TransformContext:
-    """Пустой контекст: канал сведётся к «Остатки ОСП», признак отчётности — по правилам источника."""
+
+def _ctx(ks: dict[bytes, KsAttr] | None = None) -> TransformContext:
+    """Пустой контекст: канал сведётся к «Остатки ОСП», признак отчётности — по правилам источника.
+
+    `ks` — справочник КС: с розничным направлением бизнеса канал строки становится «Розница».
+    """
     return TransformContext(
-        ks_attr={},
+        ks_attr=ks or {},
         channel_flags={},
         shish={},
         nom_attrs={},
@@ -50,6 +64,7 @@ def _row(
     nomenclature: bytes | None = NOM_REF,
     period: date | None = date(2026, 8, 1),
     group: bytes | None = GROUP_REF,
+    cw_channel: bytes | None = None,
 ) -> TabRow:
     return TabRow(
         source=source,  # type: ignore[arg-type]
@@ -65,7 +80,7 @@ def _row(
         warehouse_sender_ref=None,
         auto_placement=None,
         auto_reservation=None,
-        cw_channel_ref=None,
+        cw_channel_ref=cw_channel,
         cw_field3_ref=CW_REF,
         actuality_date=None,
     )
@@ -124,28 +139,70 @@ def test_negative_quantity_never_reaches_the_capture() -> None:
     assert captured == []
 
 
-def test_sources_outside_the_seven_are_excluded_offline() -> None:
-    """FR-008 без БД: `ЗаяФакт` и `Коррект` не попадают в захват.
+def test_capture_sources_are_pinned_to_the_contract() -> None:
+    """REQ-1 (окно 151): состав захвата — ровно восемь источников контракта §4.3.
 
-    **Добавлено по находке `formula-verifier`:** исключение проверялось только рантайм-инвариантом
-    INV-3 и интеграционным тестом на живой БД. В CI без БД мутация «не исключать `ЗаяФакт`/`Коррект`»
-    проходила незамеченной — то есть защита существовала только в проде.
+    Пин литералом, а не «включает»: мутация «убрать `ЗаяФакт`» (возврат к семи) роняет
+    тест, как и девятое значение мимо контракта. Порядок — порядок блоков `#таб`
+    (`Выборка.sql`, Поле1): B4 `ЗаяФакт` встаёт между `ЗаяУтв` и `ЗаяНеСогл`. Прежняя
+    редакция (до 151) проверяла исключение `ЗаяФакт`/`Коррект` — защиту «только в проде»
+    закрыла находка `formula-verifier`; инверсию состава несёт следующий тест.
     """
-    ctx = _ctx()
+    assert CAPTURE_SOURCES == (
+        "ФактПлан", "ФактБрак", "ЗаяУтв", "ЗаяФакт", "ЗаяНеСогл",
+        "Остатки", "ОстаткиНепр", "ОстатокПланов",
+    )
+
+
+def test_zayafakt_is_captured_and_korrect_is_excluded_offline() -> None:
+    """FR-008 без БД, редакция окна 151: `ЗаяФакт` попадает в захват, `Коррект` — нет.
+
+    Инверсия прежнего правила: до 151 исключались оба. `ЗаяФакт` идёт с каналом «Розница»
+    (см. `RETAIL_KS`): заявочная строка получает `use_flag = 1` и доходит до `summary` —
+    без канала она вылетала бы из сводной гранулярности гашением `use_flag`, и ассерт
+    проверял бы признак запуска, а не состав. Мутация «исключить `ЗаяФакт` обратно»
+    обязана ронять тест в обеих гранулярностях.
+    """
+    ctx = _ctx(ks={CW_RETAIL: RETAIL_KS})
     rows = [
         _row(source="ФактПлан"),
-        _row(source="ЗаяФакт", period=date(2026, 9, 1)),
+        _row(source="ЗаяФакт", period=date(2026, 9, 1), cw_channel=CW_RETAIL),
         _row(source="Коррект", period=date(2026, 10, 1)),
     ]
     for grain in ("summary", "detail"):
         captured = fold(rows, ctx, GROUPS, grain).rows  # type: ignore[arg-type]
-        assert {r.source_code for r in captured} == {"ФактПлан"}, grain
+        assert {r.source_code for r in captured} == {"ФактПлан", "ЗаяФакт"}, grain
 
 
-def test_all_seven_sources_pass_through() -> None:
-    """Обратная сторона: ни один из семи не должен потеряться вместе с исключёнными."""
-    from src.capture.model import CAPTURE_SOURCES
+def test_zayafakt_rows_reach_summary_without_skipped_counter(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """REQ-2 (окно 151): строка `ЗаяФакт` в summary-результате; счётчик пропуска — только `Коррект`.
 
+    Счётчик `skipped_sources` виден из `fold` только логом свёртки; до 151 он считал
+    `ЗаяФакт` пропущенным источником. После включения строка обязана быть в результате,
+    а в счётчике — только реально исключённые. Инверсия ловит и обратную мутацию:
+    верни фильтр `ЗаяФакт` — источник снова появится в счётчике, и ассерт покраснеет.
+    """
+    ctx = _ctx(ks={CW_RETAIL: RETAIL_KS})
+    with caplog.at_level(logging.INFO, logger="finplan"):
+        result = fold(
+            [
+                _row(source="ЗаяФакт", period=date(2026, 9, 1), cw_channel=CW_RETAIL),
+                _row(source="Коррект", period=date(2026, 10, 1)),
+            ],
+            ctx,
+            GROUPS,
+            "summary",
+        )
+    assert {r.source_code for r in result.rows} == {"ЗаяФакт"}
+    skipped = " ".join(r.message for r in caplog.records if "Свёртка захвата" in r.message)
+    assert "Коррект=1" in skipped
+    assert "ЗаяФакт=" not in skipped
+
+
+def test_all_capture_sources_pass_through() -> None:
+    """Обратная сторона: ни один из восьми не должен потеряться вместе с исключёнными."""
     ctx = _ctx()
     rows = [
         _row(source=src, period=date(2026, 1 + i, 1))

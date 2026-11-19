@@ -79,7 +79,7 @@ def test_mass_fine_g_proportional_and_sign_matches_mass_g() -> None:
     Найдено на живом прогоне (T014, 2026-09-23): блок `Коррект` бывает ОТРИЦАТЕЛЬНЫМ (корректировка
     в минус) — контрактное «отрицательных и нулевых нет» было фактом ОДНОГО снимка (эталонный файл),
     а не структурным правилом (в PowerQuery нет фильтра на знак массы). Буквальный
-    `0 <= mass_fine_g <= mass_g` из F8.4 относится к ПУБЛИКУЕМОМУ капчуру (`CAPTURE_SOURCES`, семь
+    `0 <= mass_fine_g <= mass_g` из F8.4 относится к ПУБЛИКУЕМОМУ капчуру (`CAPTURE_SOURCES`, восемь
     источников), а `Коррект` в него не входит (`src/capture/model.py`, «Коррект исключён вместе с
     задокументированной дельтой +16,1 %») — конфликта с принятым соседями инвариантом здесь нет.
     """
@@ -93,7 +93,7 @@ def test_mass_fine_g_proportional_and_sign_matches_mass_g() -> None:
 
 
 def test_capture_sources_mass_fine_g_within_declared_invariant() -> None:
-    """Буквальный `0 <= mass_fine_g <= mass_g` (F8.4) — на подмножестве СЕМИ источников капчура."""
+    """Буквальный `0 <= mass_fine_g <= mass_g` (F8.4) — на подмножестве ВОСЬМИ источников капчура."""
     from src.capture.model import CAPTURE_SOURCES
 
     rows = [r for r in _build_rows() if r.block in CAPTURE_SOURCES]

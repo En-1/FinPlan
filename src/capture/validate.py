@@ -159,8 +159,8 @@ def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
         violations.append(
             Violation(
                 "INV-3",
-                f"источники вне состава семи: {_sample(bad_sources)}. "
-                "`ЗаяФакт` и `Коррект` исключены сознательно (контракт §4.3)",
+                f"источники вне состава восьми: {_sample(bad_sources)}. "
+                "`Коррект` исключён сознательно (контракт §4.3; `ЗаяФакт` включён окном 151)",
             )
         )
 
