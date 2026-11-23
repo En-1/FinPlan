@@ -256,6 +256,11 @@ _DIMENSION: tuple[SourceTable, ...] = (
     SourceTable("Справочники.ДоговорыКонтрагентов", "dimension", ("B6", "B9a", "ctx")),
     SourceTable("Справочники.Контрагенты", "dimension", ("B6", "ctx")),
     SourceTable("Справочники.Склады", "dimension", ("B6", "ctx")),
+    SourceTable(
+        "Справочники.ГруппировкиСкладов", "dimension", ("bal",),
+        note="окно 152: группировка склада — анти-фильтр ДопРозн и ветки «ОСП ТТ» таб2 "
+             "(фича 007); справочник синхронизирован в BI (замер 23.11)",
+    ),
     SourceTable("Справочники.Подразделения", "dimension", ("ctx",)),
     SourceTable("Справочники.Организации", "dimension", ("recon",)),
     SourceTable("Справочники.КлассификаторВидовПланов", "dimension", ("ctx",)),
