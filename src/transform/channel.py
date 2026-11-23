@@ -26,7 +26,8 @@ from src.config.resolved_params import (
 from src.models.tab_row import TabRow
 from src.transform.context import TransformContext
 
-# Склады.НаправлениеБизнеса — строковые значения (не GUID), params.md.
+# Значения НБ — строковые имена; GUID ссылки Склады.НаправлениеБизнеса резолвится справочником
+# Справочники.НаправленияБизнеса в #КСAttr (окно 153: колонка стала binary-GUID 23.11, было nvarchar).
 BUSINESS_RETAIL = "Розничное подразделение"  # @Розница
 BUSINESS_ECOM = "Интернет площадка (МП)"      # @ЕКОМ
 
