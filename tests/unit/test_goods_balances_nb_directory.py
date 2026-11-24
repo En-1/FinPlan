@@ -47,10 +47,13 @@ def _require_skl_nb_resolution(skl: str) -> None:
 
 
 def _require_dop_nb_resolution(dop: str) -> None:
-    """ДопРозн: LEFT JOIN справочника в обеих частях UNION; условия НБ — на имя справочника."""
+    """ДопРозн: LEFT JOIN справочника в обеих частях UNION; условия НБ — на имя справочника.
+    Окно 154: условия несут NULL-политику пустой ссылки (имя NULL ⇒ НЕ-Розница/НЕ-Еком,
+    ≡ 1С) — исключения @nb_ret/@nb_ecom живут внутри скобки OR, префикса AND больше нет."""
     assert dop.count(_NBB_JOIN) == 2, "LEFT JOIN справочника НБ — в ОБОИХ под-запросах ДопРозн"
-    assert "AND nbb.Наименование <> @nb_ret" in dop
-    assert "AND nbb.Наименование <> @nb_ecom" in dop
+    assert "nbb.Наименование IS NULL" in dop  # окно 154: пустая ссылка НБ входит в #dop
+    assert "nbb.Наименование <> @nb_ret" in dop
+    assert "nbb.Наименование <> @nb_ecom" in dop
     assert "s.НаправлениеБизнеса <> @" not in dop, "условия на сырое binary-поле всегда ложны"
 
 
@@ -72,8 +75,8 @@ def test_raw_field_regression_mutation_is_red() -> None:
         _require_skl_nb_resolution(skl)
 
     dop = _dop_into().replace(f"    {_NBB_JOIN}\n", "").replace(
-        "AND nbb.Наименование <> @nb_ret", "AND s.НаправлениеБизнеса <> @nb_ret"
-    ).replace("AND nbb.Наименование <> @nb_ecom", "AND s.НаправлениеБизнеса <> @nb_ecom")
+        "nbb.Наименование <> @nb_ret", "s.НаправлениеБизнеса <> @nb_ret"
+    ).replace("nbb.Наименование <> @nb_ecom", "s.НаправлениеБизнеса <> @nb_ecom")
     assert dop != _dop_into(), "мутация #dop не применилась"
     with pytest.raises(AssertionError):
         _require_dop_nb_resolution(dop)

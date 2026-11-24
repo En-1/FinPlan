@@ -476,6 +476,121 @@ def test_kzh_nullks_mirror_mutation_is_red() -> None:
         _require_nullks_counter_mirrors_b10(mutated)
 
 
+# --- Окно 154, предмет 1: NULL-политика НБ-условий #dop (пустая ссылка 1С) ----------------------
+
+
+def _dop_first_union_arm(phase1_sql: str) -> str:
+    """Первая часть UNION #dop — сегмент до UNION ALL (условия НБ есть только там, окно 153)."""
+    return phase1_sql.split("INTO #dop", 1)[1].split("UNION ALL", 1)[0]
+
+
+def _require_dop_nb_null_policy(phase1_sql: str) -> None:
+    """Окно 154: пустая ссылка НБ выгружена нулевым GUID — строки в справочнике нет → имя
+    NULL → «<> &Розница» = UNKNOWN ронял НБ-сироты (острова) из #dop; 1С для пустой ссылки
+    считает НЕ-Розница = ИСТИНА. NULL-политика: имя NULL ⇒ НЕ-Розница/НЕ-Еком."""
+    first_arm = _dop_first_union_arm(phase1_sql)
+    assert "(nbb.Наименование IS NULL" in first_arm, (
+        "НБ-сирота (пустая ссылка 1С, имя NULL) обязан входить в #dop"
+    )
+
+
+def test_dop_nb_orphan_enters_ret_area() -> None:
+    """Кейс 1: склад с НБ-сиротой (GUID-ноль, родитель « ТТ…») входит в #dop — NULL-имя
+    трактуется как НЕ-Розница/НЕ-Еком (сверка 135, корень 1: −10 542,45 г «Ост»)."""
+    _require_dop_nb_null_policy(gbs._PHASE1)
+
+
+def test_dop_nb_opt_stays_out_of_ret_branch() -> None:
+    """Кейс 2: склад с НБ = Оптовое проходит НБ-условия #dop, но НЕ входит в ret-ветку —
+    инвариант дедупа 147: #skl-строка (nb=opt) приоритетна, анти-соединение #obl отбрасывает
+    #dop-дубликат (иначе «Ост» РОЗН брал оптовую секцию дважды, сверка 135 класс А)."""
+    obl = gbs._PHASE1.split("INTO #obl", 1)[1].split(";", 1)[0]
+    assert "SELECT Ссылка, nb FROM #skl WHERE nb IN (@nb_opt, @nb_ret, @nb_ecom)" in obl
+    assert "NOT EXISTS (SELECT 1 FROM #skl k" in obl, (
+        "анти-соединение дедупа 147 обязано остаться — оптовая НБ не проходит в ret-ветку"
+    )
+
+
+def test_dop_nb_retail_excluded() -> None:
+    """Кейс 3: склад с НБ = Розничное не входит в #dop — исключение живо внутри NULL-политики
+    (`OR (<> @nb_ret AND <> @nb_ecom)`), не вынесено наружу и не снято."""
+    first_arm = _dop_first_union_arm(gbs._PHASE1)
+    assert (
+        "OR (nbb.Наименование <> @nb_ret AND nbb.Наименование <> @nb_ecom))" in first_arm
+    )
+
+
+def test_dop_nb_null_policy_mutation_is_red() -> None:
+    """Мутация «убрать IS NULL-ветку» (откат к жёстким <>): сироты снова выпадают из #dop —
+    пин NULL-политики обязан краснеть."""
+    mutated = gbs._PHASE1.replace(
+        "(nbb.Наименование IS NULL\n"
+        "           OR (nbb.Наименование <> @nb_ret AND nbb.Наименование <> @nb_ecom))",
+        "nbb.Наименование <> @nb_ret AND nbb.Наименование <> @nb_ecom",
+        1,
+    )
+    assert mutated != gbs._PHASE1, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_dop_nb_null_policy(mutated)
+
+
+# --- Окно 154, предмет 2: #kzh_real — полиморфный джойн основания (вид 0x2F36) ------------------
+
+
+def _kzh_real_block(phase1_sql: str) -> str:
+    """Блок #kzh_real фазы 1 целиком: от его SELECT до «;» — проекция (COALESCE/ks_ust) стоит
+    ДО INTO, условия и GROUP BY — после; маркер SELECT уникален в фазе 1."""
+    return phase1_sql.split("SELECT rt.СерияНоменклатуры AS ser,", 1)[1].split(";", 1)[0]
+
+
+def _require_kzh_real_polymorphic_base(phase1_sql: str) -> None:
+    """Окно 154: основания реализаций Джерум — вид 0x2F36 «УстановкаМестаХранения
+    СерийНоменклатуры» (замер 24.11: 89/89 документов, матча заявок нет) — адресат ks
+    читается полиморфно из обоих видов, как в 1С («Ссылка.ДокументОснование.
+    КонтрагентСклад»); джойн _ZAV промахивался у 100 % строк → ks NULL → класс −7 615,88 г."""
+    kzh_real = _kzh_real_block(phase1_sql)
+    assert (
+        f"LEFT JOIN {gbs._UST} ust2 ON ust2.Ссылка = rl.ДокументОснование" in kzh_real
+    )
+    assert "COALESCE(zv.КонтрагентСклад, ust2.КонтрагентСклад) AS ks" in kzh_real
+
+
+def test_kzh_real_installation_base_resolves_ks() -> None:
+    """Кейс 1: основание-установка резолвит ks из ust2 — джойн по ДокументОснование и
+    COALESCE подхватывает КонтрагентСклад установки, когда заявки нет (100 % строк 24.11)."""
+    _require_kzh_real_polymorphic_base(gbs._PHASE1)
+
+
+def test_kzh_real_zav_base_keeps_priority() -> None:
+    """Кейс 2: основание-заявка резолвит ks из zv — COALESCE ставит zv первым: приоритет
+    заявки сохранён, установка не перекрывает заявочный адресат (GUID уникален)."""
+    kzh_real = _kzh_real_block(gbs._PHASE1)
+    assert kzh_real.index("COALESCE(zv.КонтрагентСклад") < kzh_real.index(
+        "ust2.КонтрагентСклад)"
+    )
+
+
+def test_kzh_real_empty_ks_still_cut_by_branch_filter() -> None:
+    """Кейс 3: пустой КонтрагентСклад у обоих видов основания → ks IS NULL — фильтр 149
+    ветки 10 продолжает ловить (замер 24.11: 8 документов из 89, сырых 1 958,63 г — их
+    судьбу решит REQ-сверка, окно их не выпускает)."""
+    _require_b10_nullks_filter(dict(gbs._BRANCHES)["ПутиКЗХ"])
+
+
+def test_kzh_real_ust_join_mutation_is_red() -> None:
+    """Мутация «убрать джойн ust2» (откат к жёсткой заявке): адресация установок теряется —
+    пин полиморфного основания обязан краснеть."""
+    mutated = gbs._PHASE1.replace(
+        f"LEFT JOIN {gbs._UST} ust2 ON ust2.Ссылка = rl.ДокументОснование\n", ""
+    ).replace(
+        "COALESCE(zv.КонтрагентСклад, ust2.КонтрагентСклад) AS ks",
+        "zv.КонтрагентСклад AS ks",
+    )
+    assert mutated != gbs._PHASE1, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_kzh_real_polymorphic_base(mutated)
+
+
 # --- REQ-6: регресс контрольных сумм «Ост»/«Резерв» (синтетика, байт-в-байт) -------------------
 
 def _fixture_rows() -> list[gbs.GoodsBalanceRow]:

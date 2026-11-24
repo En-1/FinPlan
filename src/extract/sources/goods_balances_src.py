@@ -248,16 +248,24 @@ WHERE rn = 1;
 -- по #tabser остаётся в ветке 10: #tabser заполняется сериями веток 1–9 ПОСЛЕ фазы 1.
 -- ТекДата = MAX(Период) курсов — то же значение, что CTE `tek` каталога веток.
 DECLARE @kzh_from datetime2 = DATEADD(month, -1, (SELECT MAX(Период) FROM {_KURS}));
-SELECT rt.СерияНоменклатуры AS ser, zv.КонтрагентСклад AS ks
+-- Окно 154: ДокументОснование реализаций Джерум — полиморфно (замер 24.11: 89/89 документов
+-- вид 0x2F36 «УстановкаМестаХраненияСерийНоменклатуры», заявок нет) — адресат читается
+-- COALESCE-ом из обоих видов, как в 1С («Ссылка.ДокументОснование.КонтрагентСклад»); GUID
+-- 1С глобально уникален — двойного матча не бывает. ks_ust — служебный признак «ks взят из
+-- установки» для счётчика фазы 1 (наблюдаемость, одна строка лога).
+SELECT rt.СерияНоменклатуры AS ser,
+       COALESCE(zv.КонтрагентСклад, ust2.КонтрагентСклад) AS ks,
+       CASE WHEN ust2.КонтрагентСклад IS NOT NULL THEN 1 ELSE 0 END AS ks_ust
 INTO #kzh_real
 FROM {_REALT} rt
 JOIN {_REAL} rl ON rl.Ссылка = rt.Ссылка
 LEFT JOIN {_ZAV} zv ON zv.Ссылка = rl.ДокументОснование
+LEFT JOIN {_UST} ust2 ON ust2.Ссылка = rl.ДокументОснование
 WHERE rl.Дата > @kzh_from
   AND rl.Контрагент = @jerum
   AND rl.Проведен = 0x01
   AND rt.AdmDeleted IS NULL  -- у шапки Реализации AdmDeleted нет — только у ТЧ
-GROUP BY rt.СерияНоменклатуры, zv.КонтрагентСклад;
+GROUP BY rt.СерияНоменклатуры, zv.КонтрагентСклад, ust2.КонтрагентСклад;
 
 WITH {_OPT_H_CTE}
 SELECT pr.СерияНоменклатуры AS ser, SUM(pr.КоличествоШт) AS q
@@ -289,6 +297,10 @@ CREATE CLUSTERED INDEX IX_skl ON #skl (Ссылка);
 -- ГруппировкиСкладов синхронизирован в BI (замер 2026-11-23).
 -- Окно 153: НБ — binary-GUID, имя резолвится LEFT JOIN-ом Справочники.НаправленияБизнеса
 -- (обе части UNION); условия НБ — только в первой части, дословно из 1С (строки 31–32).
+-- Окно 154: пустая ссылка НБ выгружена репликатором нулевым GUID — строки с таким ключом в
+-- справочнике нет → имя NULL → «<> &Розница» в SQL даёт UNKNOWN и роняет НБ-сироты (острова),
+-- а 1С для пустой ссылки считает НЕ-Розница = ИСТИНА. NULL-политика: имя NULL ⇒ НЕ-Розница/
+-- НЕ-Еком (сверка 135, корень 1: −10 542,45 г «Ост» + 96,10 г «Пути» только-эталон).
 SELECT DISTINCT podn.Ссылка, @nb_ret AS nb
 INTO #dop
 FROM (
@@ -301,8 +313,8 @@ FROM (
     WHERE (s.Наименование LIKE N'%розн%'
             OR p.Наименование LIKE N'%розн%'
             OR pp.Наименование LIKE N' ТТ%')
-      AND nbb.Наименование <> @nb_ret
-      AND nbb.Наименование <> @nb_ecom
+      AND (nbb.Наименование IS NULL
+           OR (nbb.Наименование <> @nb_ret AND nbb.Наименование <> @nb_ecom))
       AND (gg.Наименование NOT LIKE N'Магазины ОСП%' OR gg.Наименование IS NULL)
     UNION ALL
     SELECT DISTINCT s.Родитель
@@ -384,6 +396,7 @@ UNION ALL SELECT N'#tpi', COUNT(*) FROM #tpi
 UNION ALL SELECT N'#rez', COUNT(*) FROM #rez
 UNION ALL SELECT N'#ust', COUNT(*) FROM #ust
 UNION ALL SELECT N'#kzh_real', COUNT(*) FROM #kzh_real
+UNION ALL SELECT N'#kzh_ustks', ISNULL(SUM(ks_ust), 0) FROM #kzh_real
 UNION ALL SELECT N'#kzh_sales', COUNT(*) FROM #kzh_sales
 UNION ALL SELECT N'#skl', COUNT(*) FROM #skl
 UNION ALL SELECT N'#dop', COUNT(*) FROM #dop
