@@ -40,6 +40,9 @@ TABLES_WITH_ADMDELETED: frozenset[str] = frozenset(
     "РегистрыНакопления.ТоварыВПути",
         "Справочники.Номенклатура_РазмерыИзделия",
         "Справочники.ДополнительныеРеквизитыДокументов_ДополнительныеРеквизиты",
+        # --- Фича 008 (grain sales): ДР реализаций — переопределитель Подразделения ветки 1
+        # (замер схемы 27.11; фильтр `dr.AdmDeleted IS NULL` — в ON-джойне sales_src) ---
+        "Документы.РеализацияТоваровУслуг.ДополнительныеРеквизиты",
     }
 )
 
@@ -59,6 +62,7 @@ def production_queries() -> dict[str, str]:
     from src.extract.reservations import build_reservations_sql
     from src.extract.sources.balances_src import build_balances_sql
     from src.extract.sources.plan_balances_src import build_b9a_sql, build_b9b_sql
+    from src.extract.sources.sales_src import build_sales_sql
 
     return {
         "B6/itogi": build_balances_sql(AS_OF, placement_from_docs=False, request_source="itogi"),
@@ -79,6 +83,10 @@ def production_queries() -> dict[str, str]:
         "US2/requests": REQUESTS_QUERY.format(cut=""),
         "US3/turnovers": PLAN_TURNOVERS_QUERY.format(cut=""),
         "US2/corrections": CORRECTIONS_QUERY.format(cut_qual="", cut_main=""),
+        # Фича 008 (grain sales): батч 4 веток — читает Продажи и ДР (обе с AdmDeleted,
+        # фильтры в WHERE/ON); гейту запрос обязан быть дан явно, иначе фильтр жил бы
+        # незамеченным (тот же урок, что резерв/US-выгрузки, окна 102/133).
+        "sales": build_sales_sql(),
     }
 
 

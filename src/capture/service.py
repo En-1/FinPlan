@@ -19,7 +19,7 @@ from __future__ import annotations
 import getpass
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
 import pyodbc
 
@@ -30,9 +30,11 @@ from src.capture.analytic_groups import (
 )
 from src.capture.fingerprint import checksums, fingerprint
 from src.capture.balances_grain import fold_balances
+from src.capture.sales_grain import fold_sales
 from src.capture.grains import fold
 from src.capture.model import (
     BALANCES_SOURCES,
+    SALES_SOURCES,
     CAPTURE_SOURCES,
     EMPTY_GROUP_CODE,
     UNRESOLVED_PERIOD,
@@ -51,7 +53,7 @@ from src.capture.readiness import (
     verdict,
 )
 from src.capture.store import CaptureStore
-from src.capture.validate import CaptureValidationError, assert_valid, check_balances_rows
+from src.capture.validate import CaptureValidationError, assert_valid, check_balances_rows, check_sales_rows
 from src.config.settings import AsOfThresholds, CaptureProbeSettings
 from src.config.source_registry import REGISTRY, SourceTable
 from src.models.errors import CaptureNotReadyError
@@ -64,6 +66,11 @@ from src.db.freshness import (
 )
 from src.models.freshness import AsOfDecision, SourceFreshness
 from src.extract.sources.goods_balances_src import GoodsBalanceRow, adm_deleted_counts
+from src.extract.sources.sales_src import (
+    SalesRow,
+    sales_adm_counts,
+    sales_future_cut_rows,
+)
 from src.models.tab_row import TabRow
 from src.transform.context import load_context
 
@@ -117,6 +124,16 @@ _SOURCE_TABLES: dict[str, tuple[str, ...]] = {
         "Документы.УстановкаМестаХраненияСерийНоменклатуры",
         "Документы.УстановкаМестаХраненияСерийНоменклатуры.Товары",
     ),
+    # --- grain `sales` (фича 008, контракт §4.7): таблицы домена факта продаж. Полиморфные
+    # шапки (Реализация/Возврат/Корректировка/ОРП) + ДР-переопределитель Подразделения. ---
+    "Продажи": (
+        "РегистрыНакопления.Продажи",
+        "Документы.РеализацияТоваровУслуг",
+        "Документы.РеализацияТоваровУслуг.ДополнительныеРеквизиты",
+        "Документы.ВозвратТоваровОтПокупателя",
+        "Документы.КорректировкаРеализации",
+        "Документы.ОтчетОРозничныхПродажах",
+    ),
     "Резерв": (
         "РегистрыНакопления.ТоварыНаСкладах2.Итоги",
         "РегистрыНакопления.РезервированиеТоваровСоСклада",
@@ -132,6 +149,7 @@ _GRAIN_SOURCES: dict[str, tuple[str, ...]] = {
     "summary": tuple(k for k in _SOURCE_TABLES if k in CAPTURE_SOURCES),
     "detail": tuple(k for k in _SOURCE_TABLES if k in CAPTURE_SOURCES),
     "balances": BALANCES_SOURCES,
+    "sales": SALES_SOURCES,
 }
 
 
@@ -466,6 +484,97 @@ def build_balances_capture(
     )
     return CaptureResult(meta=meta, rows=rows)
 
+def build_sales_capture(
+    conn: pyodbc.Connection,
+    tab_sales: list[SalesRow],
+    window: tuple[date, date],
+    decision: AsOfDecision,
+    freshness: tuple[SourceFreshness, ...],
+    thresholds: AsOfThresholds,
+    readiness: ReadinessVerdict,
+    applied_as_of: datetime | None,
+) -> CaptureResult:
+    """Собрать версию захвата grain `sales` из строк домена продаж (фича 008, §4.7).
+
+    Симметрично `build_balances_capture`, но зерно — запрос продаж: `period` несёт бакет
+    месяца факта (не `as_of`). AdmDeleted-гигиена и отсечённое окно будущих дат — счётчиками
+    в метаданные (наблюдаемость, симметрия 133); NULL-руб — INV-S4 перекрёстным пересчётом
+    (та же вторая точка против рассинхрона проводки, что INV-B4 у balances).
+    """
+    if decision.as_of is None:
+        raise CaptureRejected(readiness)
+
+    per_from, per_to = window
+    folded = fold_sales(tab_sales)
+    rows = folded.rows
+
+    if folded.null_rub_rows:
+        logger.warning(
+            "Факт продаж: строк захвата с NULL-СтоимостьРуб: %d из %d — нераспознанный вид "
+            "регистратора (мера не объявлена для строки, НЕ ноль); число в null_rub_rows",
+            folded.null_rub_rows, len(rows),
+        )
+    if folded.unrecognized_registrar_rows:
+        logger.warning(
+            "Факт продаж: исходных строк ветки 1 с нераспознанным видом регистратора: %d "
+            "(полиморфные джойны не нашли шапку; NULL-маска атрибутов)",
+            folded.unrecognized_registrar_rows,
+        )
+    adm = sales_adm_counts(conn, per_from, per_to)
+    adm_total = sum(adm.values())
+    if adm_total:
+        logger.info(
+            "AdmDeleted-гигиена домена продаж: отфильтровано %d строк (%s) — в payload их нет, "
+            "число видимо здесь, а не растворено (симметрия 133)",
+            adm_total, ", ".join(f"{k}={v}" for k, v in sorted(adm.items())),
+        )
+    cut = sales_future_cut_rows(conn, per_to)
+    if cut:
+        logger.info(
+            "Окно периода продаж: отсечено %d строк регистра с будущим Периодом (>= %s) — в "
+            "payload их нет, число в future_period_cut_rows",
+            cut, per_to,
+        )
+
+    sums = checksums(rows, "sales")
+    assert_valid(
+        rows,
+        "sales",
+        checksums=sums,
+        declared_as_of=decision.as_of,
+        applied_as_of=applied_as_of,
+    )
+    s4 = check_sales_rows(rows, null_rub_declared=folded.null_rub_rows)
+    if s4:
+        raise CaptureValidationError(
+            "захват sales отклонён:\n" + "\n".join(f"  - {v}" for v in s4),
+            tuple(s4),
+        )
+
+    meta = CaptureMeta(
+        as_of=decision.as_of,
+        grain="sales",
+        as_of_source=decision.source,
+        status="accepted",
+        row_count=len(rows),
+        fingerprint=fingerprint(rows, "sales"),
+        sources=_source_stamps(decision, freshness, thresholds, "sales"),
+        checksums=sums,
+        readiness=readiness,
+        created_at=server_now(conn),
+        created_by=getpass.getuser(),
+        tool_version=TOOL_VERSION,
+        empty_group_rows=folded.empty_group_rows,
+        null_rub_rows=folded.null_rub_rows,
+        future_period_cut_rows=cut,
+    )
+    logger.info(
+        "Захват собран: as_of=%s, grain=sales, строк=%d, отпечаток=%s",
+        meta.as_of, meta.row_count, meta.fingerprint[:12],
+    )
+    return CaptureResult(meta=meta, rows=rows)
+
+
 def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> dict[str, object]:
     """Паспорт УСПЕШНОГО прогона — то, что печатает `capture` и читает планировщик.
 
@@ -494,6 +603,8 @@ def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> 
         "negative_qty_rows": meta.negative_qty_rows,
         "zero_qty_rows": meta.zero_qty_rows,
         "metal_from_main_metal_rows": meta.metal_from_main_metal_rows,
+        "null_rub_rows": meta.null_rub_rows,
+        "future_period_cut_rows": meta.future_period_cut_rows,
         "checksums": {
             source: {
                 "row_count": c.row_count,
@@ -502,6 +613,8 @@ def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> 
                 # Окно 121: паспорт несёт чистоту. `null` — версия до сквозной проводимости
                 # (мера не объявлена); ноль был бы ложным «посчитано в ноль».
                 "mass_fine_g": str(c.sum_mass_fine_g) if c.mass_fine_declared else None,
+                # Фича 008 (§4.7): руб-мера; null = не объявлена для grain без неё.
+                "cost_rub": str(c.sum_rub) if c.sum_rub is not None else None,
             }
             for source, c in sorted(meta.checksums.items())
         },

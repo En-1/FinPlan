@@ -82,10 +82,34 @@ BALANCES_FIELDS: tuple[str, ...] = (
 )
 
 
+SALES_FIELDS: tuple[str, ...] = (
+    "period",
+    "source_code",
+    "contractor_ref",
+    "contract_type_d",
+    "channel",
+    "analytic_group_code",
+    "analytic_group_name",
+    "dept_group",
+    "nomenclature_ref",
+    "series_ref",
+    "use_flag",
+    "qty_pcs",
+    "mass_g",
+    "mass_fine_g",
+    "cost_rub",
+)
+#: `channel`/`analytic_group_*` в наборе ЕСТЬ (в отличие от balances — §4.6): у sales эти
+#: измерения существуют (ТипПодр и аналитгруппа — зерно запроса, §4.7). `mass_fine_g` несётся
+#: wire-None (мера не объявлена), `cost_rub` — nullable-мера (NULL-маска).
+
+
 def fields_for(grain: Grain) -> tuple[str, ...]:
     """Канонический набор полей гранулярности — единый источник для отпечатка и провода."""
     if grain == "balances":
         return BALANCES_FIELDS
+    if grain == "sales":
+        return SALES_FIELDS
     return _FIELDS
 
 
@@ -127,7 +151,7 @@ def wire_value(row: CaptureRow, name: str, grain: Grain | None = None) -> object
     Модель остаётся не-Optional `Decimal(0)` — «не объявлена» передаётся формой провода и меты,
     а не числом: «0.000» приёмник обязан отвергнуть (CHECK §6.2), пустая ячейка означает NULL.
     """
-    if grain == "balances" and name == "mass_fine_g":
+    if grain in ("balances", "sales") and name == "mass_fine_g":
         return None
     return getattr(row, name)
 
@@ -161,7 +185,7 @@ def checksums(rows: list[CaptureRow], grain: Grain | None = None) -> dict[str, C
     """
     # Масса в чистоте для balances не объявлена (мандат 121): NULL-ключ, ТЗ §8.2 — та же семантика
     # `mass_fine_declared=False`, что у версий до сквозной проводимости меры (окно 121).
-    fine_declared = grain != "balances"
+    fine_declared = grain not in ("balances", "sales")
     return {
         source: Checksum(
             row_count=len(source_rows),
@@ -169,6 +193,14 @@ def checksums(rows: list[CaptureRow], grain: Grain | None = None) -> dict[str, C
             sum_mass_g=sum((r.mass_g for r in source_rows), Decimal(0)),
             sum_mass_fine_g=sum((r.mass_fine_g for r in source_rows), Decimal(0)),
             mass_fine_declared=fine_declared,
+            # Фича 008 (§4.7): руб-мера — только для grain sales; None = «мера не объявлена»
+            # для остальных. NULL-строки (мера не объявлена для СТРОКИ) в сумму не входят
+            # и нулём не подменяются (INV-S2).
+            sum_rub=(
+                sum((r.cost_rub for r in source_rows if r.cost_rub is not None), Decimal(0))
+                if grain == "sales"
+                else None
+            ),
         )
         for source, source_rows in sorted(by_source(rows).items())
     }

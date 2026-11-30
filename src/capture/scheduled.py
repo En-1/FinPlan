@@ -51,6 +51,9 @@ EXIT_NOT_ARRIVED = 17  # тот же смысл, что у `CaptureNotReadyError
 #: Шаг товарных остатков (фича 007): основной слепок прошёл, остатки — нет. Код отдельный от
 #: capture-кодов, чтобы журнал и сторож различали, ЧТО именно в прогоне не состоялось.
 EXIT_BALANCES_FAILED = 32
+#: Шаг факта продаж (фича 008): основной слепок и остатки прошли, продажи — нет. Код отдельный —
+#: та же причина, что у balances-шага: журнал и сторож различают, ЧТО именно в прогоне не состоялось.
+EXIT_SALES_FAILED = 33
 
 DEFAULT_JOURNAL_PATH = "out/sync-journal.jsonl"
 JOURNAL_SCHEMA = 1
@@ -531,6 +534,25 @@ def _resolve_balances(env: dict[str, str]) -> bool:
     return env.get("CI_PIPELINE_SOURCE") == "schedule"
 
 
+def _resolve_sales(env: dict[str, str]) -> bool:
+    """Запускать ли шаг факта продаж (фича 008). Регулярный прогон (schedule) — ДА: расписание
+    домена — «тем же поездом, после balances-шага» (ТЗ домена 2). Ручной — НЕТ: шаг тяжёлый
+    (скан Продаж за 2 месяца) и осознанно запускается командой `capture-sales` руками. Явное
+    `SALES_CAPTURE` перекрывает оба умолчания (симметрия `_resolve_publish`/`_resolve_balances`)."""
+    raw = env.get("SALES_CAPTURE", "").strip()
+    if raw:
+        return raw == "1"
+    return env.get("CI_PIPELINE_SOURCE") == "schedule"
+
+
+def sales_capture_argv(*, publish: bool) -> list[str]:
+    """Аргументы `finplan capture-sales` — без периодов: окно выгрузки от дня прогона (FR-002)."""
+    argv = [sys.executable, "-m", "src.cli", "capture-sales"]
+    if publish:
+        argv.append("--publish")
+    return argv
+
+
 def balances_capture_argv(*, publish: bool) -> list[str]:
     """Аргументы `finplan capture-balances` — без периодов: `derive_period` домену не нужен."""
     argv = [sys.executable, "-m", "src.cli", "capture-balances"]
@@ -679,6 +701,29 @@ def run(env: dict[str, str] | None = None) -> int:
                 ),
             )
             return b_rc if b_rc != 0 else EXIT_BALANCES_FAILED
+
+    # ── Шаг факта продаж (фича 008, этап 4 домен 2): ПОСЛЕ успешного balances-шага.
+    # Неудача не затирает результаты предыдущих шагов: своя запись журнала и свой код возврата.
+    if _resolve_sales(env):
+        s_argv = sales_capture_argv(publish=publish)
+        s_rc = subprocess.run(s_argv, check=False).returncode  # noqa: S603 — argv из своих констант
+        s_meta, s_meta_error = _safe_latest(store, "sales")
+        if s_rc == 0 and s_meta is not None:
+            s_record = build_record(
+                recorded_at=now, status="sales_ok", arrival=arrival, window=window,
+                meta=s_meta, capture_exit_code=s_rc,
+            )
+            append_record(journal, s_record)
+        else:
+            append_record(
+                journal,
+                build_record(
+                    recorded_at=now, status="sales_failed", arrival=arrival, window=window,
+                    meta=s_meta, capture_exit_code=s_rc,
+                    reason=s_meta_error or "sales_capture_failed",
+                ),
+            )
+            return s_rc if s_rc != 0 else EXIT_SALES_FAILED
 
     if record["status"] == "moment_signal":
         return EXIT_MOMENT_SIGNAL

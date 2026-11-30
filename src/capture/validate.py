@@ -14,6 +14,7 @@ from decimal import Decimal
 from src.capture.channels import REPORT_CHANNELS
 from src.capture.model import (
     BALANCES_SOURCES,
+    SALES_SOURCES,
     CAPTURE_SOURCES,
     UNRESOLVED_PERIOD,
     CaptureRow,
@@ -119,6 +120,74 @@ def check_balances_rows(
     return violations
 
 
+_SALES_REF_FIELDS = ("contractor_ref", "nomenclature_ref", "series_ref")
+
+
+def check_sales_rows(
+    rows: list[CaptureRow], null_rub_declared: int | None = None
+) -> list[Violation]:
+    """INV-S1, INV-S3, INV-S4 — инварианты строк grain `sales` (фича 008, контракт §4.7).
+
+    Существующие INV-1/INV-3/INV-9/INV-10 неприменимы к этому grain предметно: `channel` несёт
+    дословные литералы ТипПодр запроса (НЕ отчётные значения §4.5), источник домена один
+    (`Продажи`), сентинела периода не существует (бакет месяца всегда разрешим). Проверка
+    ветвится по grain в `check_rows` ДО этих инвариантов — иначе все три дали бы ложные
+    отказы на валидных строках.
+    """
+    violations: list[Violation] = []
+
+    bad_sources = {r.source_code for r in rows if r.source_code not in SALES_SOURCES}
+    if bad_sources:
+        violations.append(
+            Violation(
+                "INV-S1",
+                f"источники вне состава {{Продажи}} (контракт §4.7): {_sample(bad_sources)}. "
+                "Ветки запроса не кодируются (clarify 27.11: выводимы из зерна)",
+            )
+        )
+
+    bad_refs: list[str] = []
+    empty_group: list[str] = []
+    for row in rows:
+        for field in _SALES_REF_FIELDS:
+            value = getattr(row, field)
+            if value is not None and len(value) != 16:
+                bad_refs.append(f"{field}={value.hex()}")
+        # Контрагент/номенклатура/серия — обязательные измерения зерна (§4.7): их отсутствие —
+        # дефект проводки, а не свойство данных (fetch уже подставил сентинел 0x00…00).
+        if row.contractor_ref is None or row.nomenclature_ref is None or row.series_ref is None:
+            bad_refs.append("пустые contractor/nomenclature/series_ref (ожидался сентинел 0x00…00)")
+        # Группа объявлена NOT NULL (§4.7): отсутствие группы — сентинел '00000' в обеих
+        # колонках, не пустота (та же конвенция, что INV-10 ЗЗ-домена).
+        if not row.analytic_group_code or not row.analytic_group_name:
+            empty_group.append(f"{row.source_code}: пустые analytic_group_* (ожидался '00000')")
+    if bad_refs:
+        violations.append(
+            Violation("INV-S3", f"ссылочные поля sales-строк некорректны: {_sample(bad_refs)}")
+        )
+    if empty_group:
+        violations.append(
+            Violation(
+                "INV-S3",
+                f"у {len(empty_group)} строк пусты колонки группы: {_sample(empty_group)}. "
+                "Отсутствие группы обозначается сентинелом '00000' (§4.4), не пустотой",
+            )
+        )
+
+    if null_rub_declared is not None:
+        actual = sum(1 for r in rows if r.cost_rub is None)
+        if actual != null_rub_declared:
+            violations.append(
+                Violation(
+                    "INV-S4",
+                    f"счётчик null_rub_rows={null_rub_declared} расходится со строками "
+                    f"(пересчёт по захвату: {actual}) — NULL-маска «мера не объявлена для "
+                    "строки» обязана быть видна в метаданных точно (симметрия zero_mass 121)",
+                )
+            )
+    return violations
+
+
 def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
     """INV-1, INV-3, INV-4, INV-6, INV-9, INV-10 — инварианты состава строк (INV-2 снят, см. ниже)."""
     violations: list[Violation] = []
@@ -128,6 +197,10 @@ def check_rows(rows: list[CaptureRow], grain: Grain) -> list[Violation]:
         # предметно (channel/analytic_group законно None, сентинела периода нет) — см. докстринг
         # `check_balances_rows`.
         return check_balances_rows(rows)
+    if grain == "sales":
+        # Собственные инварианты домена продаж (контракт §4.7): существующие INV-1/3/9/10
+        # неприменимы предметно — см. докстринг `check_sales_rows`.
+        return check_sales_rows(rows)
 
     bad_channels = {
         c for c in (r.channel for r in rows) if c is not None and c not in REPORT_CHANNELS
@@ -256,11 +329,16 @@ def check_checksums(
     actual_pcs: dict[str, Decimal] = {}
     actual_mass: dict[str, Decimal] = {}
     actual_fine: dict[str, Decimal] = {}
+    # Фича 008 (§4.7): руб-мера — только для grain sales (sum_rub не None = «объявлена»);
+    # NULL-строки в сумму не входят и нулём не подменяются (INV-S2).
+    actual_rub: dict[str, Decimal] = {}
     for row in rows:
         actual_rows[row.source_code] = actual_rows.get(row.source_code, 0) + 1
         actual_pcs[row.source_code] = actual_pcs.get(row.source_code, Decimal(0)) + row.qty_pcs
         actual_mass[row.source_code] = actual_mass.get(row.source_code, Decimal(0)) + row.mass_g
         actual_fine[row.source_code] = actual_fine.get(row.source_code, Decimal(0)) + row.mass_fine_g
+        if row.cost_rub is not None:
+            actual_rub[row.source_code] = actual_rub.get(row.source_code, Decimal(0)) + row.cost_rub
 
     violations: list[Violation] = []
     for source in sorted(set(actual_rows) | set(checksums)):
@@ -283,6 +361,10 @@ def check_checksums(
             or declared.sum_qty_pcs != actual_pcs[source]
             or declared.sum_mass_g != actual_mass[source]
             or fine_mismatch
+            or (
+                declared.sum_rub is not None
+                and declared.sum_rub != actual_rub.get(source, Decimal(0))
+            )
         ):
             declared_fine = (
                 "не объявлена" if not declared.mass_fine_declared else str(declared.sum_mass_fine_g)
@@ -291,7 +373,7 @@ def check_checksums(
                 Violation(
                     "INV-5",
                     f"{source}: объявлено строк={declared.row_count}, шт={declared.sum_qty_pcs}, "
-                    f"масса={declared.sum_mass_g}, чистота={declared_fine}; фактически "
+                    f"масса={declared.sum_mass_g}, чистота={declared_fine}, руб={declared.sum_rub}; фактически "
                     f"строк={actual_rows[source]}, шт={actual_pcs[source]}, масса={actual_mass[source]}, "
                     f"чистота={actual_fine[source]}",
                 )

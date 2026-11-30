@@ -55,7 +55,7 @@ import pytest
 from src.capture.grains import is_real_date, real_month_start
 from src.config import onec_conventions
 from src.config.onec_conventions import min_real_date_sql
-from src.extract.sources import fact_plan, plan_balances_src
+from src.extract.sources import fact_plan, plan_balances_src, sales_src
 from tests.support.mutations import LOGIC_COPIES, apply_symmetric
 
 #: Корень репозитория — пути от `cwd` делали бы скан полноты зелёным только при запуске из корня.
@@ -84,6 +84,7 @@ _DECLARED_PRODUCTIVE_TEXTS: dict[str, str] = {
     "B9a/register": "plan_balances_src",
     "B9a/docs": "plan_balances_src",
     "B9b": "plan_balances_src",
+    "sales": "sales_src",
 }
 
 
@@ -101,6 +102,7 @@ def productive_period_sql() -> dict[str, str]:
         "B9a/register": plan_balances_src.build_b9a_sql(None, from_docs=False),
         "B9a/docs": plan_balances_src.build_b9a_sql(None, from_docs=True),
         "B9b": plan_balances_src.build_b9b_sql(None),
+        "sales": sales_src.build_sales_sql(),
     }
 
 

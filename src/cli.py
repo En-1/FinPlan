@@ -1129,6 +1129,107 @@ def capture_balances_cmd(
     )
 
 
+@cli.command("capture-sales")
+@click.option("--publish", is_flag=True, default=False,
+              help="После локального сохранения опубликовать версию через сервис fin-plan "
+                   "(нужны FINPLAN_SERVICE_*)")
+@click.option("--sample-org", "sample_org", default=None,
+              help="Sample-срез литералом организации Е-ком (белый список трёх имён запроса) — "
+                   "быстрые прогоны окна; полный прогон на verify обязателен")
+@_capture_options
+def capture_sales_cmd(
+    grain: str, capture_dir: str | None,
+    probe_interval: float | None, probe_attempts: int | None, probe_deadline: float | None,
+    publish: bool, sample_org: str | None,
+) -> None:
+    """Этап 4, домен 2 (фича 008): захват факта продаж в grain `sales`.
+
+    Поток симметричен `capture-balances`: три проверки завершённости → единый `as_of`
+    (правило 12) → окно периода выгрузки от дня прогона (`[1-е прошлого, 1-е следующего)`,
+    FR-002) → 4 ветки запроса 1С одним батчем → свёртка по `sales_key` → INV-S → атомарное
+    сохранение. Периодов окон месяца ЗЕТ нет; гейты отсечки/гранулярности ЗЗ-формул не
+    применяются.
+
+    `--grain` игнорируется (команда всегда работает с `sales`): опция наследуется от общих
+    capture-опций ради единого набора флагов поезда.
+
+    Коды возврата: те же, что у `capture` (17 — готовность, 18 — инварианты).
+    """
+    from src.capture.publisher import CapturePublisher
+    from src.capture.service import (
+        build_sales_capture,
+        capture_passport,
+        check_readiness,
+        publish_local,
+    )
+    from src.capture.store import LocalCaptureStore
+    from src.capture.validate import CaptureValidationError, rejection_summary
+    from src.config.settings import (
+        load_capture_dir,
+        load_capture_probe_settings,
+        load_publisher_settings,
+    )
+    from src.extract.sources.sales_src import fetch_sales_rows, sales_window
+
+    configure_logging()
+    probe_settings = load_capture_probe_settings(probe_interval, probe_attempts, probe_deadline)
+    thresholds = load_as_of_thresholds(None, None)
+    store = LocalCaptureStore(load_capture_dir(capture_dir))
+    publisher_settings = load_publisher_settings() if publish else None
+
+    with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+        readiness, decision, freshness = check_readiness(
+            conn, probe_settings, thresholds, period_end=None
+        )
+        if readiness.overall == "failed":
+            previous = store.latest("sales")
+            logger.error(
+                "Захват продаж не выполнен. Действующая версия: %s",
+                f"as_of={previous.as_of}" if previous else "отсутствует",
+            )
+            raise CaptureRejected(readiness)
+
+        per_from, per_to = sales_window()
+        logger.info(
+            "capture-sales начат: as_of=%s (%s), окно периода [%s; %s), sample=%s",
+            decision.as_of, decision.source, per_from, per_to, sample_org or "нет",
+        )
+        tab_sales = fetch_sales_rows(conn, per_from, per_to, sample_org=sample_org)
+        try:
+            result = build_sales_capture(
+                conn, tab_sales, (per_from, per_to), decision, freshness, thresholds,
+                readiness, applied_as_of=decision.as_of,
+            )
+        except CaptureValidationError as exc:
+            click.echo(json.dumps(rejection_summary(exc), ensure_ascii=False, indent=2))
+            raise
+
+    meta = publish_local(store, result)
+
+    def report(published: dict[str, object] | None) -> None:
+        click.echo(json.dumps(capture_passport(meta, published), ensure_ascii=False, indent=2))
+
+    if publisher_settings is None:
+        report(None)
+        return
+
+    try:
+        with CapturePublisher(publisher_settings) as publisher:
+            outcome = publisher.publish(meta, result.rows)
+    except FinplanRunError as exc:
+        report({"error": f"{type(exc).__name__}: {exc}"})
+        raise
+    logger.info("Версия sales опубликована: capture_id=%d, %s",
+                outcome.capture_id, outcome.status_word)
+    report(
+        {
+            "capture_id": outcome.capture_id,
+            "created": outcome.created,
+            "unknown_group_codes": list(outcome.unknown_group_codes),
+        }
+    )
+
+
 @cli.command("capture-list")
 @click.option("--grain", type=click.Choice(["summary", "detail", "balances"]), default=None,
               help="Показать версии только этой гранулярности")

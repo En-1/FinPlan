@@ -13,7 +13,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-Grain = Literal["summary", "detail", "balances"]  # balances — товарные остатки (фича 007, контракт §4.6)
+Grain = Literal["summary", "detail", "balances", "sales"]  # balances — остатки (007, §4.6); sales — факт продаж (008, §4.7)
 
 #: Состояние версии. `pruned` — строки удалены ретенцией, **метаданные и контрольные суммы остались**
 #: (контракт §9: «после истечения ретенции от версии остаются метаданные и контрольные суммы —
@@ -103,6 +103,12 @@ CAPTURE_SOURCES: tuple[str, ...] = (
 #: Транзит (ОстТранз/ПутиТранз) и ПутиКЗХ входят литералами `Ост`/`Пути` исходника.
 BALANCES_SOURCES: tuple[str, ...] = ("Ост", "Пути", "Резерв")
 
+#: Источники grain `sales` (фича 008, контракт §4.7) — единый источник домена: ветки запроса
+#: (опт/Е-ком/Розница/интернет-покупатели) НЕ кодируются (clarify 27.11: метка ветки не вводится —
+#: выводима из зерна). Отдельный кортеж по той же причине, что `BALANCES_SOURCES`: INV-S1 проверяет
+#: состав версии по СВОЕМУ списку, и смешение списков сделало бы проверку молча неполной.
+SALES_SOURCES: tuple[str, ...] = ("Продажи",)
+
 
 def as_ref(value: bytes | None) -> bytes:
     """Ссылка для записи в захват: `None` → пустая ссылка, иначе — ровно 16 байт."""
@@ -159,6 +165,15 @@ class CaptureRow:
     wh_type: str | None = None               # ТипСклад (таб2: опт-классификация | направление)
     wh_type_rest: str | None = None          # ТипСкладОст; NULL допустим по построению таб2
 
+    # --- grain sales (фича 008, контракт §4.7) — заполняются ТОЛЬКО в этом grain; в остальных
+    # равны None — измерения нет на гранулярности (§4.4). ---
+    contractor_ref: bytes | None = None      # контрагент строки (в.4 — ref группы «Интернет покупатели»)
+    dept_group: str | None = None            # ПодразделениГруппа: Остатки ОСП | Остатки Выст | СУ; NULL для веток 2–4
+    #: Мера в рублях (СтоимостьРуб запроса): в.1 Стоимость×Курс÷Кратность, в.2–4 Стоимость как
+    #: есть. None — NULL по построению источника (нераспознанный вид регистратора): «мера не
+    #: объявлена для строки», НЕ ноль (§4.2.2/§4.7); видна в счётчике null_rub_rows.
+    cost_rub: Decimal | None = None
+
     @property
     def summary_key(self) -> tuple[object, ...]:
         return (
@@ -194,11 +209,28 @@ class CaptureRow:
             self.wh_type_rest,
         )
 
+    @property
+    def sales_key(self) -> tuple[object, ...]:
+        """Ключ grain `sales` (контракт §4.7): зерно запроса 1С; период = бакет месяца факта."""
+        return (
+            self.period,
+            self.source_code,
+            self.contractor_ref,
+            self.contract_type_d,
+            self.channel,
+            self.analytic_group_code,
+            self.dept_group,
+            self.nomenclature_ref,
+            self.series_ref,
+        )
+
     def key(self, grain: Grain) -> tuple[object, ...]:
         if grain == "summary":
             return self.summary_key
         if grain == "balances":
             return self.balances_key
+        if grain == "sales":
+            return self.sales_key
         return self.detail_key
 
 
@@ -237,6 +269,12 @@ class Checksum:
     #: на `None`. INV-5 чистоту необъявленных версий не проверяет, а объявленный ноль — обязан,
     #: иначе «меры не было» и «мера честно посчитана в ноль» снова стали бы неразличимы.
     mass_fine_declared: bool = True
+
+    #: Фича 008 (§4.7): сумма меры `cost_rub` по источнику. `None` — мера НЕ ОБЪЯВЛЕНА для этого
+    #: grain (summary/detail/balances её не несут) — семантика та же, что у `mass_fine_declared`,
+    #: но значением. NULL-строки (мера не объявлена для СТРОКИ) в сумму не входят и нулём не
+    #: подменяются (INV-S2).
+    sum_rub: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -362,6 +400,15 @@ class CaptureMeta:
     negative_qty_rows: int = 0
     #: Окно 141: нулевые остатки (шт=0, масса=0) balances — пустые строки, в захват не едут.
     zero_qty_rows: int = 0
+
+    #: Grain `sales` (фича 008, §4.7): строки с NULL-мерой `cost_rub` — «мера не объявлена для
+    #: строки» (нераспознанный вид регистратора), НЕ ноль; счётчик обязан сходиться со строками
+    #: (INV-S4, симметрия zero_mass_rows окна 121).
+    null_rub_rows: int = 0
+    #: Строки регистра с Периодом за верхней границей окна выгрузки (будущие даты документов;
+    #: замер 26.11: 2026-12-05, 2027-07-07) — отсечены полуоткрытым интервалом, в payload не
+    #: едут; наблюдаемость, не молчание.
+    future_period_cut_rows: int = 0
 
     #: А1 (окно 131): сколько строк захвата получило ДОЛЮ чистоты fallback по
     #: `Номенклатура.ОсновнойМеталл` — битая группа (имя-карман №6, `UNRESOLVED_GROUP_POCKET`)

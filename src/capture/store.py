@@ -99,6 +99,9 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
         # А1 (окно 131): битая группа — металл fallback из `ОсновнойМеталл`. Версиям до окна ключа
         # нет; чтение ниже даёт 0 той же конвенцией, что и у остальных счётчиков.
         "metal_from_main_metal_rows": meta.metal_from_main_metal_rows,
+        # Фича 008: NULL-руб и отсечённое окно — конвенция видимости та же.
+        "null_rub_rows": meta.null_rub_rows,
+        "future_period_cut_rows": meta.future_period_cut_rows,
         "sources": [
             {**asdict(s), "vintage": s.vintage.isoformat() if s.vintage else None}
             for s in meta.sources
@@ -108,6 +111,8 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
                 "row_count": c.row_count,
                 "sum_qty_pcs": str(c.sum_qty_pcs),
                 "sum_mass_g": str(c.sum_mass_g),
+                # Фича 008 (§4.7): руб-мера; null = «мера не объявлена» (grain без неё).
+                "sum_rub": (str(c.sum_rub) if c.sum_rub is not None else None),
                 # Окно 121: чистота — четвёртое слагаемое контрольных сумм. Ключа нет ТОЛЬКО у
                 # версий, записанных до окна: их повторная запись (ретенция, `prune_rows`) обязана
                 # оставаться legacy-версией — «мера не объявлена», а не «объявлен ноль».
@@ -173,6 +178,9 @@ def _meta_from_json(data: Any) -> CaptureMeta:
         # А1 (окно 131): битая группа — металл fallback из `ОсновнойМеталл`; версии до окна ключа
         # не имеют и читаются нулём — та же конвенция, что и у `zero_mass_rows` выше.
         metal_from_main_metal_rows=int(data.get("metal_from_main_metal_rows") or 0),
+        # Фича 008: версии до фичи ключей не имеют, читаются нулём (та же конвенция).
+        null_rub_rows=int(data.get("null_rub_rows") or 0),
+        future_period_cut_rows=int(data.get("future_period_cut_rows") or 0),
         sources=tuple(
             SourceStamp(
                 **{
@@ -193,6 +201,8 @@ def _meta_from_json(data: Any) -> CaptureMeta:
                 # Просто ноль без маркера был бы ложным «объявлен ноль».
                 sum_mass_fine_g=Decimal(c.get("sum_mass_fine_g") or 0),
                 mass_fine_declared=c.get("sum_mass_fine_g") is not None,
+                # Фича 008: руб-мера; отсутствующий ключ/null = «мера не объявлена».
+                sum_rub=(Decimal(c["sum_rub"]) if c.get("sum_rub") is not None else None),
             )
             for source, c in data["checksums"].items()
         },

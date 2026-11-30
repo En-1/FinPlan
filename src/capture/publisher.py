@@ -99,6 +99,10 @@ def columns_for(grain: Grain) -> tuple[str, ...]:
         # Фича 007 (§4.6): свой набор колонок — из единого источника `fingerprint.fields_for`
         # (тот же довод, что у SUMMARY/DETAIL: два списка разъехались бы молча).
         return fields_for("balances")
+    if grain == "sales":
+        # Фича 008 (§4.7): свой набор колонок — из единственного источника
+        # `fingerprint.fields_for` (тот же довод, что у balances: два списка разошлись бы молча).
+        return fields_for("sales")
     return SUMMARY_COLUMNS if grain == "summary" else DETAIL_COLUMNS
 
 
@@ -201,6 +205,13 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
     total_mass = sum((c.sum_mass_g for c in meta.checksums.values()), Decimal(0))
     # Окно 110 (Э1-Б, F8.4): контрольная сумма по mass_fine_g — рядом с существующими, тем же путём.
     total_mass_fine = sum((c.sum_mass_fine_g for c in meta.checksums.values()), Decimal(0))
+    # Фича 008 (§4.7): руб-мера — только для grain sales; None = «мера не объявлена» (ключ в
+    # checksums не едет — та же семантика, что у mass_fine_g у balances, ТЗ §8.2).
+    total_rub = (
+        sum((c.sum_rub for c in meta.checksums.values() if c.sum_rub is not None), Decimal(0))
+        if any(c.sum_rub is not None for c in meta.checksums.values())
+        else None
+    )
     return {
         "as_of": meta.as_of.isoformat(timespec="microseconds"),
         "grain": meta.grain,
@@ -213,7 +224,12 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
             # локального архива (`store`: ключ выпадает при `mass_fine_declared=False`).
             **(
                 {"mass_fine_g": normalize(total_mass_fine)}
-                if meta.grain != "balances"
+                if meta.grain not in ("balances", "sales")
+                else {}
+            ),
+            **(
+                {"cost_rub": normalize(total_rub)}
+                if total_rub is not None
                 else {}
             ),
         },
