@@ -567,6 +567,10 @@ def build_sales_capture(
         empty_group_rows=folded.empty_group_rows,
         null_rub_rows=folded.null_rub_rows,
         future_period_cut_rows=cut,
+        unrecognized_registrar_rows=folded.unrecognized_registrar_rows,
+        adm_deleted_rows=adm_total,
+        period_from=per_from,
+        period_to=per_to,
     )
     logger.info(
         "Захват собран: as_of=%s, grain=sales, строк=%d, отпечаток=%s",
@@ -605,6 +609,10 @@ def capture_passport(meta: CaptureMeta, published: dict[str, object] | None) -> 
         "metal_from_main_metal_rows": meta.metal_from_main_metal_rows,
         "null_rub_rows": meta.null_rub_rows,
         "future_period_cut_rows": meta.future_period_cut_rows,
+        "unrecognized_registrar_rows": meta.unrecognized_registrar_rows,
+        "adm_deleted_rows": meta.adm_deleted_rows,
+        "period_from": meta.period_from.isoformat() if meta.period_from else None,
+        "period_to": meta.period_to.isoformat() if meta.period_to else None,
         "checksums": {
             source: {
                 "row_count": c.row_count,

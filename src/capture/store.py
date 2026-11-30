@@ -102,6 +102,11 @@ def _meta_to_json(meta: CaptureMeta) -> dict[str, object]:
         # Фича 008: NULL-руб и отсечённое окно — конвенция видимости та же.
         "null_rub_rows": meta.null_rub_rows,
         "future_period_cut_rows": meta.future_period_cut_rows,
+        # Фича 008, круг 1 (verify): счётчики домена и окно периода — конвенция видимости та же.
+        "unrecognized_registrar_rows": meta.unrecognized_registrar_rows,
+        "adm_deleted_rows": meta.adm_deleted_rows,
+        "period_from": meta.period_from.isoformat() if meta.period_from else None,
+        "period_to": meta.period_to.isoformat() if meta.period_to else None,
         "sources": [
             {**asdict(s), "vintage": s.vintage.isoformat() if s.vintage else None}
             for s in meta.sources
@@ -181,6 +186,11 @@ def _meta_from_json(data: Any) -> CaptureMeta:
         # Фича 008: версии до фичи ключей не имеют, читаются нулём (та же конвенция).
         null_rub_rows=int(data.get("null_rub_rows") or 0),
         future_period_cut_rows=int(data.get("future_period_cut_rows") or 0),
+        # Фича 008, круг 1 (verify): версии до круга ключей не имеют — нули/None той же конвенцией.
+        unrecognized_registrar_rows=int(data.get("unrecognized_registrar_rows") or 0),
+        adm_deleted_rows=int(data.get("adm_deleted_rows") or 0),
+        period_from=(date.fromisoformat(data["period_from"]) if data.get("period_from") else None),
+        period_to=(date.fromisoformat(data["period_to"]) if data.get("period_to") else None),
         sources=tuple(
             SourceStamp(
                 **{

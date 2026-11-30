@@ -246,6 +246,12 @@ def meta_payload(meta: CaptureMeta) -> dict[str, Any]:
         # А1 (окно 131): счётчик битой группы — металл fallback из `ОсновнойМеталл`. Для версий до
         # окна ключа нет — читается нулём той же конвенцией, что и остальные счётчики.
         "metal_from_main_metal_rows": meta.metal_from_main_metal_rows,
+        "null_rub_rows": meta.null_rub_rows,
+        "future_period_cut_rows": meta.future_period_cut_rows,
+        "unrecognized_registrar_rows": meta.unrecognized_registrar_rows,
+        "adm_deleted_rows": meta.adm_deleted_rows,
+        "period_from": meta.period_from.isoformat() if meta.period_from else None,
+        "period_to": meta.period_to.isoformat() if meta.period_to else None,
             "tool_version": meta.tool_version,
             "created_at": meta.created_at.isoformat(),
             "readiness": {

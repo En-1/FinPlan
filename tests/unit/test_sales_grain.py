@@ -22,7 +22,7 @@ from src.capture.fingerprint import (
     normalize,
     wire_value,
 )
-from src.capture.model import EMPTY_GROUP_CODE, SALES_SOURCES, CaptureRow, Checksum
+from src.capture.model import EMPTY_GROUP_CODE, SALES_SOURCES, CaptureMeta, CaptureRow, Checksum
 from src.capture.publisher import columns_for, rows_csv
 from src.capture.retention import DEFAULT_LIMITS
 from src.capture.sales_grain import fold_sales, to_capture_row_sales
@@ -368,3 +368,48 @@ def test_scheduled_sales_flags_and_argv() -> None:
 
 def test_retention_sales_limit() -> None:
     assert DEFAULT_LIMITS["sales"] == 6  # старт от порядка величины; пересчёт от первого тела
+
+
+# --- Круг 1 (verify): счётчики домена и окно периода в метаданных ----------------------------------
+
+
+def _sales_meta(**kw: object) -> "CaptureMeta":
+    from src.capture.model import CheckResult, ReadinessVerdict
+
+    def _check(name: str) -> CheckResult:
+        return CheckResult(name=name, status="passed", detail="")
+
+    base: dict[str, object] = dict(
+        as_of=_AS_OF_DT, grain="sales", as_of_source="test", status="accepted",
+        row_count=1, fingerprint="0" * 64, sources=(), checksums={},
+        readiness=ReadinessVerdict(
+            stability=_check("stability"), propagation=_check("propagation"),
+            thresholds=_check("thresholds"), decided_at=_AS_OF_DT,
+        ),
+        created_at=_AS_OF_DT, created_by="test", tool_version="test",
+        null_rub_rows=1, future_period_cut_rows=2, unrecognized_registrar_rows=3,
+        adm_deleted_rows=4, period_from=date(2026, 10, 1), period_to=date(2026, 12, 1),
+    )
+    base.update(kw)
+    return CaptureMeta(**base)  # type: ignore[arg-type]
+
+
+def test_capture_meta_sales_counters_and_window_in_passport() -> None:
+    """Круг 1 (verify, must_fix 1–2): счётчики и окно едут в паспорт версии."""
+    from src.capture.service import capture_passport
+
+    passport = capture_passport(_sales_meta(), None)
+    assert passport["null_rub_rows"] == 1
+    assert passport["future_period_cut_rows"] == 2
+    assert passport["unrecognized_registrar_rows"] == 3
+    assert passport["adm_deleted_rows"] == 4
+    assert passport["period_from"] == "2026-10-01"
+    assert passport["period_to"] == "2026-12-01"
+
+
+def test_capture_meta_sales_fields_default_for_legacy() -> None:
+    """Поля с умолчаниями: прочие grain их не несут (None/0), legacy-чтение не ломается."""
+    meta = _sales_meta(unrecognized_registrar_rows=0, adm_deleted_rows=0,
+                       period_from=None, period_to=None)
+    assert meta.period_from is None
+    assert meta.adm_deleted_rows == 0
