@@ -4,7 +4,8 @@
 БАЗА: 7ac892f (opening 156; диапазон инкремента гейтов: 7ac892f..0dcb7a6)
 ФАЗА: реализация, завершена (код/контракты/тесты T001–T021; приёмка T015–T017/T022–T024 —
       внешний триггер: эталон оператора и деплой соседей)
-SHA: 0dcb7a6 (инкремент: 893d0a7 src-реализация, 2565c8a контракты/ТЗ/трассы, 0dcb7a6 приёмка кода)
+SHA: 734164f (инкремент: 893d0a7 src-реализация, 2565c8a контракты/ТЗ/трассы, 0dcb7a6 приёмка
+      кода, 734164f круг 1 правок verify)
 ТЕСТЫ: .venv/Scripts/pytest.exe -m "not data_dependent" -n auto -q -> 1127 passed / 0 failed /
   1 skipped + 52 deselected (3280,81 с, лог tmp/156-canon-final.log; скип назван:
   tests/unit/test_ci_config.py:248 — станционный, bash на Windows, существовал до правки, тот же
@@ -79,3 +80,10 @@ SHA: 0dcb7a6 (инкремент: 893d0a7 src-реализация, 2565c8a ко
 `publisher.py` (source_diagnostics), контракт §5 (+3 строки), spec/data-model/extension
 (именование счётчиков), тест `test_capture_meta_sales_counters_and_window_in_passport` (+2).
 Новый SHA инкремента — см. круг 2 (перезапуск).
+
+## Круг 2 (перезапуск канона, 30.11 вечер)
+
+Канон на `734164f`: `.venv/Scripts/pytest.exe -m "not data_dependent" -n auto -q` →
+**1129 passed / 0 failed / 1 skipped + 53 deselected** (2541,13 с; лог
+tmp/156-canon-round2.log; состав: 1127 круга-0 + 2 мета-теста). ruff/mypy чисты; тестовый
+модуль фичи 30/30. Гейты: verify круг 2 + review круг 1 — по инкременту `7ac892f..734164f`.
