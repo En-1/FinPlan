@@ -27,7 +27,7 @@ P3, US4 наблюдаемость — P3). ТЗ соседям (T003) выне�
 
 **Purpose**: параметры, контракт и ТЗ соседям — блокируют US1 (публикацию) и US2.
 
-- [ ] T001 Зафиксировать GUID-параметры домена с трассой: `src/config/resolved_params.py` —
+- [x] T001 Зафиксировать GUID-параметры домена с трассой: `src/config/resolved_params.py` —
   `CONTRACT_TYPE_WITH_BUYER` («СПокупателем», `9363c6f0a10557bf4822a55db4862286`, счёт-сверка
   26.11: ~473 686 всего / ~65 488 в оптовой иерархии), `SALES_DEPT_PROP` («свойство
   Подразделения реализаций», `94340025904c71d711e5fb21cb098254`, ~392 027 строк ДР),
@@ -38,12 +38,12 @@ P3, US4 наблюдаемость — P3). ТЗ соседям (T003) выне�
   ноль/чужие числа). Переиспользовать: `WHOLESALE_ROOT`, `CONTRACT_TYPE_WITH_TOLLER`. Обновить
   `specs/001-vygruzka-i-sverka-dannyh/params.md` тем же коммитом (требование докстринга
   resolved_params; автотеста нет — принцип I, enforce ревью).
-- [ ] T002 Внести аддитивное расширение в контракт `docs/contracts/capture-register-v1.md` по
+- [x] T002 Внести аддитивное расширение в контракт `docs/contracts/capture-register-v1.md` по
   содержанию `specs/008-sales-capture/contracts/sales-grain-extension.md`: §3 (grain `sales`),
   новый §4.7 (состав полей, NULL-семантика channel/dept_group/СтоимостьРуб, период = бакет
   месяца, source_code `'Продажи'`), §5 (КС/счётчики), §6 (INV-S), §9 (ретенция). Существующие
   разделы не менять.
-- [ ] T003 [P] ТЗ соседям (fin-plan) на приём grain `sales`:
+- [x] T003 [P] ТЗ соседям (fin-plan) на приём grain `sales`:
   `docs/issues/sales-capture-spec-for-finplan.md` по прецеденту
   `docs/issues/zayafakt-capture-spec-for-finplan.md`: имя grain; 2 новые колонки
   (`contractor_ref`, `dept_group`) + `СтоимостьРуб`; `source_code = 'Продажи'` (новое значение,
@@ -63,13 +63,13 @@ P3, US4 наблюдаемость — P3). ТЗ соседям (T003) выне�
 **Independent Test**: `capture --grain sales` на живой BI (sample-срез) → `capture_id`, паспорт с
 КС шт/г/руб; повтор → та же версия; канон зелёный.
 
-- [ ] T004 [P] [US1] Расширить модель grain: `src/capture/model.py` — `Literal` += `'sales'`;
+- [x] T004 [P] [US1] Расширить модель grain: `src/capture/model.py` — `Literal` += `'sales'`;
   `SALES_SOURCES = ("Продажи",)` отдельным кортежем (образец `BALANCES_SOURCES :100-104` — INV
   проверяет состав по СВОЕМУ списку); поля `contractor_ref` (binary(16)), `dept_group`
   (nvarchar(30)), `СтоимостьРуб` (numeric(18,2)) с `default = None` (прецедент detail/balances-only
   полей); `sales_key` по data-model §1; диспетчер `key()` (`:197`). Payload/ключи существующих
   grain не трогать.
-- [ ] T005 [P] [US1] Создать источник `src/extract/sources/sales_src.py`: T-SQL 4 веток запроса
+- [x] T005 [P] [US1] Создать источник `src/extract/sources/sales_src.py`: T-SQL 4 веток запроса
   `out/Запрос1с_Продажи.txt` дословно (research §1: UNION ALL четырёх SELECT'ов; CTE иерархий
   `&оптовая_торговля`/`&Интернет_покупатели`; ветка 1 — LEFT JOIN ДР реализаций по
   `SALES_DEPT_PROP`, РегистраторГрузополучатель по иерархии, СтоимостьРуб =
@@ -85,27 +85,27 @@ P3, US4 наблюдаемость — P3). ТЗ соседям (T003) выне�
   код+имя (джойн справочника); гигиена AdmDeleted (где колонка есть) + счётчики; нераспознанные
   виды регистраторов → NULL-маска + счётчик; `future_period_cut_rows`; защита деления (Кратность
   NULL/0 в ветке 1 → отказ с причиной); `SalesRow`-dataclass → `fetch_sales_rows()`.
-- [ ] T006 [P] [US1] Создать `src/capture/sales_grain.py` (образец `balances_grain.py:29-121`):
+- [x] T006 [P] [US1] Создать `src/capture/sales_grain.py` (образец `balances_grain.py:29-121`):
   `to_capture_row_sales` (маппинг полей research §2 / data-model §1: period=бакет,
   source_code='Продажи', channel=ТипПодр, analytic_group_*, contractor_ref, dept_group,
   contract_type_d=СДавальцем-бит, qty_pcs/mass_g/СтоимостьРуб, use_flag=True, сентинелы
   `as_ref`); `fold_sales` + счётчики (`null_rub_rows`, нераспознанные, сентинелы); существующие
   ветки не менять.
-- [ ] T007 [P] [US1] INV-инварианты `src/capture/validate.py`: INV-S1 состав source_code =
+- [x] T007 [P] [US1] INV-инварианты `src/capture/validate.py`: INV-S1 состав source_code =
   {`Продажи`} (свой кортеж); INV-S2 КС шт/г/руб ↔ строки (NULL-руб не считается нулём,
   симметрично INV-5/INV-B2); INV-S3 `contractor_ref`/`nomenclature_ref`/`series_ref` — 16 байт,
   пустые только сентинелом; INV-S4 NULL-маска ↔ `null_rub_rows`. Ветка `if grain == "sales"`
   (образец `:126-130`), подключение в `check_rows`.
-- [ ] T008 [P] [US1] Отпечаток и провод: `src/capture/fingerprint.py` — `SALES_FIELDS` отдельным
+- [x] T008 [P] [US1] Отпечаток и провод: `src/capture/fingerprint.py` — `SALES_FIELDS` отдельным
   кортежем (прецедент `BALANCES_FIELDS :63-89` — не удлинять каноническую строку существующих
   grain), `fields_for('sales')`, `wire_value` для `СтоимостьРуб`; `src/capture/publisher.py` —
   `columns_for('sales')` (`:96-102`); `mass_fine_declared = False` в метаданных.
-- [ ] T009 [US1] Сервис-слой: `src/capture/service.py` — `_SOURCE_TABLES` (`:79-126`) блок sales
+- [x] T009 [US1] Сервис-слой: `src/capture/service.py` — `_SOURCE_TABLES` (`:79-126`) блок sales
   (Продажи, ДР, шапки Реализация/Возврат/Корректировка/ОРП), `_GRAIN_SOURCES` (`:128-135`) —
   состав источников версии по grain; `build_sales_capture` по образцу
   `build_balances_capture :388-465` (паспорт: КС row_count/sum_qty_pcs/sum_mass_g/sum_rub,
   счётчики, SourceStamp, окно периода в метаданных); `as_of` по правилу 12 — механику не менять.
-- [ ] T010 [P] [US1] Реестр источников `src/config/source_registry.py`: `РегистрыНакопления.Продажи`
+- [x] T010 [P] [US1] Реестр источников `src/config/source_registry.py`: `РегистрыНакопления.Продажи`
   (`:230`) блок `("bal",)` → `("bal", "sales")`; новая запись
   `Документы.РеализацияТоваровУслуг.ДополнительныеРеквизиты` (fact, `("sales",)`, образец ДР-записей
   `:190-193`); шапки `Документы.ВозвратТоваровОтПокупателя`, `Документы.КорректировкаРеализации` —
@@ -113,22 +113,22 @@ P3, US4 наблюдаемость — P3). ТЗ соседям (T003) выне�
   `"sales"`; dimensions (Подразделения, ДоговорыКонтрагентов, НоменклатурныеГруппы,
   АналитическиеГруппы, Организации, Валюты) — по факту использования; константы `TABLE_*`
   (`:45-56`); гейты `tests/unit/test_source_registry.py` (dimensions не в as_of и т.п.) — зелёные.
-- [ ] T011 [US1] CLI: `src/cli.py` — `--grain sales` в Choice (`:866-868`) или отдельная команда
+- [x] T011 [US1] CLI: `src/cli.py` — `--grain sales` в Choice (`:866-868`) или отдельная команда
   по образцу `capture-balances` (`:1039-1130`); гейты отсечки/гранулярности по образцу `:962-974`;
   `build_tab` из `sales_src`, `build_capture` + `CaptureValidationError` → `rejection_summary`,
   `publish_local`.
-- [ ] T012 [US1] Шаг поезда: `src/capture/scheduled.py` — запуск слепка продаж ПОСЛЕ успешного
+- [x] T012 [US1] Шаг поезда: `src/capture/scheduled.py` — запуск слепка продаж ПОСЛЕ успешного
   balances-шага (точка `:661-681`), env-флаг `SALES_CAPTURE` (стиль `_resolve_balances :523-531`),
   журнал `build_record`, свой exit-код (по образцу `EXIT_BALANCES_FAILED :53`); стенд-прогон
   расписания — в приёмке.
-- [ ] T013 [US1] Тесты US1 (`tests/unit/`): INV-S1..S4 (ломается ровно один код, видимость через
+- [x] T013 [US1] Тесты US1 (`tests/unit/`): INV-S1..S4 (ломается ровно один код, видимость через
   `rejection_summary` — образец `test_inv9_observability.py`); счётчики `null_rub_rows`/
   нераспознанных/сентинелов (мок `fetch_all` в модуле-владельце — образец
   `test_zero_mass_counters.py:51-59`); `sales_grain` (маппинг/ключ/нетто-свёртка возвратов);
   `SALES_FIELDS`/`columns_for('sales')` и payload существующих grain неизменен
   (`test_publish_wiring.py`, `tests/contract/test_publish_payload.py`); идемпотентность; шаг
   поезда (`test_scheduled_capture.py`, БД не нужна). Канон зелёный, рост назван числом.
-- [ ] T014 [US1] Мутационное зондирование (принцип X, конституция): для нового кода
+- [x] T014 [US1] Мутационное зондирование (принцип X, конституция): для нового кода
   (sales_src/SalesRow-маппинг/INV-S/счётчики) — назвать мутации, показать красные/выжившие,
   симметрия наблюдаемости; критерий приёмки — в заморозке implement-окна.
 
@@ -170,17 +170,17 @@ P3, US4 наблюдаемость — P3). ТЗ соседям (T003) выне�
 **Independent Test**: паспорт прогона несёт счётчики; data-freshness.md содержит таблицы sales;
 ретенция задана числом от замера.
 
-- [ ] T018 [P] [US4] `docs/data-freshness.md`: таблицы домена sales в перечень каденций (классы из
+- [x] T018 [P] [US4] `docs/data-freshness.md`: таблицы домена sales в перечень каденций (классы из
   T010; замер свежести 26.11: Продажи 15:00 · ДР 15:32 · ОРП 15:12 · договоры 15:35), сверка
   каденции с существующими (утренний батч).
-- [ ] T019 [US4] Ретенция: `src/capture/retention.py` — `DEFAULT_LIMITS["sales"]` от замера
+- [x] T019 [US4] Ретенция: `src/capture/retention.py` — `DEFAULT_LIMITS["sales"]` от замера
   фактического тела первого прогона (CSV.gz; старт 6 версий по порядку величины — balances 6 при
   376 тыс. строк); пиннинг сохраняется.
-- [ ] T020 [P] [US4] Реестр допущений: строки нового домена тем же коммитом (аналитгруппа в зерне
+- [x] T020 [P] [US4] Реестр допущений: строки нового домена тем же коммитом (аналитгруппа в зерне
   — решение 27.11 с обоснованием; метка ветки не вводится — выводимость; нетто-семантика возвратов;
   NULL-маска СтоимостьРуб; ветка 4 — ref группы вместо литерала; фильтр ВидДоговора — no-op на
   живых данных, оставлен дословно).
-- [ ] T021 [US4] ФЗ-контроль аналитгруппы (data-model §5): `tests/integration/` (метка
+- [x] T021 [US4] ФЗ-контроль аналитгруппы (data-model §5): `tests/integration/` (метка
   `data_dependent`, живая BI) — для каждой номенклатуры аналитгруппа единственна; нарушение ФЗ →
   сигнал владельцу (мастер-данные), не молчаливая правка.
 
