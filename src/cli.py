@@ -875,6 +875,10 @@ def _capture_options(f: Callable[..., None]) -> Callable[..., None]:
                      help="Число проб стабильности (по умолчанию 10)")(f)
     f = click.option("--probe-deadline", "probe_deadline", type=float, default=None,
                      help="Предел ожидания завершения батча, мин (по умолчанию 45)")(f)
+    f = click.option("--readiness", "readiness_path", default=None,
+                     help="Готовый вердикт readiness (файл-бандл поезда): пробы/скан свежести НЕ "
+                          "выполняются, as_of фиксирован бандлом; устаревший бандл — осознанный "
+                          "повтор старого среза, не «почти свежий» прогон")(f)
     return f
 
 
@@ -894,7 +898,7 @@ def capture_cmd(
     date0: datetime, date1: datetime, date2: datetime, date3: datetime, today_: datetime | None,
     shipping_end1: datetime, shipping_end2: datetime, grain: str, capture_dir: str | None,
     probe_interval: float | None, probe_attempts: int | None, probe_deadline: float | None,
-    publish: bool,
+    publish: bool, readiness_path: str | None,
 ) -> None:
     """Этап 2.5: захват входных данных отчёта в версию регистра выборки.
 
@@ -904,14 +908,16 @@ def capture_cmd(
 
     Коды возврата: 0 — версия принята · 17 — готовность BI не подтверждена (версия не создана,
     предыдущая цела) · 18 — состав захвата недопустим · 11/12 — свежесть/давность (фича 003).
+    С `--readiness <бандл>` готовность принимается из файла поезда без повторных проб: `as_of`
+    фиксирован бандлом (М2, specs/009-*/contracts/cli-readiness-bundle.md).
     """
     from src.capture.analytic_groups import load_register_groups
     from src.capture.publisher import CapturePublisher
     from src.capture.service import (
         build_capture,
         capture_passport,
-        check_readiness,
         publish_local,
+        resolve_readiness,
     )
     from src.capture.store import LocalCaptureStore
     from src.capture.validate import CaptureValidationError, rejection_summary
@@ -939,8 +945,8 @@ def capture_cmd(
         period = _period_params(
             date0, date1, date2, date3, shipping_end1, shipping_end2, conn, today_
         )
-        readiness, decision, freshness = check_readiness(
-            conn, probe_settings, thresholds, period_end=period.date3
+        readiness, decision, freshness = resolve_readiness(
+            conn, probe_settings, thresholds, readiness_path, period_end=period.date3
         )
         if readiness.overall == "failed":
             previous = store.latest(cast(Grain, grain))
@@ -1044,7 +1050,7 @@ def capture_cmd(
 def capture_balances_cmd(
     grain: str, capture_dir: str | None,
     probe_interval: float | None, probe_attempts: int | None, probe_deadline: float | None,
-    publish: bool,
+    publish: bool, readiness_path: str | None,
 ) -> None:
     """Этап 4, домен 1 (фича 007): захват товарных остатков в grain `balances`.
 
@@ -1057,13 +1063,15 @@ def capture_balances_cmd(
     capture-опций ради единого набора флагов поезда.
 
     Коды возврата: те же, что у `capture` (17 — готовность, 18 — инварианты).
+    С `--readiness <бандл>` готовность принимается из файла поезда без повторных проб: `as_of`
+    фиксирован бандлом (М2, specs/009-*/contracts/cli-readiness-bundle.md).
     """
     from src.capture.publisher import CapturePublisher
     from src.capture.service import (
         build_balances_capture,
         capture_passport,
-        check_readiness,
         publish_local,
+        resolve_readiness,
     )
     from src.capture.store import LocalCaptureStore
     from src.capture.validate import CaptureValidationError, rejection_summary
@@ -1081,8 +1089,8 @@ def capture_balances_cmd(
     publisher_settings = load_publisher_settings() if publish else None
 
     with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
-        readiness, decision, freshness = check_readiness(
-            conn, probe_settings, thresholds, period_end=None
+        readiness, decision, freshness = resolve_readiness(
+            conn, probe_settings, thresholds, readiness_path, period_end=None
         )
         if readiness.overall == "failed":
             previous = store.latest("balances")
@@ -1140,7 +1148,7 @@ def capture_balances_cmd(
 def capture_sales_cmd(
     grain: str, capture_dir: str | None,
     probe_interval: float | None, probe_attempts: int | None, probe_deadline: float | None,
-    publish: bool, sample_org: str | None,
+    publish: bool, readiness_path: str | None, sample_org: str | None,
 ) -> None:
     """Этап 4, домен 2 (фича 008): захват факта продаж в grain `sales`.
 
@@ -1154,13 +1162,15 @@ def capture_sales_cmd(
     capture-опций ради единого набора флагов поезда.
 
     Коды возврата: те же, что у `capture` (17 — готовность, 18 — инварианты).
+    С `--readiness <бандл>` готовность принимается из файла поезда без повторных проб: `as_of`
+    фиксирован бандлом (М2, specs/009-*/contracts/cli-readiness-bundle.md).
     """
     from src.capture.publisher import CapturePublisher
     from src.capture.service import (
         build_sales_capture,
         capture_passport,
-        check_readiness,
         publish_local,
+        resolve_readiness,
     )
     from src.capture.store import LocalCaptureStore
     from src.capture.validate import CaptureValidationError, rejection_summary
@@ -1178,8 +1188,8 @@ def capture_sales_cmd(
     publisher_settings = load_publisher_settings() if publish else None
 
     with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
-        readiness, decision, freshness = check_readiness(
-            conn, probe_settings, thresholds, period_end=None
+        readiness, decision, freshness = resolve_readiness(
+            conn, probe_settings, thresholds, readiness_path, period_end=None
         )
         if readiness.overall == "failed":
             previous = store.latest("sales")

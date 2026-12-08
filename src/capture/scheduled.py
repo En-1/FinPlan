@@ -35,7 +35,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, time as dtime
+from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,10 @@ logger = logging.getLogger("finplan")
 EXIT_MOMENT_SIGNAL = 30
 EXIT_WATCHDOG_RED = 31
 EXIT_NOT_ARRIVED = 17  # тот же смысл, что у `CaptureNotReadyError`: «попробуй позже, версия не создана»
+#: Единый readiness поезда (М2): вердикт не подтвердил готовность ДО старта зерён. Код тот же, что у
+#: `CaptureNotReadyError`/`EXIT_NOT_ARRIVED` — «попробуй позже, версия не создана»; статус журнала
+#: `readiness_failed` отличает отказ поезда от отказа сабпроцесса (`capture_failed`, зерно стартовало).
+EXIT_READINESS_FAILED = 17
 #: Шаг товарных остатков (фича 007): основной слепок прошёл, остатки — нет. Код отдельный от
 #: capture-кодов, чтобы журнал и сторож различали, ЧТО именно в прогоне не состоялось.
 EXIT_BALANCES_FAILED = 32
@@ -265,7 +269,10 @@ def build_record(
     """Запись суточного журнала: когда батч закрылся и чем это измерено.
 
     `batch_closed_at` — `as_of` версии: момент, до которого дожили все агрегаты (`as_of_source` называет
-    правило). Измерено: приходом (`arrival`, ожидание) + пробой стабильности (`measured_by.stability`,
+    правило). `recorded_at` — фактический момент завершения СВОЕГО шага (М2), не момент прихода батча.
+    `readiness_failed` (М2) — поезд не дошёл до зерён: единый вердикт не подтвердил готовность или
+    поднял исключение (причина — в `reason`); сабпроцесс не стартовал, `capture_exit_code` пуст.
+    Измерено: приходом (`arrival`, ожидание) + пробой стабильности (`measured_by.stability`,
     число проб и время первой/последней). `status`: `ok` | `moment_signal` | `not_arrived` | `capture_failed` | `balances_ok` | `balances_failed` (шаг товарных остатков, фича 007; отличим по `grain`).
     `reason` — поле причины для аномалий, которые не называет ни статус, ни код (`meta is None`,
     нечитаемый каталог версий) — should-fix ревью 109, круг 2.
@@ -545,24 +552,38 @@ def _resolve_sales(env: dict[str, str]) -> bool:
     return env.get("CI_PIPELINE_SOURCE") == "schedule"
 
 
-def sales_capture_argv(*, publish: bool) -> list[str]:
-    """Аргументы `finplan capture-sales` — без периодов: окно выгрузки от дня прогона (FR-002)."""
+def sales_capture_argv(*, publish: bool, readiness_path: str | None = None) -> list[str]:
+    """Аргументы `finplan capture-sales` — без периодов: окно выгрузки от дня прогона (FR-002).
+
+    `readiness_path` — бандл единого вердикта поезда (М2): пробы зерна не выполняются.
+    """
     argv = [sys.executable, "-m", "src.cli", "capture-sales"]
     if publish:
         argv.append("--publish")
+    if readiness_path:
+        argv += ["--readiness", readiness_path]
     return argv
 
 
-def balances_capture_argv(*, publish: bool) -> list[str]:
-    """Аргументы `finplan capture-balances` — без периодов: `derive_period` домену не нужен."""
+def balances_capture_argv(*, publish: bool, readiness_path: str | None = None) -> list[str]:
+    """Аргументы `finplan capture-balances` — без периодов: `derive_period` домену не нужен.
+
+    `readiness_path` — бандл единого вердикта поезда (М2): пробы зерна не выполняются.
+    """
     argv = [sys.executable, "-m", "src.cli", "capture-balances"]
     if publish:
         argv.append("--publish")
+    if readiness_path:
+        argv += ["--readiness", readiness_path]
     return argv
 
 
-def capture_argv(period: PeriodDates, *, grain: str, publish: bool) -> list[str]:
-    """Аргументы `finplan capture` из выведенных дат периода (правило №13) и настроек прогона."""
+def capture_argv(period: PeriodDates, *, grain: str, publish: bool,
+                  readiness_path: str | None = None) -> list[str]:
+    """Аргументы `finplan capture` из выведенных дат периода (правило №13) и настроек прогона.
+
+    `readiness_path` — бандл единого вердикта поезда (М2): пробы зерна не выполняются.
+    """
     argv = [
         sys.executable, "-m", "src.cli", "capture",
         "--date1", period.date1.isoformat(),
@@ -575,6 +596,8 @@ def capture_argv(period: PeriodDates, *, grain: str, publish: bool) -> list[str]
     ]
     if publish:
         argv.append("--publish")
+    if readiness_path:
+        argv += ["--readiness", readiness_path]
     return argv
 
 
@@ -591,19 +614,31 @@ def _safe_latest(store: Any, grain: str) -> tuple[Any | None, str | None]:
 
 
 def run(env: dict[str, str] | None = None) -> int:
-    """Ожидание батча → `finplan capture` → запись журнала → сигнал.
+    """Ожидание батча → ЕДИНЫЙ readiness → бандл → `finplan capture` → запись журнала → сигнал.
 
     Даты периода выводятся из серверного момента окончания ожидания (правило №13): расписание 07:30
     ждёт утренний батч, и серверный день на этот момент — день прогона; никаких `CAPTURE_DATE*`.
+
+    Готовность (М2, фича 009): вердикт вычисляется ЗДЕСЬ один раз и до старта первого зерна, тем же
+    `check_readiness`, что прежде звало каждое зерно; сабпроцессы получают его файлом-бандлом
+    (`--readiness`) и проб не повторяют — у трёх зерён один `as_of`, зерно 2/3 не перепроверяет
+    свежесть после общего вердикта (решение владельца 8.12 20:45). Отказ готовности — статус
+    `readiness_failed` и код 17/код исключения: зерна не стартуют, как сегодня останавливал их FAIL
+    первого зерна.
     """
+    from src.capture.readiness_bundle import DEFAULT_BUNDLE_PATH, save_bundle  # noqa: PLC0415
+    from src.capture.service import check_readiness  # noqa: PLC0415
     from src.capture.store import LocalCaptureStore  # noqa: PLC0415
     from src.config.settings import (  # noqa: PLC0415
+        load_as_of_thresholds,
         load_capture_dir,
+        load_capture_probe_settings,
         load_mssql_settings,
         load_publisher_settings,
         load_retry_settings,
     )
     from src.db.connection import get_connection  # noqa: PLC0415
+    from src.models.errors import FinplanRunError  # noqa: PLC0415
 
     env = dict(os.environ if env is None else env)
     journal = env.get("FINPLAN_SYNC_JOURNAL", DEFAULT_JOURNAL_PATH)
@@ -627,14 +662,73 @@ def run(env: dict[str, str] | None = None) -> int:
         return EXIT_NOT_ARRIVED
 
     period = derive_period(now.date())
-    argv = capture_argv(period, grain=grain, publish=publish)
+
+    # ── Единый readiness поезда (М2): ОДИН раз, до старта зерён. Правила и пороги те же, что у зерна
+    # (пробы стабильности, скан 44 таблиц, propagation, своевременность; period_end — правая граница
+    # периода основного зерна, ту же получит `capture`); меняется только кратность 3→1. Вердикт и
+    # решение уходят сабпроцессам бандлом: срез фиксирован, зерно 2/3 не перепроверяет свежесть.
+    anchor_monotonic = time.monotonic()
+
+    def step_now() -> datetime:
+        """Серверный момент завершения шага: якорь серверных часов + монотонная длительность шага.
+
+        Длительности переносимы между часами, поэтому якорь — `arrival.server_time_at_end`, а не часы
+        станции (станция UTC+5, серверы МСК; смешение шкал — ловушка замера §6.9): шкала `recorded_at`
+        не меняется. Дрейф за десятки минут прогона незначим.
+        """
+        return now + timedelta(seconds=time.monotonic() - anchor_monotonic)
+
+    probe_settings = load_capture_probe_settings(None, None, None)
+    thresholds = load_as_of_thresholds(None, None)
+    try:
+        with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
+            readiness, decision, _freshness = check_readiness(
+                conn, probe_settings, thresholds, period_end=period.date3
+            )
+    except FinplanRunError as exc:
+        # Семантический отказ готовности (давность 12 / свежесть 11): сегодня тот же код приходил от
+        # сабпроцесса; теперь журнал получает его от поезда — зерна не стартуют.
+        append_record(
+            journal,
+            build_record(
+                recorded_at=step_now(), status="readiness_failed", arrival=arrival, window=window,
+                reason=f"{type(exc).__name__}: {exc}",
+            ),
+        )
+        return exc.exit_code
+    except Exception as exc:  # noqa: BLE001 — диагноз в журнал ценнее падения без записи (конвенция _safe_latest)
+        append_record(
+            journal,
+            build_record(
+                recorded_at=step_now(), status="readiness_failed", arrival=arrival, window=window,
+                reason=f"{type(exc).__name__}: {exc}",
+            ),
+        )
+        return 1
+    if readiness.overall == "failed":
+        # Как сегодня FAIL первого зерна: поезд останавливается кодом 17, версия не создаётся.
+        append_record(
+            journal,
+            build_record(
+                recorded_at=step_now(), status="readiness_failed", arrival=arrival, window=window,
+                reason="; ".join(f"{c.name}: {c.detail}" for c in readiness.failures),
+            ),
+        )
+        return EXIT_READINESS_FAILED
+
+    bundle_path = save_bundle(
+        env.get("FINPLAN_READINESS_BUNDLE", DEFAULT_BUNDLE_PATH), readiness, decision
+    )
+    logger.info("Бандл готовности поезда записан: %s (as_of=%s)", bundle_path, decision.as_of)
+
+    argv = capture_argv(period, grain=grain, publish=publish, readiness_path=str(bundle_path))
     store = LocalCaptureStore(load_capture_dir())
     before, before_error = _safe_latest(store, grain)
     rc = subprocess.run(argv, check=False).returncode  # noqa: S603 — argv собран из своих констант
     if rc != 0:
         append_record(
             journal,
-            build_record(recorded_at=now, status="capture_failed", arrival=arrival, window=window, capture_exit_code=rc),
+            build_record(recorded_at=step_now(), status="capture_failed", arrival=arrival, window=window, capture_exit_code=rc),
         )
         return rc
 
@@ -646,7 +740,7 @@ def run(env: dict[str, str] | None = None) -> int:
         append_record(
             journal,
             build_record(
-                recorded_at=now, status="capture_failed", arrival=arrival, window=window,
+                recorded_at=step_now(), status="capture_failed", arrival=arrival, window=window,
                 capture_exit_code=rc, reason=reason,
             ),
         )
@@ -656,7 +750,7 @@ def run(env: dict[str, str] | None = None) -> int:
         True if before_error else before is None or (before.capture_id, before.as_of) != (meta.capture_id, meta.as_of)
     )
     record = build_record(
-        recorded_at=now, status="ok", arrival=arrival, window=window, meta=meta, capture_exit_code=rc
+        recorded_at=step_now(), status="ok", arrival=arrival, window=window, meta=meta, capture_exit_code=rc
     )
     # Идемпотентный повтор (`UNIQUE(as_of, grain)`) возвращает уже существующую версию: журнал берёт
     # «последнюю в каталоге», поэтому честно помечаем, создал ли её ЭТОТ прогон.
@@ -682,12 +776,12 @@ def run(env: dict[str, str] | None = None) -> int:
     # основной слепок при этом состоялся. Неудача шага не затирает результат основного слепка:
     # версия основного grain уже в каталоге и журнале, шаг пишет СВОЮ запись и свой код возврата.
     if _resolve_balances(env):
-        b_argv = balances_capture_argv(publish=publish)
+        b_argv = balances_capture_argv(publish=publish, readiness_path=str(bundle_path))
         b_rc = subprocess.run(b_argv, check=False).returncode  # noqa: S603 — argv из своих констант
         b_meta, b_meta_error = _safe_latest(store, "balances")
         if b_rc == 0 and b_meta is not None:
             b_record = build_record(
-                recorded_at=now, status="balances_ok", arrival=arrival, window=window,
+                recorded_at=step_now(), status="balances_ok", arrival=arrival, window=window,
                 meta=b_meta, capture_exit_code=b_rc,
             )
             append_record(journal, b_record)
@@ -695,7 +789,7 @@ def run(env: dict[str, str] | None = None) -> int:
             append_record(
                 journal,
                 build_record(
-                    recorded_at=now, status="balances_failed", arrival=arrival, window=window,
+                    recorded_at=step_now(), status="balances_failed", arrival=arrival, window=window,
                     meta=b_meta, capture_exit_code=b_rc,
                     reason=b_meta_error or "balances_capture_failed",
                 ),
@@ -705,12 +799,12 @@ def run(env: dict[str, str] | None = None) -> int:
     # ── Шаг факта продаж (фича 008, этап 4 домен 2): ПОСЛЕ успешного balances-шага.
     # Неудача не затирает результаты предыдущих шагов: своя запись журнала и свой код возврата.
     if _resolve_sales(env):
-        s_argv = sales_capture_argv(publish=publish)
+        s_argv = sales_capture_argv(publish=publish, readiness_path=str(bundle_path))
         s_rc = subprocess.run(s_argv, check=False).returncode  # noqa: S603 — argv из своих констант
         s_meta, s_meta_error = _safe_latest(store, "sales")
         if s_rc == 0 and s_meta is not None:
             s_record = build_record(
-                recorded_at=now, status="sales_ok", arrival=arrival, window=window,
+                recorded_at=step_now(), status="sales_ok", arrival=arrival, window=window,
                 meta=s_meta, capture_exit_code=s_rc,
             )
             append_record(journal, s_record)
@@ -718,7 +812,7 @@ def run(env: dict[str, str] | None = None) -> int:
             append_record(
                 journal,
                 build_record(
-                    recorded_at=now, status="sales_failed", arrival=arrival, window=window,
+                    recorded_at=step_now(), status="sales_failed", arrival=arrival, window=window,
                     meta=s_meta, capture_exit_code=s_rc,
                     reason=s_meta_error or "sales_capture_failed",
                 ),

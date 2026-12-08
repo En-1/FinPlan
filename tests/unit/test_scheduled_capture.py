@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import contextlib
 import json
-from datetime import date, datetime, time
+from pathlib import Path
+from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from src.capture import scheduled as s
-from src.capture.model import CheckResult
+from src.capture.model import CheckResult, ReadinessVerdict
 from src.capture.readiness import Probe
+from src.models.freshness import AsOfDecision, SourceFreshness
 
 D = datetime(2026, 9, 29)
 WINDOW = s.SyncWindow(time(8, 0), time(9, 15))
@@ -231,13 +233,33 @@ def test_snapshot_yesterday_waits_and_live_upserts_stay_out_of_pending(monkeypat
 # ── журнал ───────────────────────────────────────────────────────────────────────────────────────
 
 
-def _meta(as_of: datetime):
+def _meta(as_of: datetime, grain: str = "summary"):
     stability = CheckResult("stability", "passed", "", facts={
         "probes_taken": 3, "first_probe_at": "2026-09-29T08:33:00", "last_probe_at": "2026-09-29T08:35:00"})
     return SimpleNamespace(
-        as_of=as_of, capture_id=41, grain="summary", as_of_source="max_non_rollbackable",
+        as_of=as_of, capture_id=41, grain=grain, as_of_source="max_non_rollbackable",
         readiness=SimpleNamespace(stability=stability),
     )
+
+
+def _passed_verdict() -> ReadinessVerdict:
+    """Вердикт поезда для подстановки: РЕАЛЬНАЯ модель — бандл сериализуется по-настоящему."""
+    return ReadinessVerdict(
+        stability=CheckResult("stability", "passed", "две одинаковые пробы подряд",
+                              facts={"probes_taken": 2}),
+        propagation=CheckResult("propagation", "passed", "все таблицы доехали"),
+        thresholds=CheckResult("thresholds", "passed", "as_of в пределах порогов"),
+        decided_at=D.replace(hour=8, minute=35),
+    )
+
+
+def _decision(as_of: datetime) -> AsOfDecision:
+    """Решение поезда для подстановки: реальная форма (бандл несёт as_of поезда)."""
+    measured = as_of + timedelta(minutes=5)
+    freshness = (
+        SourceFreshness("Документы.План", "fact", as_of, measured, ("B1",), True, "incremental"),
+    )
+    return AsOfDecision("strict", as_of, "max_non_rollbackable", measured, freshness)
 
 
 def _arrival() -> s.ArrivalResult:
@@ -264,7 +286,16 @@ def test_journal_record_is_machine_readable_and_accumulates(tmp_path) -> None:
 # ── сигнал: прогон с подставленным отклонением ───────────────────────────────────────────────────
 
 
-def _patch_run(monkeypatch, tmp_path, as_of: datetime, capture_rc: int = 0):
+def _patch_run(monkeypatch, tmp_path, as_of: datetime, capture_rc: int = 0,
+               verdict: ReadinessVerdict | None = None, clock: Clock | None = None):
+    """Подмена окружения `run` (М2): вердикт поезда, сабпроцессы, стор.
+
+    Возвращает `(env, calls)`: `calls["readiness"]` — аргументы вызовов `check_readiness` ПОЕЗДОМ,
+    `calls["argv"]` — argv каждого сабпроцесса. `clock` — монотонные часы шагов (`time` внутри
+    `scheduled` подменяется): каждый сабпроцесс «длится» 600 с, чтобы `recorded_at` шагов был
+    различим (FR-009). Без часов шаги мгновенны, и моменты записей сливаются.
+    """
+    import src.capture.service as service
     import src.capture.store as store
     import src.config.settings as settings
     import src.db.connection as connection
@@ -274,22 +305,52 @@ def _patch_run(monkeypatch, tmp_path, as_of: datetime, capture_rc: int = 0):
     monkeypatch.setattr(settings, "load_retry_settings", lambda: None)
     monkeypatch.setattr(settings, "load_capture_dir", lambda: str(tmp_path))
     monkeypatch.setattr(s, "wait_for_batch_arrival", lambda *a, **k: _arrival())
-    monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=capture_rc))
+    if clock is not None:
+        monkeypatch.setattr(s, "time", SimpleNamespace(monotonic=clock.monotonic))
+    calls: dict[str, list] = {"readiness": [], "argv": []}
+
+    def fake_subprocess_run(argv, **k):
+        calls["argv"].append(list(argv))
+        if clock is not None:
+            clock.t += 600.0
+        return SimpleNamespace(returncode=capture_rc)
+
+    monkeypatch.setattr(s.subprocess, "run", fake_subprocess_run)
+
+    def fake_check_readiness(conn, probe_settings, thresholds, period_end=None):
+        calls["readiness"].append({"period_end": period_end})
+        return verdict or _passed_verdict(), _decision(as_of), ()
+
+    monkeypatch.setattr(service, "check_readiness", fake_check_readiness)
     # Версии каталога в порядке чтения: «до захвата» → None (новая), «после» → метаверсия.
     # Тесты идемпотентного повтора подменяют стор поверх через `_patch_run_with_versions`.
     versions: list = [None, _meta(as_of)]
     monkeypatch.setattr(store, "LocalCaptureStore", lambda root: SimpleNamespace(
         latest=lambda g: versions.pop(0)
     ))
-    env = {"FINPLAN_SYNC_JOURNAL": str(tmp_path / "j.jsonl")}
-    return env
+    env = {
+        "FINPLAN_SYNC_JOURNAL": str(tmp_path / "j.jsonl"),
+        # Бандл поезда — в tmp, а не в `out/` репозитория: тест не оставляет артефактов.
+        "FINPLAN_READINESS_BUNDLE": str(tmp_path / "readiness-bundle.json"),
+    }
+    return env, calls
+
+
+def _patch_three_grain_versions(monkeypatch, as_of: datetime) -> None:
+    """Стор успешного трёхзёрнового поезда: «до» → None, затем метаверсии summary/balances/sales."""
+    import src.capture.store as store
+
+    versions: list = [None, _meta(as_of), _meta(as_of, "balances"), _meta(as_of, "sales")]
+    monkeypatch.setattr(store, "LocalCaptureStore", lambda root: SimpleNamespace(
+        latest=lambda g: versions.pop(0)
+    ))
 
 
 def _patch_run_with_versions(monkeypatch, tmp_path, as_of: datetime, before, after):
     """`_patch_run` с явными версиями ДО и ПОСЛЕ захвата (тесты `version_is_new`, `meta is None`)."""
     import src.capture.store as store
 
-    env = _patch_run(monkeypatch, tmp_path, as_of)  # базовые подмены + дефолтный стор
+    env, _calls = _patch_run(monkeypatch, tmp_path, as_of)  # базовые подмены + дефолтный стор
     versions: list = [before, after]  # замыкается один раз, читается по вызову
     monkeypatch.setattr(store, "LocalCaptureStore", lambda root: SimpleNamespace(
         latest=lambda g: versions.pop(0)
@@ -298,14 +359,14 @@ def _patch_run_with_versions(monkeypatch, tmp_path, as_of: datetime, before, aft
 
 
 def test_moment_inside_window_is_silent(monkeypatch, tmp_path) -> None:
-    env = _patch_run(monkeypatch, tmp_path, D.replace(hour=8, minute=31))
+    env, _calls = _patch_run(monkeypatch, tmp_path, D.replace(hour=8, minute=31))
     assert s.run(env) == 0
     rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
     assert rec["status"] == "ok" and rec["version_is_new"] is True
 
 
 def test_moment_outside_window_signals_and_journals(monkeypatch, tmp_path, capsys) -> None:
-    env = _patch_run(monkeypatch, tmp_path, D.replace(hour=11, minute=40))  # подставленное отклонение
+    env, _calls = _patch_run(monkeypatch, tmp_path, D.replace(hour=11, minute=40))  # подставленное отклонение
     assert s.run(env) == s.EXIT_MOMENT_SIGNAL
     rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
     assert rec["status"] == "moment_signal" and rec["deviation"]["status"] == "late"
@@ -313,13 +374,13 @@ def test_moment_outside_window_signals_and_journals(monkeypatch, tmp_path, capsy
 
 
 def test_capture_failure_is_journaled_and_code_passed_through(monkeypatch, tmp_path) -> None:
-    env = _patch_run(monkeypatch, tmp_path, D.replace(hour=8, minute=31), capture_rc=17)
+    env, _calls = _patch_run(monkeypatch, tmp_path, D.replace(hour=8, minute=31), capture_rc=17)
     assert s.run(env) == 17
     assert s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]["status"] == "capture_failed"
 
 
 def test_not_arrived_exits_17_without_capture(monkeypatch, tmp_path) -> None:
-    env = _patch_run(monkeypatch, tmp_path, D)
+    env, _calls = _patch_run(monkeypatch, tmp_path, D)
     failed = s.ArrivalResult(False, 7200.0, 120, D.replace(hour=9, minute=30), ("T",), D)
     monkeypatch.setattr(s, "wait_for_batch_arrival", lambda *a, **k: failed)
     monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: pytest.fail("захват не должен стартовать"))
@@ -340,7 +401,7 @@ def test_broken_store_before_run_is_journaled_not_crashed(monkeypatch, tmp_path)
     """Битая метаверсия в каталоге не роняет прогон ДО записи журнала (нит ревью 109, круг 2)."""
     import src.capture.store as store
 
-    env = _patch_run(monkeypatch, tmp_path, D.replace(hour=8, minute=31))
+    env, _calls = _patch_run(monkeypatch, tmp_path, D.replace(hour=8, minute=31))
     calls = {"n": 0}
 
     def latest(grain):
@@ -427,6 +488,131 @@ def test_capture_argv_flags_exist_in_real_cli() -> None:
              if x.startswith("--")}
     help_text = CliRunner().invoke(cli, ["capture", "--help"]).output
     assert flags and all(f in help_text for f in flags)
+
+
+# ── единый readiness поезда (М2, фича 009: specs/009-unified-train-readiness) ────────────────────
+
+
+def test_capture_argv_flags_carry_readiness_bundle_symmetrically() -> None:
+    """(М2) `--readiness` дописывается тремя билдерами одинаково — симметрия зерён поезда."""
+    for argv in (
+        s.capture_argv(s.derive_period(date(2026, 9, 30)), grain="summary",
+                       publish=False, readiness_path="out/readiness-bundle.json"),
+        s.balances_capture_argv(publish=False, readiness_path="out/readiness-bundle.json"),
+        s.sales_capture_argv(publish=False, readiness_path="out/readiness-bundle.json"),
+    ):
+        assert argv[argv.index("--readiness") + 1] == "out/readiness-bundle.json", argv
+
+
+def test_train_computes_readiness_exactly_once(monkeypatch, tmp_path) -> None:
+    """(М2) Вердикт считается ОДИН раз на поезд (сегодня — три, 18:12 суммарно); период — основной."""
+    as_of = D.replace(hour=8, minute=31)
+    env, calls = _patch_run(monkeypatch, tmp_path, as_of)
+    env.update(BALANCES_CAPTURE="1", SALES_CAPTURE="1")
+    _patch_three_grain_versions(monkeypatch, as_of)
+    assert s.run(env) == 0
+    assert len(calls["readiness"]) == 1, (
+        "готовность обязана считаться один раз на поезд, а не по разу на каждое зерно"
+    )
+    assert calls["readiness"][0]["period_end"] == s.derive_period(D.date()).date3, (
+        "period_end поезда — правая граница периода основного зерна (та же, что передастся capture)"
+    )
+
+
+def test_train_passes_the_bundle_to_every_grain(monkeypatch, tmp_path) -> None:
+    """(М2) Все три argv несут `--readiness` с путём бандла; файл существует и несёт as_of поезда."""
+    as_of = D.replace(hour=8, minute=31)
+    env, calls = _patch_run(monkeypatch, tmp_path, as_of)
+    env.update(BALANCES_CAPTURE="1", SALES_CAPTURE="1")
+    _patch_three_grain_versions(monkeypatch, as_of)
+    assert s.run(env) == 0
+    bundle = env["FINPLAN_READINESS_BUNDLE"]
+    assert len(calls["argv"]) == 3, "должны стартовать все три зерна"
+    for argv in calls["argv"]:
+        assert "--readiness" in argv, f"argv без флага бандла: {argv}"
+        assert argv[argv.index("--readiness") + 1] == bundle
+    payload = json.loads(Path(bundle).read_text(encoding="utf-8"))
+    assert payload["schema"] == 1
+    assert payload["decision"]["as_of"] == as_of.isoformat()
+    assert payload["readiness"]["overall"] == "passed"
+
+
+def test_failed_train_verdict_blocks_all_three_grains(monkeypatch, tmp_path) -> None:
+    """(М2, критерий 5) FAILED-вердикт: ни одно зерно не стартует, журнал `readiness_failed`, rc 17."""
+    as_of = D.replace(hour=8, minute=31)
+    verdict = ReadinessVerdict(
+        stability=CheckResult("stability", "failed", "стабильность не достигнута"),
+        propagation=CheckResult("propagation", "passed", "все таблицы доехали"),
+        thresholds=CheckResult("thresholds", "passed", "as_of в пределах порогов"),
+        decided_at=as_of,
+    )
+    env, _ = _patch_run(monkeypatch, tmp_path, as_of, verdict=verdict)
+    env.update(BALANCES_CAPTURE="1", SALES_CAPTURE="1")
+    monkeypatch.setattr(
+        s.subprocess, "run",
+        lambda *a, **k: pytest.fail("зерна не должны стартовать при FAILED-вердикте поезда"),
+    )
+    assert s.run(env) == s.EXIT_READINESS_FAILED == 17
+    rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
+    assert rec["status"] == "readiness_failed"
+    assert "stability" in rec["reason"] and "стабильность" in rec["reason"]
+    assert rec["grain"] is None and rec["capture_exit_code"] is None, (
+        "отказ готовности поезда — ДО зерён: ни зерна, ни кода сабпроцесса"
+    )
+
+
+def test_train_readiness_exception_is_journaled_and_grains_do_not_start(monkeypatch, tmp_path) -> None:
+    """(М2, FR-011) Отказ готовности исключением (давность, код 12): та же запись `readiness_failed`,
+    код исключения, зерна не стартуют — сегодня тот же отказ приходил кодом сабпроцесса."""
+    from src.models.errors import StaleDataError
+
+    import src.capture.service as service
+
+    def stale(*a, **k):
+        raise StaleDataError("as_of старее границы запрашиваемого периода")
+
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _patch_run(monkeypatch, tmp_path, as_of)
+    env.update(BALANCES_CAPTURE="1", SALES_CAPTURE="1")
+    monkeypatch.setattr(service, "check_readiness", stale)
+    monkeypatch.setattr(
+        s.subprocess, "run",
+        lambda *a, **k: pytest.fail("зерна не должны стартовать при отказе готовности поезда"),
+    )
+    assert s.run(env) == 12  # StaleDataError.exit_code — как сегодня от сабпроцесса
+    rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
+    assert rec["status"] == "readiness_failed"
+    assert "StaleDataError" in rec["reason"]
+
+
+def test_each_grain_record_is_written_at_its_own_step_moment(monkeypatch, tmp_path) -> None:
+    """(М2, FR-009) `recorded_at` трёх записей — моменты завершения СВОИХ шагов: различны, возрастают."""
+    as_of = D.replace(hour=8, minute=31)
+    clock = Clock()
+    env, _ = _patch_run(monkeypatch, tmp_path, as_of, clock=clock)
+    env.update(BALANCES_CAPTURE="1", SALES_CAPTURE="1")
+    _patch_three_grain_versions(monkeypatch, as_of)
+    assert s.run(env) == 0
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["ok", "balances_ok", "sales_ok"]
+    moments = [r["recorded_at"] for r in recs]
+    assert len(set(moments)) == 3, "записи трёх зерён несут один момент (прихода батча), а не свои"
+    assert moments == sorted(moments), "recorded_at не возрастает по шагам поезда"
+    arrival_at = _arrival().server_time_at_end.isoformat()
+    assert all(m > arrival_at for m in moments), "recorded_at не моложе прихода батча — шаг не прожит"
+
+
+def test_failure_record_marks_the_moment_after_its_subprocess(monkeypatch, tmp_path) -> None:
+    """(М2, FR-009) Запись об отказе зерна — момент ПОСЛЕ его сабпроцесса, не момент прихода батча."""
+    as_of = D.replace(hour=8, minute=31)
+    clock = Clock()
+    env, _ = _patch_run(monkeypatch, tmp_path, as_of, capture_rc=17, clock=clock)
+    assert s.run(env) == 17
+    rec = s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]
+    assert rec["status"] == "capture_failed"
+    assert rec["recorded_at"] > _arrival().server_time_at_end.isoformat(), (
+        "recorded_at отказа равен моменту прихода батча — момент шага не зафиксирован"
+    )
 
 
 # ── сторож ───────────────────────────────────────────────────────────────────────────────────────

@@ -56,6 +56,7 @@ from src.capture.store import CaptureStore
 from src.capture.validate import CaptureValidationError, assert_valid, check_balances_rows, check_sales_rows
 from src.config.settings import AsOfThresholds, CaptureProbeSettings
 from src.config.source_registry import REGISTRY, SourceTable
+from src.capture.readiness_bundle import bundle_period_guard, load_bundle
 from src.models.errors import CaptureNotReadyError
 from src.db.freshness import (
     decide_as_of,
@@ -213,6 +214,30 @@ def _source_stamps(
             )
         )
     return tuple(stamps)
+
+
+def resolve_readiness(
+    conn: pyodbc.Connection,
+    probe_settings: CaptureProbeSettings,
+    thresholds: AsOfThresholds,
+    bundle_path: str | None = None,
+    period_end: date | None = None,
+) -> tuple[ReadinessVerdict, AsOfDecision, tuple[SourceFreshness, ...]]:
+    """Готовность зерна: готовый вердикт поезда из бандла (М2) или собственные пробы.
+
+    Единственная копия ветвления для трёх команд захвата. Бандл не перепроверяет свежесть (решение
+    владельца 8.12 20:45): поезд уже доказал завершённость, срез фиксирован его `as_of`. FAILED-вердикт
+    НЕ поднимается здесь — блокировку выполняет команда (существующий код: исключение готовности,
+    код 17). `period_end` — гейт FR-019: бандл не принимается вслепую против чужого `--date3`
+    (поезд считал вердикт для своего периода); у зерён без периода (`balances`/`sales`) — None.
+    """
+    if bundle_path is None:
+        return check_readiness(conn, probe_settings, thresholds, period_end=period_end)
+    readiness, decision = load_bundle(bundle_path)
+    # Период-гейт FR-019 — единственная живая копия (readiness_bundle.bundle_period_guard): чужой
+    # момент не принимается вслепую против запрашиваемого периода.
+    bundle_period_guard(decision, period_end)
+    return readiness, decision, decision.freshness
 
 
 def check_readiness(
