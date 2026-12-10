@@ -450,6 +450,45 @@ class CapturePublisher:
         response = self._post_with_retries(payload, body)
         return self._interpret(response, meta)
 
+    def _post_once(
+        self, payload: dict[str, Any], body: bytes, *, timeout: float
+    ) -> httpx.Response:
+        """Одна попытка POST публикации: запрос + ветки `5xx`/`401-истёк`.
+
+        Тело извлечено из tenacity-попытки (фича 010, research D2): тот же POST нужен и «попытке
+        №0» с коротким read-timeout (`post_timeout_seconds`), и страховке с полным — иначе ветки
+        401/5xx размножились бы второй копией (прецедент T081 у `_json_body`). `timeout` задаётся
+        явно всегда (скаляр httpx: все виды таймаута равны), чтобы вызов не зависел от умолчания
+        клиента: страховка ждёт ответ полный `timeout_seconds`, попытка №0 — короткий.
+
+        Тело собирается один раз и пересылается побайтово тем же — идемпотентность повторов
+        (см. `publish`).
+        """
+        response = self._client.post(
+            _LOAD_PATH,
+            headers=self._authorize(),
+            data={"meta": json.dumps(payload, ensure_ascii=False)},
+            files={"rows": ("rows.csv.gz", body, "application/gzip")},
+            timeout=timeout,
+        )
+        if response.status_code >= 500:
+            raise _RetryableUpstream(f"HTTP {response.status_code}")
+        if response.status_code == 401 and self._token is not None:
+            # Токен истёк. Перелогин возможен ТОЛЬКО если есть логин и пароль: при
+            # `FINPLAN_SERVICE_TOKEN` они не обязательны и обычно пусты, и притворяться, что мы
+            # умеем обновить такой токен, значило бы уводить диагностику в ложную сторону.
+            if self._settings.user and self._settings.password:
+                logger.info("Сервис ответил 401 — токен истёк, повторный вход по логину")
+                self._token = None
+                self._last_was_unauthorised = True
+                raise _RetryableUpstream("HTTP 401, токен истёк")
+            raise PublishError(
+                "сервис ответил 401: токен из FINPLAN_SERVICE_TOKEN истёк или отозван, а логина "
+                "и пароля для повторного входа нет — задайте FINPLAN_SERVICE_USER/PASSWORD либо "
+                "обновите токен"
+            )
+        return response
+
     def _post_with_retries(self, payload: dict[str, Any], body: bytes) -> httpx.Response:
         settings = self._settings
 
@@ -461,29 +500,7 @@ class CapturePublisher:
             reraise=True,
         )
         def attempt() -> httpx.Response:
-            response = self._client.post(
-                _LOAD_PATH,
-                headers=self._authorize(),
-                data={"meta": json.dumps(payload, ensure_ascii=False)},
-                files={"rows": ("rows.csv.gz", body, "application/gzip")},
-            )
-            if response.status_code >= 500:
-                raise _RetryableUpstream(f"HTTP {response.status_code}")
-            if response.status_code == 401 and self._token is not None:
-                # Токен истёк. Перелогин возможен ТОЛЬКО если есть логин и пароль: при
-                # `FINPLAN_SERVICE_TOKEN` они не обязательны и обычно пусты, и притворяться, что мы
-                # умеем обновить такой токен, значило бы уводить диагностику в ложную сторону.
-                if self._settings.user and self._settings.password:
-                    logger.info("Сервис ответил 401 — токен истёк, повторный вход по логину")
-                    self._token = None
-                    self._last_was_unauthorised = True
-                    raise _RetryableUpstream("HTTP 401, токен истёк")
-                raise PublishError(
-                    "сервис ответил 401: токен из FINPLAN_SERVICE_TOKEN истёк или отозван, а логина "
-                    "и пароля для повторного входа нет — задайте FINPLAN_SERVICE_USER/PASSWORD либо "
-                    "обновите токен"
-                )
-            return response
+            return self._post_once(payload, body, timeout=settings.timeout_seconds)
 
         self._last_was_unauthorised = False
         try:
