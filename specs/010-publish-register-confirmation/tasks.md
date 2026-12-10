@@ -100,4 +100,5 @@ US1 — MVP: T001–T006 дают рабочий механизм; US2/US3 — �
 
 - База юнит-набора: 1167 passed / 1 skipped / 0 failed.
 - Новое итоговое число: **1194 passed / 1 skipped / 0 failed** (T010, прогон 2026-12-10, -n auto --durations=20, 59:06; 1167 + 27 новых test_publish_register_poll.py).
-- Skip: существующий 	ests/unit/test_ci_config.py:248 — bash-шим станции (C:\\WINDOWS\\system32\\bash.EXE), тот же, что в базе 158-го окна; новых skip нет.
+- Skip: существующий `tests/unit/test_ci_config.py:248` — bash-шим станции
+  (C:\WINDOWS\system32\bash.EXE), тот же, что в базе 158-го окна; новых skip нет.
