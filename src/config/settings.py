@@ -240,6 +240,16 @@ class PublisherSettings:
     timeout_seconds: float = 600.0
     attempts: int = 3
     backoff_seconds: float = 2.0
+    #: Фича 010 (М1б): read-timeout «попытки №0» POST публикации. Живой ответ раньше него — прежний
+    #: путь (опрос регистра не включается); транспортный сбой после него — вход в опрос регистра.
+    #: 90 с отделяет быстрые ответы (summary 2–5 с, sales ~3 мин) от зависания balances (660.9 с,
+    #: поезд 9.12): суммарный конверт 90+600 покрывает позднюю видимость версии без траты страховки.
+    post_timeout_seconds: float = 90.0
+    #: Период цикла опроса регистра (с): GET /batches лёгкий, но долбить сервис чаще незачем.
+    poll_interval_seconds: float = 5.0
+    #: Бюджет опроса от первого цикла (с): стена, после которой — страховочный повтор POST.
+    #: 0 — опрос выключен (транспортный сбой сразу уходит в страховку): откат к поведению до фичи.
+    poll_budget_seconds: float = 600.0
 
 
 def load_publisher_settings() -> PublisherSettings:
@@ -266,6 +276,12 @@ def load_publisher_settings() -> PublisherSettings:
         timeout_seconds=float(os.environ.get("FINPLAN_SERVICE_TIMEOUT_SECONDS", "600")),
         attempts=int(os.environ.get("FINPLAN_SERVICE_ATTEMPTS", "3")),
         backoff_seconds=float(os.environ.get("FINPLAN_SERVICE_BACKOFF_SECONDS", "2")),
+        # Фича 010 (М1б): короткий read-timeout попытки №0 + период/бюджет опроса регистра
+        # (docs: specs/010-*/contracts/publish-confirmation.md §2). FINPLAN_SERVICE_TIMEOUT_SECONDS
+        # НЕ переопределяется: полный таймаут страховочных повторов и логина — решение владельца (М1а).
+        post_timeout_seconds=float(os.environ.get("FINPLAN_SERVICE_POST_TIMEOUT_SECONDS", "90")),
+        poll_interval_seconds=float(os.environ.get("FINPLAN_SERVICE_POLL_INTERVAL_SECONDS", "5")),
+        poll_budget_seconds=float(os.environ.get("FINPLAN_SERVICE_POLL_BUDGET_SECONDS", "600")),
     )
 
 
