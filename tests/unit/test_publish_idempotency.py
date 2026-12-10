@@ -48,6 +48,8 @@ SETTINGS = PublisherSettings(
     password=_STUB_CREDENTIAL,
     attempts=3,
     backoff_seconds=0.0,  # тест не должен ждать настоящий backoff
+    poll_budget_seconds=0.0,  # опрос регистра выключен: эти тесты — про HTTP-семантику повторов;
+    # опрос подтверждения (фича 010) проверяется своим файлом test_publish_register_poll.py
 )
 
 LOAD = "/api/v1/fin-plan/capture/load"

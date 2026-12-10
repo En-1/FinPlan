@@ -41,6 +41,9 @@ from typing import Any
 
 from src.capture.model import CheckResult, ReadinessVerdict
 from src.capture.readiness import Probe, propagation_lag_report, propagation_result, take_probe, timeliness_result
+# Путь эндпоинта, лимит страницы и разбор формы ответа `GET /batches` — общие с издателем
+# (`publisher.py`, фича 010 research D7): эндпоинт один, копий разбора формы быть не должно.
+from src.capture.publisher import _BATCHES_PAGE, _BATCHES_PATH, _extract_batches
 from src.config.source_registry import non_rollbackable_tables
 
 logger = logging.getLogger("finplan")
@@ -425,11 +428,6 @@ def probe_bi_for_watchdog(conn: Any, as_of: datetime | None) -> tuple[CheckResul
 
 
 # ── чтение регистра (вариант А журнала, окно 120) ───────────────────────────────────────────────
-
-#: Путь эндпоинта, лимит страницы и разбор формы ответа `GET /batches` — общие с издателем
-#: (`publisher.py`, фича 010 research D7): эндпоинт один, копий разбора формы быть не должно.
-from src.capture.publisher import _BATCHES_PAGE, _BATCHES_PATH, _extract_batches
-
 
 def fetch_accepted_as_of(
     settings: Any,

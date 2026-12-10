@@ -38,6 +38,22 @@
 `tenacity` — на сетевых сбоях и `5xx`, где исход неизвестен. Повтор безопасен, потому что
 идемпотентность серверная: тот же (`as_of`, `grain`) с тем же отпечатком вернёт `200` и существующий
 `capture_id`, а не создаст вторую версию. На `4xx` повторов нет: содержимое от повтора не изменится.
+
+## Подтверждение по регистру (фича 010, М1б)
+
+Ответ сервиса на `POST` бывает медленнее самой записи: у `balances` запись стоит через ~1 с после
+начала POST, а ответ приходит через ~11 мин (поезд 9.12: 660.9 с; латентность — сторона соседей,
+их ответ 2026-12-10: одна транзакция, единственный коммит в конце). Поэтому успех определяется
+**фактом записи в регистр**, а не ответом: попытка №0 уходит с коротким read-timeout
+(`post_timeout_seconds`), и при транспортном сбое после доставки клиент опрашивает
+`GET /batches` по (`as_of`, `grain`, `fingerprint`, `status='accepted'`) с периодом и бюджетом.
+Живой ответ раньше таймаута — прежний путь, опроса нет. Промах бюджета — страховка: тот самый
+tenacity-повтор выше (идемпотентность серверная), финал — код 19.
+
+Бюджет по умолчанию (90 + 600 с) покрывает и «позднюю видимость» (коммит ≈ время ответа, запрос
+опроса дождётся разблокировки и вернёт строку), и «раннюю» (строка видна сразу — ворота
+подтверждения падают до секунд). Какой из миров реален, решает живой поезд — механизм обязан быть
+корректным и не худшим прежнего в обоих.
 """
 
 from __future__ import annotations
@@ -48,7 +64,9 @@ import io
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
+from time import monotonic, sleep
 from typing import Any
 
 import httpx
@@ -82,6 +100,12 @@ _BATCHES_PATH = "/api/v1/fin-plan/capture/batches"
 #: Максимум `limit` эндпоинта — 50 (OpenAPI 2026-11-02); регистр мал (ретенция ≈ неделя), но
 #: пагинация обрабатывается до конца, чтобы рост регистра не сделал чтение молча неполным.
 _BATCHES_PAGE = 50
+
+#: Ошибки ДО доставки запроса: соединение не установлено/пул занят — версии в регистре быть не
+#: может, опрос регистра ничего не найдёт, и его бюджет сгорел бы впустую (10 мин молчания при
+#: недоступном сервисе вместо быстрого повтора). Остальные транспортные сбои (фаза записи/чтения
+#: ответа) означают «запрос мог дойти» — это вход в опрос (фича 010, research D4).
+_UNDELIVERED_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 #: Разделитель провода — запятая (замер: `;` даёт `header_mismatch`).
 _DELIMITER = ","
@@ -158,15 +182,23 @@ class PublishResult:
     `created` различает `201` и `200`: оба — успех, но «версия создана» и «версия уже была» — разные
     факты для журнала, и склеивать их значило бы потерять единственный признак того, что повтор
     действительно сработал как повтор.
+
+    Фича 010 (М1б): в пути регистра различие `201`/`200` недоступно — регистр подтверждает
+    СУЩЕСТВОВАНИЕ версии с нашим отпечатком, поэтому `created=True` там читается как «версия с нашим
+    содержимым стоит в регистре», а канал подтверждения несёт `confirmed_via` (`"response"` — живой
+    ответ, `"register"` — опрос регистра после транспортного сбоя).
     """
 
     capture_id: int
     created: bool
     unknown_group_codes: tuple[str, ...]
     response: dict[str, Any]
+    confirmed_via: str = "response"
 
     @property
     def status_word(self) -> str:
+        if self.confirmed_via == "register":
+            return "создана (подтверждено регистром)"
         return "создана" if self.created else "уже существовала (идемпотентный повтор)"
 
 
@@ -353,6 +385,49 @@ def _extract_batches(payload: Any) -> list[dict[str, Any]]:
     return items
 
 
+def _parse_as_of(raw: Any) -> datetime:
+    """Момент версии из ответа `/batches` → `datetime` для сравнения с нашим `as_of`.
+
+    `datetime2` хранит до 7 знаков дробной части, а провод шлёт микросекунды (6): `fromisoformat`
+    усекает хвост до шести знаков (замерено на 3.13), поэтому равенство не зависит от точности
+    хранения. Момент с зоной — ошибка формы, а не «почти совпало»: молча срезать зону значило бы
+    тихое преобразование шкалы (принцип I).
+    """
+    try:
+        parsed = datetime.fromisoformat(str(raw))
+    except ValueError as exc:
+        raise ValueError(f"версия с неразбираемым as_of {raw!r}: {exc}") from exc
+    if parsed.tzinfo is not None:
+        raise ValueError(f"версия с as_of во временной зоне: {raw!r}")
+    return parsed
+
+
+def _register_unknown_codes(item: dict[str, Any]) -> tuple[str, ...]:
+    """Незнакомые коды аналитических групп из элемента регистра — устойчивый разбор (фича 010).
+
+    Форма поля в ответе `/batches` живым замером не подтверждена (в ответе POST — список):
+    допустимы список, JSON-строка со списком и отсутствие. Неразбираемое — предупреждение и пусто:
+    версия подтверждена регистром, а список кодов — сервисная диагностика, не данные версии. Наш
+    сентинел вычитается — то же правило, что у `_interpret` (контракт §4.4: предупреждение о новых
+    кодах не должно тонуть в шуме от известного сентинела).
+    """
+    raw = item.get("unknown_group_codes")
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            logger.warning("Регистр: unknown_group_codes не разбирается как JSON: %r", raw[:200])
+            return ()
+    if not isinstance(raw, (list, tuple)):
+        logger.warning(
+            "Регистр: unknown_group_codes неожиданного вида (%s) — пропущено", type(raw).__name__
+        )
+        return ()
+    return tuple(str(code) for code in raw if str(code) != EMPTY_GROUP_CODE)
+
+
 def _diagnostics(response: httpx.Response) -> tuple[str, str, dict[str, Any]]:
     """Ответ об отказе → (код ошибки, сообщение, тело). Форма: `{"detail": {"error", "message"}}`.
 
@@ -440,6 +515,13 @@ class CapturePublisher:
 
         Тело собирается до первой попытки: `multipart` со сжатой частью пересылается при повторе
         побайтово тем же, иначе повтор отправил бы другие данные под тем же ключом идемпотентности.
+
+        Подтверждение (фича 010, М1б): попытка №0 идёт с коротким read-timeout
+        (`post_timeout_seconds`). Живой ответ раньше него — прежний путь. Транспортный сбой после
+        доставки — вход в опрос регистра (`_await_confirmation`): итог ищется в факте записи, а не в
+        медленном ответе. Промах бюджета опроса или нечитаемый регистр — страховка: повтор POST по
+        существующим правилам tenacity (`_post_with_retries`), финал — код 19. Сбой ДО доставки
+        (связь не установилась) — опроса нет: версии не может быть, пока запрос не доставлен.
         """
         payload = meta_payload(meta)
         body = rows_csv_gz(rows, meta.grain)
@@ -447,8 +529,178 @@ class CapturePublisher:
             "Публикация захвата: as_of=%s, grain=%s, строк=%d, тело %.1f КиБ",
             meta.as_of, meta.grain, meta.row_count, len(body) / 1024,
         )
-        response = self._post_with_retries(payload, body)
+        try:
+            response = self._post_once(
+                payload, body, timeout=self._settings.post_timeout_seconds
+            )
+        except httpx.TransportError as exc:
+            if isinstance(exc, _UNDELIVERED_ERRORS):
+                logger.info(
+                    "Публикация: запрос не доставлен (%s) — без опроса регистра, страховочный повтор",
+                    type(exc).__name__,
+                )
+                response = self._post_insurance(payload, body, first_exc=exc)
+                return self._interpret(response, meta)
+            try:
+                confirmed = self._await_confirmation(meta)
+            except ValueError as shape_exc:
+                # Регистр нечитаем: промахивать бюджет опроса на мусорных ответах незачем — уходим в
+                # страховку, ошибка формы остаётся в журнале ERROR'ом (не тихое «не найдено»).
+                logger.error(
+                    "Опрос регистра не состоялся (%s) — публикация уходит в страховочный повтор POST",
+                    shape_exc,
+                )
+                confirmed = None
+            if confirmed is not None:
+                return confirmed
+            response = self._post_insurance(payload, body, first_exc=exc)
+        except _RetryableUpstream as exc:
+            # 5xx или истёкший токен: сервис успел ответить, регистр не тронут — существующие повторы.
+            response = self._post_insurance(payload, body, first_exc=exc)
         return self._interpret(response, meta)
+
+    def _post_insurance(
+        self, payload: dict[str, Any], body: bytes, *, first_exc: BaseException
+    ) -> httpx.Response:
+        """Страховка: добрать ОСТАВШИЕСЯ попытки POST после неудачи «попытки №0» (фича 010).
+
+        «Попытка №0» из `publish` уже ушла, поэтому страховке достаётся `attempts - 1` — суммарное
+        число POST на любом пути равно прежнему `attempts`. Если настроен всего один POST
+        (`attempts <= 1`), повторов нет вовсе, и неудача сразу выходит «исходом неизвестен» с
+        исходным исключением в сообщении — как делал бы исчерпанный tenacity.
+        """
+        remaining = self._settings.attempts - 1
+        if remaining <= 0:
+            raise PublishUnknownOutcomeError(
+                f"публикация не подтверждена после {self._settings.attempts} попыток: "
+                f"{type(first_exc).__name__}: {first_exc}. Исход НЕИЗВЕСТЕН — запрос мог дойти; "
+                "повтор безопасен благодаря серверной идемпотентности, но состояние регистра нужно "
+                "проверить через GET /capture/batches"
+            ) from first_exc
+        return self._post_with_retries(payload, body, attempts=remaining)
+
+    def _await_confirmation(self, meta: CaptureMeta) -> PublishResult | None:
+        """Опрос регистра до появления нашей версии (фича 010, research D4/D5).
+
+        Подтверждение — версия с тем же `as_of`+`grain`, `status='accepted'` и нашим отпечатком.
+        Чужой отпечаток того же момента — конфликт (семантика 409). `None` — бюджет исчерпан без
+        находки: вызывающий уходит в страховочный повтор POST. Сломанная форма ответа — `ValueError`
+        наружу (регистр нечитаем, решение за страховкой). Одиночный сбой запроса опроса — не провал
+        опроса: недоступность бывает длинной, исход решает бюджет, а не первая ошибка.
+
+        Бюджет — стена от первого цикла, а не счёт циклов: длительность одного скана (пагинация)
+        не входит в паузы между циклами и не съедает их незаметно для бюджета.
+        """
+        settings = self._settings
+        if settings.poll_budget_seconds <= 0:
+            return None
+        deadline = monotonic() + settings.poll_budget_seconds
+        started = deadline - settings.poll_budget_seconds
+        cycle = 0
+        while True:
+            cycle += 1
+            found = self._find_our_version(meta)
+            if found is not None:
+                logger.info(
+                    "Публикация подтверждена по регистру: capture_id=%d, опрос %.1f с, циклов=%d",
+                    found.capture_id, monotonic() - started, cycle,
+                )
+                return found
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "Версия не найдена в регистре за бюджет опроса %.1f с (%d цикл.) — "
+                    "страховочный повтор POST",
+                    settings.poll_budget_seconds, cycle,
+                )
+                return None
+            sleep(min(settings.poll_interval_seconds, remaining))
+
+    def _find_our_version(self, meta: CaptureMeta) -> PublishResult | None:
+        """Один скан списка версий (пагинация до конца): найти наш момент и решить по отпечатку.
+
+        Запрос идёт с таймаутом попытки №0: зависший `GET /batches` — тоже сигнал нездоровья
+        сервиса, ждать его полный таймаут незачем. 401 — токен истёк за длинный бюджет: сброс и
+        перелогин следующим циклом (симметрия `_post_once`; без пары логин/пароль циклы так и
+        будут падать — исход решит бюджет). Наша версия не обязана лежать на первой странице.
+        """
+        offset = 0
+        while True:
+            try:
+                response = self._client.get(
+                    _BATCHES_PATH,
+                    headers=self._authorize(),
+                    params={
+                        "grain": meta.grain, "limit": _BATCHES_PAGE, "offset": offset,
+                    },
+                    timeout=self._settings.post_timeout_seconds,
+                )
+            except httpx.TransportError:
+                logger.info(
+                    "Опрос регистра: запрос не прошёл (смещение %d) — цикл повторится", offset
+                )
+                return None
+            if response.status_code == 401:
+                if self._settings.user and self._settings.password:
+                    logger.info("Опрос регистра: 401 — токен истёк, повторный вход по логину")
+                    self._token = None
+                return None
+            if response.status_code != 200:
+                logger.info(
+                    "Опрос регистра: HTTP %d (смещение %d) — цикл повторится",
+                    response.status_code, offset,
+                )
+                return None
+            items = _extract_batches(response.json())
+            for item in items:
+                if item.get("grain", meta.grain) != meta.grain:
+                    continue
+                raw_as_of = item.get("as_of")
+                if not raw_as_of:
+                    raise ValueError(f"версия без as_of: {sorted(item)}")
+                if _parse_as_of(raw_as_of) != meta.as_of:
+                    continue
+                fingerprint = item.get("fingerprint")
+                if not isinstance(fingerprint, str) or not fingerprint:
+                    raise ValueError(f"версия без отпечатка: {sorted(item)}")
+                if fingerprint != meta.fingerprint:
+                    raise PublishConflictError(
+                        f"момент занят другой версией (регистр, опрос): as_of={meta.as_of}, "
+                        f"grain={meta.grain}. Отправленный отпечаток: {meta.fingerprint}. "
+                        f"В регистре: {fingerprint}. "
+                        "Версия не публикуется: одинаковый as_of при разошедшемся содержимом "
+                        "разбирают, а не перезаписывают"
+                    )
+                if item.get("status") != "accepted":
+                    # Наш отпечаток, но версия ещё не accepted: в мире «коммит в конце» строка
+                    # вставляется раньше статуса; успехом это НЕ считать — финальную истину даст
+                    # страховка-ответ. Пропускаем и продолжаем опрос.
+                    logger.info(
+                        "Опрос регистра: наш момент найден со статусом %r — не успех, опрос продолжается",
+                        item.get("status"),
+                    )
+                    continue
+                return self._register_result(item)
+            if len(items) < _BATCHES_PAGE:
+                return None
+            offset += _BATCHES_PAGE
+
+    def _register_result(self, item: dict[str, Any]) -> PublishResult:
+        """`PublishResult` из элемента регистра (фича 010, критерий «данные идентичны»).
+
+        `capture_id` обязателен: элемент с нашим моментом и отпечатком без идентификатора —
+        сломанная форма, а не версия без номера. Остальное — как в HTTP-пути, но из регистра.
+        """
+        capture_id = item.get("capture_id")
+        if capture_id is None:
+            raise ValueError(f"версия без capture_id: {sorted(item)}")
+        return PublishResult(
+            capture_id=int(capture_id),
+            created=True,
+            unknown_group_codes=_register_unknown_codes(item),
+            response=item,
+            confirmed_via="register",
+        )
 
     def _post_once(
         self, payload: dict[str, Any], body: bytes, *, timeout: float
@@ -489,12 +741,23 @@ class CapturePublisher:
             )
         return response
 
-    def _post_with_retries(self, payload: dict[str, Any], body: bytes) -> httpx.Response:
+    def _post_with_retries(
+        self, payload: dict[str, Any], body: bytes, *, attempts: int | None = None
+    ) -> httpx.Response:
+        """Повторы POST (tenacity). Страховка после неудачи «попытки №0» (фича 010).
+
+        `attempts` — сколько попыток выполнить в этом прогоне; по умолчанию все
+        (`settings.attempts`). Вызывающий из `publish` передаёт ОСТАВШИЕСЯ после «попытки №0»,
+        поэтому суммарное число POST на любом пути равно `settings.attempts` — инвариант прежних
+        правил повторов: ни один путь новой механики не рассылает больше дубликатов, чем прежний
+        код (идемпотентность это покрывает, но не повод злоупотреблять).
+        """
         settings = self._settings
+        total = settings.attempts if attempts is None else attempts
 
         @retry(
             retry=retry_if_exception_type((_RetryableUpstream, httpx.TransportError)),
-            stop=stop_after_attempt(settings.attempts),
+            stop=stop_after_attempt(total),
             wait=wait_exponential(multiplier=settings.backoff_seconds),
             before_sleep=_log_retry,
             reraise=True,
