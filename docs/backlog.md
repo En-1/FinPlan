@@ -1675,3 +1675,14 @@
   в вердикт-строке): закрыть `[x]` T016 в specs/009-unified-train-readiness/tasks.md (заморозка
   заявляет все [x]); описать метод отсчёта «полный поезд A 29:17» в заморозке (гейт получил
   34:57 своим методом; число вне критериев приёмки).
+
+## DEFERRED ГЕЙТОМ REVIEW ОКНА 159 (PASS, 2026-12-10) — пачкой при следующем касании
+
+- `src/capture/publisher.py:536-543`: ветка `_UNDELIVERED_ERRORS` (сбой POST до доставки —
+  без опроса) не имеет поведенческого теста и мутанта: в новом тест-файле все сбои —
+  `ReadTimeout`; единственный `ConnectError`-тест (`test_publish_idempotency.py:433`) идёт при
+  `poll_budget_seconds=0.0`, где опрос выключен сам по себе. Фикс — один тест:
+  `ConnectError` -> `get_calls==0`, `load_calls==2` (review 159, should_fix).
+- nit: `confirmed_via: str` вместо `Literal["response","register"]` (`publisher.py:189`);
+  nit: 401 на GET опроса без логина жжёт бюджет циклами до страховки (`publisher.py:643-647` —
+  сознательное, задокументировано).
