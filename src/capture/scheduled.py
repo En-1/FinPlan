@@ -426,34 +426,9 @@ def probe_bi_for_watchdog(conn: Any, as_of: datetime | None) -> tuple[CheckResul
 
 # ── чтение регистра (вариант А журнала, окно 120) ───────────────────────────────────────────────
 
-_BATCHES_PATH = "/api/v1/fin-plan/capture/batches"
-#: Максимум `limit` эндпоинта — 50 (OpenAPI 2026-11-02); регистр мал (ретенция ≈ неделя), но
-#: пагинация обрабатывается до конца, чтобы рост регистра не сделал чтение молча неполным.
-_BATCHES_PAGE = 50
-
-
-def _extract_batches(payload: Any) -> list[dict[str, Any]]:
-    """Достать элементы списка из ответа `GET /batches`.
-
-    OpenAPI не фиксирует форму ответа (generic object); таблица регистра (`capture_batch`) даёт
-    поля `as_of`/`grain`/`status`. Допускаются обе естественные формы: голый список и обёртка со
-    списком (`items`/`batches`). Незнакомая форма — исключение: сторож обязан упасть громко, а не
-    прочитать пустоту как «слепков нет».
-    """
-    if isinstance(payload, list):
-        items = payload
-    elif isinstance(payload, dict):
-        for key in ("items", "batches"):
-            if isinstance(payload.get(key), list):
-                items = payload[key]
-                break
-        else:
-            raise ValueError(f"неожиданная форма ответа GET /batches: ключи {sorted(payload)}")
-    else:
-        raise ValueError(f"неожиданная форма ответа GET /batches: {type(payload).__name__}")
-    if not all(isinstance(i, dict) for i in items):
-        raise ValueError("GET /batches вернул не-объектные элементы")
-    return items
+#: Путь эндпоинта, лимит страницы и разбор формы ответа `GET /batches` — общие с издателем
+#: (`publisher.py`, фича 010 research D7): эндпоинт один, копий разбора формы быть не должно.
+from src.capture.publisher import _BATCHES_PAGE, _BATCHES_PATH, _extract_batches
 
 
 def fetch_accepted_as_of(

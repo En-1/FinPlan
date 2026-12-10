@@ -73,6 +73,16 @@ _LOGIN_PATH = "/api/v1/fin-plan/auth/login"
 _LOAD_PATH = "/api/v1/fin-plan/capture/load"
 _ROWS_PATH = "/api/v1/fin-plan/capture/batches/rows"
 
+#: Список версий регистра. Единственный источник константы и разбора формы ответа этого эндпоинта —
+#: здесь (фича 010, research D7): его читают и сторож моментов (`scheduled.fetch_accepted_as_of`),
+#: и опрос подтверждения публикации (`CapturePublisher`). Две копии разбора одного ответа — тот
+#: класс дублирования, который T081 убрал у `_json_body` (конституция X, симметрия).
+_BATCHES_PATH = "/api/v1/fin-plan/capture/batches"
+
+#: Максимум `limit` эндпоинта — 50 (OpenAPI 2026-11-02); регистр мал (ретенция ≈ неделя), но
+#: пагинация обрабатывается до конца, чтобы рост регистра не сделал чтение молча неполным.
+_BATCHES_PAGE = 50
+
 #: Разделитель провода — запятая (замер: `;` даёт `header_mismatch`).
 _DELIMITER = ","
 
@@ -315,6 +325,32 @@ def _json_body(
             f"{what}: тело ответа не разбирается как JSON ({exc}); "
             f"первые 200 байт: {response.text[:200]!r}"
         ) from exc
+
+
+def _extract_batches(payload: Any) -> list[dict[str, Any]]:
+    """Достать элементы списка из ответа `GET /batches`.
+
+    Перенесено из `scheduled.py` без изменения поведения (фича 010, research D7): эндпоинт один,
+    его читают сторож моментов и опрос подтверждения публикации, и две копии разбора формы
+    ответа разошлись бы молча. OpenAPI не фиксирует форму ответа (generic object); таблица
+    регистра (`capture_batch`) даёт поля `as_of`/`grain`/`status`. Допускаются обе естественные
+    формы: голый список и обёртка со списком (`items`/`batches`). Незнакомая форма — исключение:
+    наблюдатель обязан упасть громко, а не прочитать пустоту как «слепков нет».
+    """
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        for key in ("items", "batches"):
+            if isinstance(payload.get(key), list):
+                items = payload[key]
+                break
+        else:
+            raise ValueError(f"неожиданная форма ответа GET /batches: ключи {sorted(payload)}")
+    else:
+        raise ValueError(f"неожиданная форма ответа GET /batches: {type(payload).__name__}")
+    if not all(isinstance(i, dict) for i in items):
+        raise ValueError("GET /batches вернул не-объектные элементы")
+    return items
 
 
 def _diagnostics(response: httpx.Response) -> tuple[str, str, dict[str, Any]]:
