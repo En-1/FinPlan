@@ -33,10 +33,10 @@ flowchart TD
     S3b --> S3a
     S3a --> S4["4. Изменение с ИИ<br/><i>speckit-implement + стек-скиллы</i>"]
     S4 --> S5["5. Самопроверка<br/><i>speckit-analyze</i><br/><i>ai/self-checks.md</i>"]
-    S5 --> S6["6. Merge Request форк → upstream (по версии)<br/><i>templates/merge-request-template.md</i>"]
+    S5 --> S6["6. Push в origin/main после гейтов PASS<br/><i>согласование не нужно (решение 11.12)</i>"]
     S6 --> S7["7. Тестовый стенд<br/><i>автодеплой из MR-пайплайна</i>"]
     S7 --> S8{"Готовы к проду?"}
-    S8 -->|Низкий риск| Prod["8. Merge в upstream main<br/>→ прод вручную"]
+    S8 -->|Низкий риск| Prod["8. Прод-прогон: job из origin main<br/>запуск — владелец"]
     S8 -->|Средний или высокий| RR["Release readiness<br/><i>templates/release-readiness.md</i>"]
     RR --> Prod
     Prod --> S9["9. Проверка после релиза"]
@@ -93,7 +93,7 @@ flowchart LR
 
     PC -->|git push| S1
     S1 -->|автодеплой из MR-пайплайна| Test
-    S1 -->|ручной job из upstream main| Prod
+    S1 -->|ручной job из origin main| Prod
 ```
 
 ## Кто что делает

@@ -50,7 +50,7 @@
 
 ## GitLab и выкладка
 
-- [gitlab-repositories-and-deploy.md](process/gitlab-repositories-and-deploy.md) — два контура (форк + upstream).
+- [gitlab-repositories-and-deploy.md](process/gitlab-repositories-and-deploy.md) — один контур: единственный репозиторий origin, пуш без доп. согласования (решение владельца 11.12; в копии стандарта — проектное исключение).
 - [gitlab-issues-milestones.md](process/gitlab-issues-milestones.md) — задачи и этапы.
 - [gitlab-token-policy.md](process/gitlab-token-policy.md) — политика GitLab-токена для ИИ.
 - [playbooks/release-flow.md](playbooks/release-flow.md) — ход релиза.

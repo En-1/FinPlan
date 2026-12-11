@@ -11,7 +11,7 @@ Excel → передача части данных сервису `fin-plan`, к
 |---|---|---|
 | `dev` | машина разработчика | `docker compose -f docker-compose.dev.yml run --rm app <команда прогона>` (TODO после /speckit-plan) |
 | `test` | int-раннер `int_service` | MR-пайплайн: `check` + `test` + прогон на тестовой выборке |
-| `prod` | int-раннер `int_service` (co-located) | по расписанию (CI schedule) или ручной `manual` job из upstream `main` |
+| `prod` | int-раннер `int_service` (co-located) | по расписанию (CI schedule) или ручной `manual` job из `main` единственного репозитория (origin; upstream-контура нет — решение владельца 11.12) |
 
 ## Модель запуска (batch)
 
@@ -82,8 +82,8 @@ Excel → передача части данных сервису `fin-plan`, к
 
 ## Кто выполняет выкладку / запуск
 
-- на `test`: автоматически из MR-пайплайна (форк → upstream).
-- на `prod`: по расписанию, либо ответственный запускает защищённый `manual` job из upstream `main`. — TODO: назначить ответственного.
+- на `test`: из пайплайна проекта (модель MR форк → upstream отменена решением владельца 11.12 — upstream-контура нет).
+- на `prod`: по расписанию, либо ответственный запускает защищённый `manual` job из `main` единственного репозитория (origin). — TODO: назначить ответственного.
 
 ## Контур CI/CD
 
@@ -115,9 +115,9 @@ _Значения секретов в репозитории не хранятс
 
 ## Базовый порядок выпуска
 
-1. MR форк → upstream (`origin/main → upstream/main`) при обновлении версии; проходят `check` + `test`.
-2. Merge в upstream `main` после гейтов (`/speckit-analyze`, `/speckit-verify`, `/speckit-review`).
-3. Прод-прогон: по расписанию или защищённым `manual` job из upstream `main`.
+1. Гейты по предмету изменения (`/speckit-analyze`, `/speckit-verify`, `/speckit-review`) — `PASS` на одном SHA.
+2. Push в `origin/main` без дополнительного согласования (решение владельца 11.12; upstream-контура нет, MR не существует).
+3. Прод-прогон: по расписанию или ручным `manual` job из `main` этого же репозитория; запуск — владелец.
 
 ## План отката
 
