@@ -6,6 +6,13 @@
 план `#t2i`×`#rez`); ветки читали общие входы по отдельности; время фазы 1 не логировалось.
 Семантика слитых веток: дизъюнкции непересекающихся, инвариантных ключам GROUP BY предикатов
 (живой контроль байт-в-байт — заморозка 160). Механика пинов/мутаций — окна 143–145.
+
+КРУГ 2 (волна правки, дефект слияния scale — OPEN-пункт круга 1): транзит «Пути» (ветка 9)
+вернулся ОТДЕЛЬНОЙ группой: UNION ALL numeric(38,0) (SUM(#tpi.qty) веток 4–5) ∪
+numeric(8,3) (ISNULL(#ser.Вес,0)) даёт precision 41 > 38 → SQL Server срезает scale до 0,
+веса серии округляются до целых (+7,00 г на 561 строку ПутиТранз); CAST-выравнивание в
+numeric(38,3) меняло бы байты/значения 10 484 pcs-строк — единственный вариант с
+критерием 1 (байт-в-байт) — дословный тип отдельного fetch (tmp/probe_types.py).
 """
 
 from __future__ import annotations
@@ -120,14 +127,16 @@ def test_rez_index_mutation_is_red() -> None:
 
 
 def test_groups_merge_branches_by_common_input() -> None:
-    """4 группы по общему входу (#t2i / #tpi / #t2i×#rez / КЗХ); одноформенные ветки слиты
-    одним запросом, транзиты — члены UNION ALL того же батча."""
+    """5 групп по общему входу (#t2i / #tpi / #tpi / #t2i×#rez / КЗХ); одноформенные ветки
+    слиты одним запросом; транзит «Ост» — член UNION группы «Ост», транзит «Пути» —
+    ОТДЕЛЬНАЯ группа (круг 2: типы UNION режут scale — см. ниже)."""
     assert [g[0] for g in gbs._GROUPS] == [
-        "«Ост» + транзит «Ост»", "«Пути» + транзит «Пути»", "«Резерв»", "ПутиКЗХ",
+        "«Ост» + транзит «Ост»", "«Пути»", "«Пути» транзит (ПутиТранз)", "«Резерв»", "ПутиКЗХ",
     ]
     arms = {g[0]: g[1] for g in gbs._GROUPS}
     assert arms["«Ост» + транзит «Ост»"] == (gbs._B123, gbs._B8)
-    assert arms["«Пути» + транзит «Пути»"] == (gbs._B45, gbs._B9)
+    assert arms["«Пути»"] == (gbs._B45,)
+    assert arms["«Пути» транзит (ПутиТранз)"] == (gbs._B9,)
     assert arms["«Резерв»"] == (gbs._B67,)
     assert arms["ПутиКЗХ"] == (gbs._B10,)
     for gname, group_arms, _ in gbs._GROUPS:
@@ -232,6 +241,101 @@ def test_puti_merge_ret_filters_mutation_is_red() -> None:
     assert mutated != gbs._B45, "мутация не применилась"
     with pytest.raises(AssertionError):
         _require_puti_ret_disjunct_clean(mutated)
+
+
+# --- КРУГ 2 (волна правки): дефект слияния scale — транзит «Пути» отдельной группой -----------------
+
+
+def _require_transit_single_arm(groups) -> None:
+    """Транзит «Пути» (мера = Вес серии, numeric(8,3)) — одноформенная группа БЕЗ UNION:
+    любой второй член с numeric(38,0) (SUM(#tpi.qty)) режет scale колонки до 0 — веса
+    округляются до целых (561 строка, +7,00 г — круг 1 заморозки 160)."""
+    by_name = {g[0]: g[1] for g in groups}
+    transit = by_name.get("«Пути» транзит (ПутиТранз)")
+    assert transit == (gbs._B9,), "транзит «Пути» — ровно ветка 9, без соседей по UNION"
+    sql = gbs._group_sql(transit)
+    assert "\n    UNION ALL\n" not in sql, "UNION в группе транзита срезает scale (круг 2)"
+    assert gbs._SER not in sql
+
+
+def test_puti_transit_is_single_arm_group() -> None:
+    """Пин правки: группа ПутиТранз одноформенная — дословный тип numeric(8,3) ветки 9
+    (байт-в-байт с базой 40736b4, где ветка шла отдельным fetch)."""
+    _require_transit_single_arm(gbs._GROUPS)
+
+
+def test_puti_transit_merge_back_mutation_is_red() -> None:
+    """Мутация «транзит слит обратно в группу „Пути“» (состояние 72786fc, дефект круга 1) —
+    пин одноформенности обязан краснеть: numeric(38,0) ∪ numeric(8,3) → precision 41 →
+    scale 0, веса округлены."""
+    mutated = tuple(
+        ("«Пути»", (gbs._B45, gbs._B9), "ветки 4–5 + 9")
+        if g[0] == "«Пути»"
+        else g
+        for g in gbs._GROUPS
+        if g[0] != "«Пути» транзит (ПутиТранз)"
+    )
+    assert len(mutated) == 4, "мутация: 5 групп → 4 (транзит влит в «Пути»)"
+    with pytest.raises(AssertionError):
+        _require_transit_single_arm(mutated)
+
+
+def _require_group_kind_uniformity(groups) -> None:
+    """Члены UNION одной группы несут ОДНУ метку меры (pcs/mass): метка — статический
+    маркер масштаба qty ('mass' = Вес numeric(8,3); 'pcs' = SUM(КоличествоШт)); смешение
+    меток в одной группе — класс дефекта среза scale (круг 2)."""
+    for gname, group_arms, _ in groups:
+        kinds: set[str] = set()
+        for arm in group_arms:
+            arm_kinds = set(re.findall(r"'(pcs|mass)' AS kind", arm))
+            assert arm_kinds, f"{gname}: у члена группы нет метки меры"
+            kinds |= arm_kinds
+        assert len(kinds) == 1, (
+            f"{gname}: смешение масштабов {sorted(kinds)} в UNION — SQL Server срежет scale"
+        )
+
+
+def test_no_group_mixes_measure_kinds() -> None:
+    """Пин класса дефекта: ни одна группа не смешивает pcs- и mass-меры в одном UNION
+    (группа «Ост»+транзит — обе pcs с общим numeric(38,3); Резерв/КЗХ — mass)."""
+    _require_group_kind_uniformity(gbs._GROUPS)
+
+
+def test_group_kind_mix_mutation_is_red() -> None:
+    """Мутация «в группу „Ост“ влит транзит „Пути“» (pcs numeric(38,3) ∪ mass
+    numeric(8,3)) — пин единообразия меток обязан краснеть (срез scale — тот же класс)."""
+    mutated = tuple(
+        ("«Ост» + транзит «Ост»", g[1] + (gbs._B9,), "ветки 1–3 + 8 + 9")
+        if g[0] == "«Ост» + транзит «Ост»"
+        else g
+        for g in gbs._GROUPS
+        if g[0] != "«Пути» транзит (ПутиТранз)"
+    )
+    assert len(mutated) == 4, "мутация применилась"
+    with pytest.raises(AssertionError):
+        _require_group_kind_uniformity(mutated)
+
+
+def _require_b9_qty_verbatim_weight(body: str) -> None:
+    """Мера ветки 9 — дословно ISNULL(#ser.Вес, 0) (numeric(8,3)): любой CAST вниз
+    (numeric(38,0)) округляет веса, вверх (numeric(38,3)) меняет байты соседних строк."""
+    assert "ISNULL(ser.Вес, 0) AS qty" in body, "мера ПутиТранз — Вес серии без CAST"
+
+
+def test_b9_qty_is_verbatim_series_weight() -> None:
+    """Пин: qty ветки 9 — Вес серии numeric(8,3) без приведения (дословный тип OLD)."""
+    _require_b9_qty_verbatim_weight(gbs._B9)
+
+
+def test_b9_qty_cast_mutation_is_red() -> None:
+    """Мутация «CAST(ISNULL(ser.Вес,0) AS numeric(38,0))» (выравнивание вниз) — округление
+    весов, тот же дефект; пин дословности меры обязан краснеть (CAST вверх ловится тем же
+    пином: точная строка меры исчезает)."""
+    mutated = gbs._B9.replace(
+        "ISNULL(ser.Вес, 0) AS qty", "CAST(ISNULL(ser.Вес, 0) AS numeric(38,0)) AS qty", 1)
+    assert mutated != gbs._B9, "мутация не применилась"
+    with pytest.raises(AssertionError):
+        _require_b9_qty_verbatim_weight(mutated)
 
 
 # --- REQ-4: лог времени фазы 1 — одна строка --------------------------------------------------------

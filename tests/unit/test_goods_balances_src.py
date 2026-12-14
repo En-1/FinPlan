@@ -160,9 +160,9 @@ def test_rezpd_is_deduplicated() -> None:
 # --- REQ-4: ветки вычитаются по одной, каждая — законченный запрос с общим хвостом таб2 ---------
 
 def test_groups_are_separate_queries_with_common_tail() -> None:
-    """У2/окно 160: 4 группы с общим входом, каждая — DECLARE → каталоги → tab → проекция таб2;
-    группа = ОДИН fetch (общий вход читается раз на группу, не по ветке)."""
-    assert len(gbs._GROUPS) == 4
+    """У2/окно 160 (круг 2: 5 групп): каждая — DECLARE → каталоги → tab → проекция таб2;
+    группа = ОДИН fetch; транзит «Пути» — отдельная группа (типы UNION, круг 2)."""
+    assert len(gbs._GROUPS) == 5
     for gname, arms, label in gbs._GROUPS:
         sql = gbs._group_sql(arms)
         assert sql.count("DECLARE @nb_opt") == 1, gname
@@ -229,7 +229,8 @@ def _fake_group_rows() -> dict[str, list[_Row]]:
 
     return {
         "«Ост» + транзит «Ост»": [row("Ост", bytes([i]) * 16, "2") for i in (1, 2, 3, 8)],
-        "«Пути» + транзит «Пути»": [row("Пути", bytes([i]) * 16, "2") for i in (4, 5, 9)],
+        "«Пути»": [row("Пути", bytes([i]) * 16, "2") for i in (4, 5)],
+        "«Пути» транзит (ПутиТранз)": [row("Пути", bytes([9]) * 16, "2")],
         "«Резерв»": [row("Резерв", bytes([i]) * 16, "2") for i in (6, 7)],
         "ПутиКЗХ": [row("Пути", bytes([10]) * 16, "2")],
     }
@@ -259,9 +260,10 @@ class _FakeConn:
 
 
 def test_fetch_goods_balances_reads_groups_separately(monkeypatch) -> None:
-    """У2/окно 160 (расчётная, синтетика): fetch-ей ровно фаза 1 + 4 группы веток; #tabser собран
-    из СЫРЫХ серий веток 1–9 (группы 1–3; ПутиКЗХ в множество НЕ входит — его анти-соединение
-    смотрит на ветки, не на себя); каждая строка замаплена в GoodsBalanceRow с исходным блоком."""
+    """У2/окно 160 (расчётная, синтетика; круг 2: 5 групп): fetch-ей ровно фаза 1 + 5 групп
+    веток; #tabser собран из СЫРЫХ серий веток 1–9 (группы 1–4, включая отдельный транзит
+    «Пути»; ПутиКЗХ в множество НЕ входит — его анти-соединение смотрит на ветки, не на
+    себя); каждая строка замаплена в GoodsBalanceRow с исходным блоком."""
     conn = _FakeConn()
     def _spy(conn_arg: object, query: str, params: tuple[object, ...] = ()) -> list[_Row]:
         return conn.fetch_all(query, params)
@@ -278,7 +280,8 @@ def test_fetch_goods_balances_reads_groups_separately(monkeypatch) -> None:
     for i, (gname, arms, _) in enumerate(gbs._GROUPS, start=1):
         assert conn.calls[i][0] == gbs._group_sql(arms), f"группа {i} {gname}"
 
-    # #tabser: сырые серии веток 1–9 (группы «Ост»/«Пути»/«Резерв»), КЗХ не участвует; чанковые
+    # #tabser: сырые серии веток 1–9 (группы «Ост»/«Пути»/транзит «Пути»/«Резерв»), КЗХ
+    # не участвует; чанковые
     # INSERT-литералы разбираются из зафиксированных батчей
     inserted = [bytes.fromhex(h) for h in re.findall(r"\(0x([0-9A-F]{32})\)", "".join(conn.executed))]
     expected = {bytes([i]) * 16 for i in range(1, 10)}
