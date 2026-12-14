@@ -87,9 +87,12 @@ def _require_puti_opt(body: str) -> None:
 
 
 def _require_puti_rozn(body: str) -> None:
-    """«Пути» РОЗН (~429–453): область Розница/Еком, фильтров наименований НЕТ (дословно)."""
-    assert "WHERE nb IN (@nb_ret, @nb_ecom)" in body
-    assert "Наименование" not in body, "у «Пути» РОЗН не должно быть фильтров наименований"
+    """«Пути» РОЗН (~429–453): область Розница/Еком, фильтров наименований НЕТ (дословно).
+    Окно 160: РОЗН — дизъюнкт слитой ветки «Пути» (_B45): фильтры наименований (дизъюнкт ОПТ)
+    в РОЗН-дизъюнкт не заходят — операнд OR стоит отдельно от скобки ОПТ."""
+    assert "i.СкладПолучатель IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret" in body, "у РОЗН-дизъюнкта пропала его область"
+    ret = body.split("i.СкладПолучатель IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret", 1)[1].split("GROUP BY", 1)[0]
+    assert "Наименование" not in ret, "у «Пути» РОЗН не должно быть фильтров наименований"
 
 
 def _require_puti_transit(body: str) -> None:
@@ -99,15 +102,14 @@ def _require_puti_transit(body: str) -> None:
 
 
 def test_puti_branch_filters_match_1c_letter() -> None:
-    bodies = dict(gbs._BRANCHES)
-    _require_puti_opt(bodies["«Пути» ОПТ"])
-    _require_puti_rozn(bodies["«Пути» РОЗН"])
-    _require_puti_transit(bodies["Транзит «Пути» (ПутиТранз)"])
+    _require_puti_opt(gbs._B45)  # окно 160: ОПТ — дизъюнкт слитой ветки «Пути»
+    _require_puti_rozn(gbs._B45)
+    _require_puti_transit(gbs._B9)
 
 
 def test_transit_filter_mutation_is_red() -> None:
     """Мутация «снят фильтр транз» — красит проверку буквы ПутиТранз."""
-    original = dict(gbs._BRANCHES)["Транзит «Пути» (ПутиТранз)"]
+    original = gbs._B9
     mutated = original.replace("AND s.Наименование LIKE N'%транз%'", "", 1)
     assert mutated != original, "мутация не применилась"
     with pytest.raises(AssertionError):
@@ -116,7 +118,7 @@ def test_transit_filter_mutation_is_red() -> None:
 
 def test_puti_opt_filter_mutation_is_red() -> None:
     """Мутация «снят фильтр пробир» — красит проверку буквы «Пути» ОПТ."""
-    original = dict(gbs._BRANCHES)["«Пути» ОПТ"]
+    original = gbs._B45
     mutated = original.replace("AND s.Наименование NOT LIKE N'%пробир%'", "", 1)
     assert mutated != original, "мутация не применилась"
     with pytest.raises(AssertionError):
@@ -129,19 +131,19 @@ def _require_ost_antijoin(body: str) -> None:
     """«Ост» ОПТ: анти-соединение резерва обязано остаться (LEFT JOIN rezpd … IS NULL) — выкидывание
     анти-соединения отдало бы зарезервированные серии в свободный остаток."""
     assert "LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры" in body
-    assert "AND z.ser IS NULL" in body
+    assert "z.ser IS NULL" in body  # окно 160: предикат общий (WHERE) — семантика та же
 
 
 def test_ost_branch_antijoin_present() -> None:
-    _require_ost_antijoin(dict(gbs._BRANCHES)["«Ост» ОПТ"])
+    _require_ost_antijoin(gbs._B123)  # окно 160: три ветки «Ост» слиты, анти-соединение общее
 
 
 def test_antijoin_mutation_is_red() -> None:
     """Мутация «анти-соединение выкинуто» (снято z.ser IS NULL вместе с соединением)."""
-    original = dict(gbs._BRANCHES)["«Ост» ОПТ"]
+    original = gbs._B123
     mutated = original.replace(
         "LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры\n", ""
-    ).replace("      AND z.ser IS NULL\n", "")
+    ).replace("WHERE z.ser IS NULL\n", "WHERE 1 = 1\n")
     assert "rezpd" not in mutated, "мутация не применилась"
     with pytest.raises(AssertionError):
         _require_ost_antijoin(mutated)
@@ -157,16 +159,20 @@ def test_rezpd_is_deduplicated() -> None:
 
 # --- REQ-4: ветки вычитаются по одной, каждая — законченный запрос с общим хвостом таб2 ---------
 
-def test_branches_are_separate_queries_with_common_tail() -> None:
-    """У2: 10 веток (9 членов UNION + ПутиКЗХ), каждая — DECLARE → каталоги → tab → проекция таб2."""
-    assert len(gbs._BRANCHES) == 10
-    for name, body in gbs._BRANCHES:
-        sql = gbs._branch_sql(body)
-        assert sql.count("DECLARE @nb_opt") == 1, name
-        assert "WITH tek AS" in sql, name
-        assert "FROM tab t" in sql, name
-        assert "OPTION (MAXRECURSION 0)" in sql, name
-    assert dict(gbs._BRANCHES)["ПутиКЗХ"].count("#tabser") == 1
+def test_groups_are_separate_queries_with_common_tail() -> None:
+    """У2/окно 160: 4 группы с общим входом, каждая — DECLARE → каталоги → tab → проекция таб2;
+    группа = ОДИН fetch (общий вход читается раз на группу, не по ветке)."""
+    assert len(gbs._GROUPS) == 4
+    for gname, arms, label in gbs._GROUPS:
+        sql = gbs._group_sql(arms)
+        assert sql.count("DECLARE @nb_opt") == 1, gname
+        assert "WITH tek AS" in sql, gname
+        assert "FROM tab t" in sql, gname
+        assert "OPTION (MAXRECURSION 0)" in sql, gname
+        assert label, gname
+        assert sql.count("\n    UNION ALL\n") == len(arms) - 1, gname
+    kzh_arms = dict((g[0], g[1]) for g in gbs._GROUPS)["ПутиКЗХ"]
+    assert gbs._group_sql(kzh_arms).count("#tabser") == 1
 
 
 def test_phase1_materializes_each_source_once() -> None:
@@ -210,8 +216,9 @@ class _Row:
             setattr(self, k, v)
 
 
-def _fake_branch_rows() -> dict[str, list[_Row]]:
-    """Синтетика веток: по строке на ветку с различимыми сериями/блоками."""
+def _fake_group_rows() -> dict[str, list[_Row]]:
+    """Синтетика групп (окно 160): по строке на ИСХОДНУЮ ветку с различимыми сериями (номер
+    ветки в байте) и блоком группы — серии веток 1–9 попадают в #tabser, 10-я нет."""
     def row(source: str, ser: bytes, qty: str) -> _Row:
         return _Row(
             source_code=source, qty=Decimal(qty), mass=Decimal(qty),
@@ -221,20 +228,21 @@ def _fake_branch_rows() -> dict[str, list[_Row]]:
         )
 
     return {
-        name: [row("Ост" if i < 3 else ("Пути" if i in (3, 4, 8) else "Резерв"),
-                   bytes([i]) * 16, "2")]
-        for i, (name, _) in enumerate(gbs._BRANCHES)
+        "«Ост» + транзит «Ост»": [row("Ост", bytes([i]) * 16, "2") for i in (1, 2, 3, 8)],
+        "«Пути» + транзит «Пути»": [row("Пути", bytes([i]) * 16, "2") for i in (4, 5, 9)],
+        "«Резерв»": [row("Резерв", bytes([i]) * 16, "2") for i in (6, 7)],
+        "ПутиКЗХ": [row("Пути", bytes([10]) * 16, "2")],
     }
 
 
 class _FakeConn:
-    """Соединение-шпион: возвращает по ветке её синтетику, помнит SQL-вызовы и INSERT-ы #tabser."""
+    """Соединение-шпион: возвращает по группе её синтетику, помнит SQL-вызовы и INSERT-ы #tabser."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[object, ...]]] = []
         self.executed: list[str] = []
         self.inserted: list[bytes] = []
-        self.by_sql_text = _fake_branch_rows()
+        self.by_sql_text = _fake_group_rows()
         self.cursors = 0
 
     def cursor(self) -> _FakeCursor:
@@ -243,42 +251,42 @@ class _FakeConn:
 
     def fetch_all(self, query: str, params: tuple[object, ...]) -> list[_Row]:
         self.calls.append((query, params))
-        for name, rows in self.by_sql_text.items():
-            if gbs._branch_sql(dict(gbs._BRANCHES)[name]) == query:
-                return rows
+        for gname, arms, _ in gbs._GROUPS:
+            if gbs._group_sql(arms) == query:
+                return self.by_sql_text[gname]
         return [_Row(tbl="#t2i", cnt=1), _Row(tbl="#tpi", cnt=1),
                 _Row(tbl="#rez", cnt=1), _Row(tbl="#ust", cnt=1)]
 
 
-def test_fetch_goods_balances_reads_branches_separately(monkeypatch) -> None:
-    """У2 (расчётная, синтетика): fetch-ей ровно фаза 1 + 10 веток; #tabser собран из СЫРЫХ серий
-    веток 1–9 (ПутиКЗХ в множество НЕ входит — его анти-соединение смотрит на ветки, не на себя);
-    каждая ветка замаплена в GoodsBalanceRow с исходным блоком."""
+def test_fetch_goods_balances_reads_groups_separately(monkeypatch) -> None:
+    """У2/окно 160 (расчётная, синтетика): fetch-ей ровно фаза 1 + 4 группы веток; #tabser собран
+    из СЫРЫХ серий веток 1–9 (группы 1–3; ПутиКЗХ в множество НЕ входит — его анти-соединение
+    смотрит на ветки, не на себя); каждая строка замаплена в GoodsBalanceRow с исходным блоком."""
     conn = _FakeConn()
     def _spy(conn_arg: object, query: str, params: tuple[object, ...] = ()) -> list[_Row]:
         return conn.fetch_all(query, params)
     monkeypatch.setattr(gbs, "fetch_all", _spy)
     result = gbs.fetch_goods_balances(conn)
 
-    assert len(conn.calls) == 1 + len(gbs._BRANCHES) + 1, (
-        "фаза 1 + по одному fetch на ветку + счётчик NULL-ks после ветки 10 (окно 149)"
+    assert len(conn.calls) == 1 + len(gbs._GROUPS) + 1, (
+        "фаза 1 + по одному fetch на группу + счётчик NULL-ks после группы КЗХ (окно 149)"
     )
-    # Порядок: первый вызов — фаза 1 (батч без параметров, литералы подставлены), далее ветки
+    # Порядок: первый вызов — фаза 1 (батч без параметров, литералы подставлены), далее группы
     assert conn.calls[0][0] == gbs._phase1_sql_literal()
     assert conn.calls[0][1] == ()
     assert len(gbs.goods_balances_params()) == 9
-    for i, (name, body) in enumerate(gbs._BRANCHES, start=1):
-        assert conn.calls[i][0] == gbs._branch_sql(body), f"ветка {i} {name}"
+    for i, (gname, arms, _) in enumerate(gbs._GROUPS, start=1):
+        assert conn.calls[i][0] == gbs._group_sql(arms), f"группа {i} {gname}"
 
-    # #tabser: сырые серии веток 1–9 (индексы 0..8), КЗХ-ветка не участвует; чанковые
+    # #tabser: сырые серии веток 1–9 (группы «Ост»/«Пути»/«Резерв»), КЗХ не участвует; чанковые
     # INSERT-литералы разбираются из зафиксированных батчей
     inserted = [bytes.fromhex(h) for h in re.findall(r"\(0x([0-9A-F]{32})\)", "".join(conn.executed))]
-    expected = {bytes([i]) * 16 for i in range(9)}
+    expected = {bytes([i]) * 16 for i in range(1, 10)}
     assert set(inserted) == expected
     assert inserted == sorted(expected), "вставка отсортирована (стабильный батч)"
     assert conn.cursors == 1, "#tabser собран одним курсором"
 
-    assert len(result) == len(gbs._BRANCHES)
+    assert len(result) == 10  # по строке на исходную ветку (1–10)
     assert all(isinstance(r, gbs.GoodsBalanceRow) for r in result)
     sources = {r.source for r in result}
     assert sources == {"Ост", "Пути", "Резерв"}
@@ -288,7 +296,7 @@ def test_tabser_join_replaces_not_exists_over_union() -> None:
     """У3: анти-соединение КЗХ переписано в LEFT JOIN #tabser … IS NULL (бывший NOT EXISTS по
     объединению Таб, которого после разбивки на ветки не существует); предикаты кандидатов
     (ДжеРум/проведённость/месяц/AdmDeleted ТЧ) теперь живут в #kzh_real фазы 1 — дословно."""
-    kzh = dict(gbs._BRANCHES)["ПутиКЗХ"]
+    kzh = gbs._B10
     assert "NOT EXISTS" not in kzh
     assert "LEFT JOIN #tabser ts ON ts.ser = kr.ser" in kzh
     assert "WHERE ts.ser IS NULL" in kzh
@@ -314,12 +322,12 @@ def _require_b10_from_kzh_tmp(body: str) -> None:
 
 
 def test_b10_reads_phase1_kzh_aggregates() -> None:
-    _require_b10_from_kzh_tmp(dict(gbs._BRANCHES)["ПутиКЗХ"])
+    _require_b10_from_kzh_tmp(gbs._B10)
 
 
 def test_b10_kzh_mutation_is_red() -> None:
     """Мутация «возвращён прямой JOIN живых Продаж» обязана краснить проверку У4."""
-    kzh = dict(gbs._BRANCHES)["ПутиКЗХ"]
+    kzh = gbs._B10
     mutated = kzh.replace("LEFT JOIN #kzh_sales pq ON pq.ser = kr.ser",
                           f"LEFT JOIN {gbs._PRODAZH} pq ON pq.СерияНоменклатуры = kr.ser")
     assert mutated != kzh, "мутация не применилась"
@@ -338,12 +346,12 @@ def _require_b10_nullks_filter(body: str) -> None:
 
 
 def test_b10_nullks_filter_present() -> None:
-    _require_b10_nullks_filter(dict(gbs._BRANCHES)["ПутиКЗХ"])
+    _require_b10_nullks_filter(gbs._B10)
 
 
 def test_b10_nullks_filter_mutation_is_red() -> None:
     """REQ-1: мутация «удалить kr.ks IS NOT NULL» обязана краснить пин фильтра."""
-    kzh = dict(gbs._BRANCHES)["ПутиКЗХ"]
+    kzh = gbs._B10
     mutated = kzh.replace("AND kr.ks IS NOT NULL", "")
     assert mutated != kzh, "мутация не применилась"
     with pytest.raises(AssertionError):
@@ -357,7 +365,7 @@ def _b10_kzh_candidate_rows() -> list[_Row]:
     def row(warehouse_ref: bytes | None) -> _Row:
         return _Row(
             source_code="Пути", qty=Decimal("5"), mass=Decimal("5"),
-            series_ref=b"\x09" * 16, nomenclature_ref=b"\x01" * 16,
+            series_ref=b"\x0a" * 16, nomenclature_ref=b"\x01" * 16,
             warehouse_ref=warehouse_ref, warehouse_rest_ref=None,
             wh_type="КЗХ", wh_type_rest=None, contract_type_d=0, measure_kind="mass",
         )
@@ -380,11 +388,11 @@ class _NullKsSpyConn(_FakeConn):
         if query == gbs._KZH_NULLKS_COUNT:
             self.counter_queries += 1
             return [_Row(cnt=1)]
-        for name, rows in self.by_sql_text.items():
-            if gbs._branch_sql(dict(gbs._BRANCHES)[name]) == query:
-                if name == "ПутиКЗХ" and "kr.ks IS NOT NULL" in query:
-                    return [r for r in rows if r.warehouse_ref is not None]
-                return rows
+        for gname, arms, _ in gbs._GROUPS:
+            if gbs._group_sql(arms) == query:
+                if gname == "ПутиКЗХ" and "kr.ks IS NOT NULL" in query:
+                    return [r for r in self.by_sql_text["ПутиКЗХ"] if r.warehouse_ref is not None]
+                return self.by_sql_text[gname]
         return [_Row(tbl="#t2i", cnt=1), _Row(tbl="#tpi", cnt=1),
                 _Row(tbl="#rez", cnt=1), _Row(tbl="#ust", cnt=1)]
 
@@ -398,9 +406,9 @@ def _run_nullks_scenario(monkeypatch, conn: _NullKsSpyConn) -> list[gbs.GoodsBal
 
 
 def _require_b10_no_nullks_rows(result: list[gbs.GoodsBalanceRow]) -> None:
-    """Отсечённые строки не входят в результат: у ветки 10 (серия b'09'×16) один кандидат —
-    с адресатом, сентинел-строк 0^16 нет."""
-    b10 = [r for r in result if r.series_ref == b"\x09" * 16]
+    """Отсечённые строки не входят в результат: у ветки 10 (серия b'0a'×16 — индекс ветки
+    в нумерации окна 160) один кандидат — с адресатом, сентинел-строк 0^16 нет."""
+    b10 = [r for r in result if r.series_ref == b"\x0a" * 16]
     assert len(b10) == 1, "NULL-ks кандидат обязан не входить в результат ветки 10"
     assert b10[0].warehouse_ref == b"\x02" * 16
     assert all(r.warehouse_ref != b"\x00" * 16 for r in b10)
@@ -408,22 +416,22 @@ def _require_b10_no_nullks_rows(result: list[gbs.GoodsBalanceRow]) -> None:
 
 def test_b10_nullks_cut_and_counter_on_spy(monkeypatch, caplog) -> None:
     """REQ-2 (синтетика шпиона): отсечённые строки не входят в результат; счётчик — один
-    запрос `_KZH_NULLKS_COUNT` ПОСЛЕ fetch ветки 10 и одна строка лога с числом отсечённых."""
+    запрос `_KZH_NULLKS_COUNT` ПОСЛЕ fetch группы КЗХ и одна строка лога с числом отсечённых."""
     conn = _NullKsSpyConn()
     with caplog.at_level("INFO"):
         result = _run_nullks_scenario(monkeypatch, conn)
 
     _require_b10_no_nullks_rows(result)
     assert conn.counter_queries == 1, "счётчик NULL-ks — ровно один запрос"
-    assert conn.calls[-1][0] == gbs._KZH_NULLKS_COUNT, "счётчик после ветки 10"
-    assert conn.calls[-2][0] == gbs._branch_sql(dict(gbs._BRANCHES)["ПутиКЗХ"])
+    assert conn.calls[-1][0] == gbs._KZH_NULLKS_COUNT, "счётчик после группы КЗХ"
+    assert conn.calls[-2][0] == gbs._group_sql(dict((g[0], g[1]) for g in gbs._GROUPS)["ПутиКЗХ"])
     nullks_logs = [r.getMessage() for r in caplog.records if "NULL-ks" in r.getMessage()]
     assert len(nullks_logs) == 1, "счётчик — ОДНОЙ строкой logger.info"
     assert "отсечено=1" in nullks_logs[0]
-    names = [n for n, _ in gbs._BRANCHES]
-    assert f"ветка {names.index('ПутиКЗХ') + 1}/{len(names)} ПутиКЗХ" in nullks_logs[0], (
-        "лог счётчика несёт фактический индекс/имя ветки (окно 150, nit review 149), "
-        "не хардкод «ветка 10»"
+    names = [g[0] for g in gbs._GROUPS]
+    assert f"группа {names.index('ПутиКЗХ') + 1}/{len(names)} ПутиКЗХ" in nullks_logs[0], (
+        "лог счётчика несёт фактический индекс/имя группы (окно 150, nit review 149), "
+        "не хардкод"
     )
 
 
@@ -431,11 +439,12 @@ def test_b10_nullks_cut_mutation_is_red(monkeypatch) -> None:
     """REQ-1 (поведенческая мутация): без предиката NULL-ks кандидат возвращается веткой 10 —
     та же проверка «отсечённые не входят в результат» обязана краснеть."""
     mutated = tuple(
-        (name, body.replace("AND kr.ks IS NOT NULL", "") if name == "ПутиКЗХ" else body)
-        for name, body in gbs._BRANCHES
+        (gname, tuple(a.replace("AND kr.ks IS NOT NULL", "") for a in arms), label)
+        if gname == "ПутиКЗХ" else (gname, arms, label)
+        for gname, arms, label in gbs._GROUPS
     )
-    assert mutated != gbs._BRANCHES, "мутация не применилась"
-    monkeypatch.setattr(gbs, "_BRANCHES", mutated)
+    assert mutated != gbs._GROUPS, "мутация не применилась"
+    monkeypatch.setattr(gbs, "_GROUPS", mutated)
     conn = _NullKsSpyConn()
     with pytest.raises(AssertionError):
         _require_b10_no_nullks_rows(_run_nullks_scenario(monkeypatch, conn))
@@ -456,7 +465,7 @@ def _require_nullks_counter_mirrors_b10(counter_sql: str) -> None:
     с ОБРАЩЁННЫМ предикатом (`kr.ks IS NULL` вместо `IS NOT NULL`); все остальные узлы —
     джойны, WHERE, GROUP BY, HAVING — обязаны совпадать дословно: иначе счётчик посчитает не
     ту популяцию, что отсекается фильтром ветки 10."""
-    b10 = _kzh_subquery(dict(gbs._BRANCHES)["ПутиКЗХ"]).replace(
+    b10 = _kzh_subquery(gbs._B10).replace(
         "AND kr.ks IS NOT NULL", "AND kr.ks IS NULL", 1)
     assert b10 == _kzh_subquery(counter_sql), (
         "_KZH_NULLKS_COUNT разошлось с kzh-подзапросом _B10 (зеркало обязано быть дословным)"
@@ -574,7 +583,7 @@ def test_kzh_real_empty_ks_still_cut_by_branch_filter() -> None:
     """Кейс 3: пустой КонтрагентСклад у обоих видов основания → ks IS NULL — фильтр 149
     ветки 10 продолжает ловить (замер 24.11: 8 документов из 89, сырых 1 958,63 г — их
     судьбу решит REQ-сверка, окно их не выпускает)."""
-    _require_b10_nullks_filter(dict(gbs._BRANCHES)["ПутиКЗХ"])
+    _require_b10_nullks_filter(gbs._B10)
 
 
 def test_kzh_real_ust_join_mutation_is_red() -> None:

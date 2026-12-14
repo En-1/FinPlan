@@ -30,8 +30,10 @@
 пересканировал 72-миллионную `ТоварыНаСкладах2.Итоги` шестью ветками):
 * фаза 1 — агрегаты источников (`#t2i/#tpi/#rez/#ust`) материализуются в `#tmp` ОДНОЙ проходкой
   каждой большой таблицы (`SELECT … INTO`, узкий набор ключей — У4);
-* фаза 2 — ветки единого запроса читаются ПО ОДНОЙ (У2): каждая — отдельный fetch с логом
-  «ветка N: строк, время»; коррелированные анти-соединения `NOT EXISTS` переписаны в hash-join
+* фаза 2 — ветки читаются ГРУППАМИ с общим входом (У2; окно 160, до — по одной): один fetch
+  на группу с логом «группа N: строк, время», входы групп (#t2i у «Ост»+транзита, #tpi у
+  «Пути»+транзита, #t2i×#rez у «Резерва») читаются один раз; коррелированные анти-соединения
+  `NOT EXISTS` переписаны в hash-join
   по дедуплицированным ключам (`LEFT JOIN … IS NULL`, У3) — семантика анти-полусоединения
   сохранена дословно;
 * ПутиКЗХ — последним: его анти-соединение «серия не в Таб» работает по `#tabser` — фактическому
@@ -41,6 +43,16 @@
   и `#kzh_sales` (продажи опт-иерархии за месяц, один скан Продаж), оба с кластерными индексами;
   ветка 10 соединяет только индексированные #tmp (run3: 3939,6 с на 4833 строки — LEFT JOIN живых
   Продаж вырождался в nested loops).
+
+МАТЕРИАЛИЗАЦИЯ #ser/#opt_h, ИНДЕКСЫ #tpi/#rez, ГРУППЫ ВЕТОК (окно 160, М4-пачка §12 протокола
+замера): рекурсивный CTE `opt_h` (Контрагенты) и живой `_SER` (СерииНоменклатуры, 34,4 млн
+строк) пересобирались/джойнились каждым fetch веток (10×) — обе стороны материализуются фазой 1
+(`#opt_h`/`#ser` + кластерные индексы, механика 143); ключи `#ser` — фактическое множество серий
+агрегатов фазы 1 (#t2i/#tpi/#rez/#kzh_real), ровно те, к которым джойнятся ветки и хвост таб2.
+`#tpi`/`#rez` получили кластерные индексы (до окна IX был только у #t2i; гипотеза деградации
+ветки 6 поезда 3.12 — нестабильный план `#t2i`×`#rez`). Одноформенные ветки с общим входом
+слиты дизъюнкцией непересекающихся предикатов (живой контроль байт-в-байт, заморозка 160);
+время фазы 1 логируется одной строкой (§12/В).
 
 ЗАКРЫТО СИНХРОНИЗАЦИЕЙ СПРАВОЧНИКА (окно 152; было допущением Б3, принцип I — не угадано):
 реквизит `ГруппировкаСклада` (справочник «ГруппировкиСкладов») синхронизирован в BI-реплике
@@ -130,10 +142,11 @@ DECLARE @nb_opt nvarchar(100) = ?, @nb_ret nvarchar(100) = ?, @nb_ecom nvarchar(
 """
 
 #: «В ИЕРАРХИИ(&ОптоваяТорговля)»: корень + все потомки. Один источник для двух потребителей —
-#: CTE каталога веток (ниже, `_CATALOG`) и фазы 1 (`#kzh_sales`): анти-соединение «без продаж» и
-#: гейт опт-классификации таб2 обязаны видеть одну и ту же иерархию. Совпадение имени `opt_h` в
-#: обеих формулировках законно: CTE — определение уровня инструкции, батчи фаз независимы.
-_OPT_H_CTE = f"""opt_h AS (
+#: материализованный фазой 1 `#opt_h` (окно 160) читают и `#kzh_sales` (анти-соединение «без
+#: продаж»), и гейт опт-классификации таб2 (проходной CTE `opt_h` в `_CATALOG`): обе стороны
+#: обязаны видеть одну и ту же иерархию. До окна рекурсия пересобиралась каждым fetch веток
+#: (10×) и фазой 1 для #kzh_sales.
+_OPT_H_RECURSIVE = f"""opt_h AS (
     -- «В ИЕРАРХИИ(&ОптоваяТорговля)»: корень + все потомки (гейт опт-классификации таб2)
     SELECT Ссылка FROM {_KON} WHERE Ссылка = @wholesale
     UNION ALL
@@ -150,7 +163,10 @@ shish AS (
     -- «Склад В ИЕРАРХИИ(&ШиШ)»: читает материализованный фазой 1 #skl (окно 143)
     SELECT Ссылка FROM #skl WHERE Ссылка = @shish OR Родитель = @shish
 ),
-{_OPT_H_CTE}
+opt_h AS (
+    -- Окно 160: проходной CTE — рекурсия материализована фазой 1 в #opt_h (механика 143)
+    SELECT Ссылка FROM #opt_h
+)
 """
 
 #: Вспомогательные дедупликации над материализованными агрегатами фазы 1 — правые стороны
@@ -172,6 +188,8 @@ IF OBJECT_ID('tempdb..#ust') IS NOT NULL DROP TABLE #ust;
 IF OBJECT_ID('tempdb..#tabser') IS NOT NULL DROP TABLE #tabser;
 IF OBJECT_ID('tempdb..#kzh_real') IS NOT NULL DROP TABLE #kzh_real;
 IF OBJECT_ID('tempdb..#kzh_sales') IS NOT NULL DROP TABLE #kzh_sales;
+IF OBJECT_ID('tempdb..#opt_h') IS NOT NULL DROP TABLE #opt_h;
+IF OBJECT_ID('tempdb..#ser') IS NOT NULL DROP TABLE #ser;
 IF OBJECT_ID('tempdb..#skl') IS NOT NULL DROP TABLE #skl;
 IF OBJECT_ID('tempdb..#dop') IS NOT NULL DROP TABLE #dop;
 IF OBJECT_ID('tempdb..#obl') IS NOT NULL DROP TABLE #obl;
@@ -204,6 +222,10 @@ WHERE d.Активность = 0x01 AND d.AdmDeleted IS NULL AND n.ТипНом�
 GROUP BY d.СкладПолучатель, d.Номенклатура, d.СерияНоменклатуры
 HAVING SUM(CASE WHEN d.ВидДвижения = 0 THEN d.КоличествоШт ELSE -d.КоличествоШт END) <> 0;
 
+-- Окно 160: кластерный индекс #tpi (образец IX_t2i): до окна индекс был только у #t2i —
+-- полу-соединения веток «Пути» по СкладПолучатель шли сканом без порядка.
+CREATE CLUSTERED INDEX IX_tpi ON #tpi (СкладПолучатель, СерияНоменклатуры);
+
 -- Резерв...Остатки := живые движения (.Итоги резерва ЗАПРЕЩЕНА); остаток по всем измерениям
 -- регистра <> 0 — как виртуальная .Остатки 1С (включая отрицательные — их видит анти-условие)
 SELECT r.Склад, r.Заявка, r.Номенклатура, r.СерияНоменклатуры, r.КонтрагентСклад,
@@ -215,6 +237,11 @@ WHERE r.Активность = 0x01 AND r.AdmDeleted IS NULL
 GROUP BY r.Склад, r.Заявка, r.Номенклатура, r.СерияНоменклатуры, r.КонтрагентСклад,
          r.ДокументРезервирования
 HAVING SUM(CASE WHEN r.ВидДвижения = 0 THEN r.КоличествоШт ELSE -r.КоличествоШт END) <> 0;
+
+-- Окно 160: кластерный индекс #rez — соединение веток «Резерв» #t2i×#rez по
+-- СерияНоменклатуры (+Склад через #skl rs) шло без ищущей структуры; гипотеза деградации
+-- ветки 6 поезда 3.12 (553,6 с из 895,8, 92 % прироста — §12 протокола замера).
+CREATE CLUSTERED INDEX IX_rez ON #rez (СерияНоменклатуры, Склад);
 
 -- УстановкаМестаХранения (проведённые): транзитные выходы (дата + КонтрагентСклад + вид
 -- договора документа-основания — основание установки это заявка). Окно 148 (сверка 135,
@@ -267,16 +294,42 @@ WHERE rl.Дата > @kzh_from
   AND rt.AdmDeleted IS NULL  -- у шапки Реализации AdmDeleted нет — только у ТЧ
 GROUP BY rt.СерияНоменклатуры, zv.КонтрагентСклад, ust2.КонтрагентСклад;
 
-WITH {_OPT_H_CTE}
+-- Окно 160: опт-иерархия материализуется фазой 1 (механика 143): рекурсивный CTE opt_h
+-- пересобирался каждым fetch веток (гейт опт-классификации таб2, 10×) и здесь же для
+-- #kzh_sales — теперь оба потребителя читают один #opt_h.
+WITH {_OPT_H_RECURSIVE}
+SELECT Ссылка INTO #opt_h FROM opt_h;
+
+CREATE CLUSTERED INDEX IX_opt_h ON #opt_h (Ссылка);
+
 SELECT pr.СерияНоменклатуры AS ser, SUM(pr.КоличествоШт) AS q
 INTO #kzh_sales
 FROM {_PRODAZH} pr
 WHERE pr.Период > @kzh_from
-  AND pr.Контрагент IN (SELECT Ссылка FROM opt_h)
+  AND pr.Контрагент IN (SELECT Ссылка FROM #opt_h)
 GROUP BY pr.СерияНоменклатуры;
 
 CREATE CLUSTERED INDEX IX_kzh_real ON #kzh_real (ser);
 CREATE CLUSTERED INDEX IX_kzh_sales ON #kzh_sales (ser);
+
+-- Окно 160: серии материализуются фазой 1 (механика 143): живой _SER (34,4 млн строк)
+-- джойнился каждым fetch (ветки «Резерв»/транзиты/КЗХ и хвост таб2 — LEFT JOIN по Ссылке).
+-- Ключи — фактическое множество серий агрегатов фазы 1 (#t2i/#tpi/#rez/#kzh_real): ровно
+-- те серии, к которым джойнятся ветки и хвост; одна проходка _SER хэш-соединением.
+SELECT s.Ссылка, s.Вес, s.Владелец
+INTO #ser
+FROM (
+    SELECT СерияНоменклатуры AS ser FROM #t2i
+    UNION
+    SELECT СерияНоменклатуры FROM #tpi
+    UNION
+    SELECT СерияНоменклатуры FROM #rez
+    UNION
+    SELECT ser FROM #kzh_real
+) k
+JOIN {_SER} s ON s.Ссылка = k.ser;
+
+CREATE CLUSTERED INDEX IX_ser ON #ser (Ссылка);
 
 -- Окно 143 (механика 139/КЗХ): каталоги и анти-ключи домена — материализация фазы 1.
 -- До окна они были инлайн-CTE и пересобирались КАЖДЫМ fetch веток (ветка 2 «Ост» РОЗН:
@@ -403,90 +456,85 @@ UNION ALL SELECT N'#dop', COUNT(*) FROM #dop
 UNION ALL SELECT N'#obl', COUNT(*) FROM #obl
 UNION ALL SELECT N'#rezpd', COUNT(*) FROM #rezpd
 UNION ALL SELECT N'#rozzd', COUNT(*) FROM #rozzd
-UNION ALL SELECT N'#zvd', COUNT(*) FROM #zvd;
+UNION ALL SELECT N'#zvd', COUNT(*) FROM #zvd
+UNION ALL SELECT N'#opt_h', COUNT(*) FROM #opt_h
+UNION ALL SELECT N'#ser', COUNT(*) FROM #ser;
 """
 
-# --- Ветки единого запроса (У2): тела членов UNION ALL `таб` — по одному fetch на ветку -------
+# --- Ветки единого запроса (У2): группы с общим входом — один fetch на группу (окно 160) -------
 # Тела дословны исходному единому запросу с точностью до имён материализованных агрегатов
-# (#t2i/#tpi/#rez/#ust), переписанных в hash-join анти-соединений и каталогов фазы 1
-# (#skl/#obl/#rezpd/#rozzd/#zvd; У3/окно 143 — материализация CTE, механика 139).
+# (#t2i/#tpi/#rez/#ust) и каталогов фазы 1 (#skl/#obl/#rezpd/#rozzd/#zvd — окно 143; #ser —
+# окно 160); одноформенные ветки с общим входом слиты дизъюнкцией предикатов, транзиты и
+# ПутиКЗХ — члены UNION ALL своей группы.
 
-_B1 = """
-    -- «Ост» ОПТ: область опта, свободные от резерва (анти-соединение по Подразделение склада +
-    -- Серия), не «%транз%», не «%клейм%»
+#: Окно 160 (кандидат (1) §12): три ветки «Ост» слиты ОДНИМ запросом — вход
+#: #t2i×#skl×#rezpd читается один раз на группу (было: три прохода). Слияние законно:
+#: * предикаты веток инвариантны ключам GROUP BY (Склад/Серия — ключи группы; наименование
+#:   склада и анти-ключи z/w — функции тех же ключей), дизъюнкция не меняет состав строк
+#:   ни одной группы агрегации;
+#: * дизъюнкты попарно непересекающиеся: НБ-область #obl даёт одну строку на склад (окно 147)
+#:   — ОПТ против РОЗН/Еком, «%ответ%» против НЕ-«%ответ%» — UNION ALL исходного запроса и
+#:   слитный OR дают одно мультимножество строк (живой контроль байт-в-байт, заморозка 160).
+#: LEFT JOIN #rozzd добавлен общим для всех строк (у ветки «%ответ%» он был): #rozzd
+#: дедуплицирован по серии — соединение не размножает строки; w.ser IS NULL стоит только
+#: в дизъюнкте ветки 3.
+_B123 = """
+    -- «Ост» ОПТ: область опта, свободные от резерва, не «%транз%», не «%клейм%»;
+    -- «Ост» РОЗН (не «%ответ%»); «Ост» РОЗН «%ответ%» с дедупликацией серий через
+    -- ОстДляПроверки — дословные предикаты трёх веток в дизъюнкции
     SELECT o.Склад AS sklad, o.Склад AS skladost, N'Ост' AS pole1, o.СерияНоменклатуры AS ser,
            o.Номенклатура AS nom, CAST(NULL AS binary(16)) AS vid,
            CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind, SUM(o.qty) AS qty
     FROM #t2i o
     JOIN #skl s ON s.Ссылка = o.Склад
     LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
-    WHERE o.Склад IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
-      AND s.Наименование NOT LIKE N'%транз%'
-      AND s.Наименование NOT LIKE N'%клейм%'
-      AND z.ser IS NULL
-    GROUP BY o.Склад, o.СерияНоменклатуры, o.Номенклатура
-"""
-
-_B2 = """
-    -- «Ост» РОЗН (не «%ответ%»)
-    SELECT o.Склад AS sklad, o.Склад AS skladost, N'Ост' AS pole1,
-           o.СерияНоменклатуры AS ser, o.Номенклатура AS nom,
-           CAST(NULL AS binary(16)) AS vid, CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind,
-           SUM(o.qty) AS qty
-    FROM #t2i o
-    JOIN #skl s ON s.Ссылка = o.Склад
-    LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
-    WHERE o.Склад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
-      AND s.Наименование NOT LIKE N'%ответ%'
-      AND z.ser IS NULL
-    GROUP BY o.Склад, o.СерияНоменклатуры, o.Номенклатура
-"""
-
-_B3 = """
-    -- «Ост» РОЗН на «%ответ%» с дедупликацией серий через ОстДляПроверки (дословно)
-    SELECT o.Склад AS sklad, o.Склад AS skladost, N'Ост' AS pole1,
-           o.СерияНоменклатуры AS ser, o.Номенклатура AS nom,
-           CAST(NULL AS binary(16)) AS vid, CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind,
-           SUM(o.qty) AS qty
-    FROM #t2i o
-    JOIN #skl s ON s.Ссылка = o.Склад
-    LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
     LEFT JOIN #rozzd w ON w.ser = o.СерияНоменклатуры
-    WHERE o.Склад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
-      AND s.Наименование LIKE N'%ответ%'
-      AND z.ser IS NULL
-      AND w.ser IS NULL
+    WHERE z.ser IS NULL
+      AND (
+           (o.Склад IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
+            AND s.Наименование NOT LIKE N'%транз%'
+            AND s.Наименование NOT LIKE N'%клейм%')
+        OR (o.Склад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
+            AND s.Наименование NOT LIKE N'%ответ%')
+        OR (o.Склад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
+            AND s.Наименование LIKE N'%ответ%'
+            AND w.ser IS NULL)
+      )
     GROUP BY o.Склад, o.СерияНоменклатуры, o.Номенклатура
 """
 
-_B4 = """
-    -- «Пути» ОПТ: не «%Возвр%», не «%ГП%», не «%транз%», не «%пробир%»
+#: Окно 160: «Пути» ОПТ и «Пути» РОЗН слиты дизъюнкцией (НБ-области #obl непересекающиеся,
+#: предикаты инвариантны ключам GROUP BY — СкладПолучатель). JOIN #skl добавлен общим: у ОПТ
+#: он был для фильтров наименований, у РОЗН появился с окном; #obl ⊆ #skl и один склад —
+#: одна строка #skl, соединение тотально и строки РОЗН не меняет; фильтры наименований —
+#: только в ОПТ-дизъюнкте (у РОЗН их нет дословно).
+_B45 = """
+    -- «Пути» ОПТ: не «%Возвр%», не «%ГП%», не «%транз%», не «%пробир%»;
+    -- «Пути» РОЗН (дословно, без фильтров наименований) — дизъюнкция двух веток
     SELECT i.СкладПолучатель AS sklad, CAST(NULL AS binary(16)) AS skladost, N'Пути' AS pole1,
            i.СерияНоменклатуры AS ser, i.Номенклатура AS nom, CAST(NULL AS binary(16)) AS vid,
            CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind, SUM(i.qty) AS qty
     FROM #tpi i
     JOIN #skl s ON s.Ссылка = i.СкладПолучатель
-    WHERE i.СкладПолучатель IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
-      AND s.Наименование NOT LIKE N'%Возвр%'
-      AND s.Наименование NOT LIKE N'%ГП%'
-      AND s.Наименование NOT LIKE N'%транз%'
-      AND s.Наименование NOT LIKE N'%пробир%'
+    WHERE (i.СкладПолучатель IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
+           AND s.Наименование NOT LIKE N'%Возвр%'
+           AND s.Наименование NOT LIKE N'%ГП%'
+           AND s.Наименование NOT LIKE N'%транз%'
+           AND s.Наименование NOT LIKE N'%пробир%')
+       OR i.СкладПолучатель IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
     GROUP BY i.СкладПолучатель, i.СерияНоменклатуры, i.Номенклатура
 """
 
-_B5 = """
-    -- «Пути» РОЗН (дословно, без фильтров наименований)
-    SELECT i.СкладПолучатель AS sklad, CAST(NULL AS binary(16)) AS skladost, N'Пути' AS pole1,
-           i.СерияНоменклатуры AS ser, i.Номенклатура AS nom, CAST(NULL AS binary(16)) AS vid,
-           CAST(NULL AS binary(16)) AS dokrez, 'pcs' AS kind, SUM(i.qty) AS qty
-    FROM #tpi i
-    WHERE i.СкладПолучатель IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom))
-    GROUP BY i.СкладПолучатель, i.СерияНоменклатуры, i.Номенклатура
-"""
-
-_B6 = f"""
-    -- «Резерв» главная ветка: (склад опта, контрагент любой) ИЛИ (розничный контрагент-склад);
-    -- соединение INNER по Подразделение+Серия; мера исходника — SUM(Вес серии) → kind='mass'
+#: Окно 160: главная и дополнительная ветки «Резерв» слиты дизъюнкцией — соединение
+#: #t2i×#rez×#skl×#ser (общий вход) исполняется один раз. Дизъюнкты непересекающиеся:
+#: главная требует (Склад НБ=Опт ИЛИ КонтрагентСклад НБ=Розн/Еком), доп ОПТ — (Склад
+#: НБ<>Опт И КонтрагентСклад НБ=Опт); предикаты инвариантны ключам GROUP BY
+#: (Склад/КонтрагентСклад — ключи группы). Мера исходника — SUM(Вес серии) → kind='mass'.
+_B67 = """
+    -- «Резерв» главная: (склад опта, контрагент любой) ИЛИ (розничный контрагент-склад);
+    -- «Резерв» доп ОПТ: Склад.НБ <> &Опт И КонтрагентСклад.НБ = &Опт (контрагент-склад с
+    -- НБ=Опт — это склад: НБ в реплике есть только у складов); соединение INNER по
+    -- Подразделение+Серия
     SELECT rr.КонтрагентСклад AS sklad, o.Склад AS skladost, N'Резерв' AS pole1,
            rr.СерияНоменклатуры AS ser, rr.Номенклатура AS nom,
            zvd.vid AS vid, rr.ДокументРезервирования AS dokrez, 'mass' AS kind,
@@ -495,36 +543,20 @@ _B6 = f"""
     JOIN #skl s ON s.Ссылка = o.Склад
     JOIN #rez rr ON rr.СерияНоменклатуры = o.СерияНоменклатуры
     JOIN #skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
-    LEFT JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
+    LEFT JOIN #ser ser ON ser.Ссылка = rr.СерияНоменклатуры
     LEFT JOIN #zvd zvd ON zvd.req = rr.Заявка
-    WHERE (o.Склад IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
-           OR rr.КонтрагентСклад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom)))
-      AND rr.ost > 0
+    WHERE rr.ost > 0
+      AND (
+           (o.Склад IN (SELECT Ссылка FROM #obl WHERE nb = @nb_opt)
+            OR rr.КонтрагентСклад IN (SELECT Ссылка FROM #obl WHERE nb IN (@nb_ret, @nb_ecom)))
+        OR (s.nb <> @nb_opt
+            AND rr.КонтрагентСклад IN (SELECT Ссылка FROM #skl WHERE nb = @nb_opt))
+      )
     GROUP BY rr.КонтрагентСклад, o.Склад, rr.СерияНоменклатуры, rr.Номенклатура, zvd.vid,
              rr.ДокументРезервирования
 """
 
-_B7 = f"""
-    -- «Резерв» дополнительная ветка ОПТ дословно: Склад.НБ <> &Опт И КонтрагентСклад.НБ = &Опт
-    -- (контрагент-склад с НБ=Опт — это склад: НБ в реплике есть только у складов)
-    SELECT rr.КонтрагентСклад AS sklad, o.Склад AS skladost, N'Резерв' AS pole1,
-           rr.СерияНоменклатуры AS ser, rr.Номенклатура AS nom,
-           zvd.vid AS vid, rr.ДокументРезервирования AS dokrez, 'mass' AS kind,
-           SUM(ISNULL(ser.Вес, 0)) AS qty
-    FROM #t2i o
-    JOIN #skl s ON s.Ссылка = o.Склад
-    JOIN #rez rr ON rr.СерияНоменклатуры = o.СерияНоменклатуры
-    JOIN #skl rs ON rs.Ссылка = rr.Склад AND rs.Подразделение = s.Подразделение
-    LEFT JOIN {_SER} ser ON ser.Ссылка = rr.СерияНоменклатуры
-    LEFT JOIN #zvd zvd ON zvd.req = rr.Заявка
-    WHERE s.nb <> @nb_opt
-      AND rr.КонтрагентСклад IN (SELECT Ссылка FROM #skl WHERE nb = @nb_opt)
-      AND rr.ost > 0
-    GROUP BY rr.КонтрагентСклад, o.Склад, rr.СерияНоменклатуры, rr.Номенклатура, zvd.vid,
-             rr.ДокументРезервирования
-"""
-
-_B8 = f"""
+_B8 = """
     -- Транзит «Ост» (выход ОстТранз): дата установки < ТекДата−2мес → Склад, иначе КонтрагентСклад
     -- установки; СкладОст = Склад остатка; мера — шт (kind='pcs')
     SELECT CASE WHEN u.d < DATEADD(month, -2, tek.d) THEN t.Склад ELSE u.ks END AS sklad,
@@ -534,7 +566,7 @@ _B8 = f"""
         SELECT o.Склад, SUM(o.qty) AS qty, o.СерияНоменклатуры, ser2.Владелец AS nom, MAX(u.d) AS d
         FROM #t2i o
         JOIN #skl s ON s.Ссылка = o.Склад
-        LEFT JOIN {_SER} ser2
+        LEFT JOIN #ser ser2
              ON ser2.Ссылка = o.СерияНоменклатуры
         LEFT JOIN #ust u ON u.ser = o.СерияНоменклатуры
         LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры
@@ -547,7 +579,7 @@ _B8 = f"""
     CROSS JOIN tek
 """
 
-_B9 = f"""
+_B9 = """
     -- Транзит «Пути» (выход ПутиТранз): Склад = КонтрагентСклад установки, СкладОст =
     -- СкладПолучатель, мера исходника — Вес серии (kind='mass'); серия — не пустая ссылка
     SELECT u.ks AS sklad, i.СкладПолучатель AS skladost, N'Пути' AS pole1,
@@ -564,17 +596,18 @@ _B9 = f"""
         GROUP BY i2.СерияНоменклатуры, i2.СкладПолучатель
     ) i
     LEFT JOIN #ust u ON u.ser = i.СерияНоменклатуры AND u.d = i.d
-    LEFT JOIN {_SER} ser ON ser.Ссылка = i.СерияНоменклатуры
+    LEFT JOIN #ser ser ON ser.Ссылка = i.СерияНоменклатуры
 """
 
-#: ПутиКЗХ — десятый fetch: читает ТОЛЬКО фазовые агрегаты #kzh_real/#kzh_sales (материализованы
+#: ПутиКЗХ — последняя группа (отдельный fetch, до окна 160 — десятый): читает ТОЛЬКО фазовые
+#: агрегаты #kzh_real/#kzh_sales (материализованы
 #: фазой 1 с кластерными индексами, У4): в run3 ветка стоила 3939,6 с на 4833 строки — LEFT JOIN
 #: живых Продаж и Реализаций без индексов вырождался в nested loops. Оба анти-соединения дословны:
 #: «серия не в Таб» — LEFT JOIN #tabser … IS NULL (фактическое множество сырых серий веток 1–9
 #: вместо NOT EXISTS по всему объединению `таб`, которого после разбивки нигде нет), «без продаж
 #: за месяц» — HAVING SUM(pq.q) IS NULL (≡ исходному HAVING SUM(pr.КоличествоШт) IS NULL: NULL
 #: суммы ⇔ строк продаж у серии не было).
-_B10 = f"""
+_B10 = """
     SELECT ks AS sklad, CAST(NULL AS binary(16)) AS skladost, N'Пути' AS pole1, ser AS ser,
            nom AS nom, CAST(NULL AS binary(16)) AS vid, CAST(NULL AS binary(16)) AS dokrez,
            'mass' AS kind, qty AS qty
@@ -586,7 +619,7 @@ _B10 = f"""
         FROM #kzh_real kr
         LEFT JOIN #tabser ts ON ts.ser = kr.ser
         LEFT JOIN #kzh_sales pq ON pq.ser = kr.ser
-        LEFT JOIN {_SER} ser ON ser.Ссылка = kr.ser
+        LEFT JOIN #ser ser ON ser.Ссылка = kr.ser
         WHERE ts.ser IS NULL
           -- Окно 149: строки без адресата не выпускаются — вид основания реализаций Джерум
           -- (0x2F36) не джойнится к «Документы.Заявка» → ks NULL → сентинел «GUID:0000» в проводе
@@ -601,14 +634,14 @@ _B10 = f"""
 #: (`kr.ks IS NULL`) под COUNT: ровно те строки, которые НЕ вышли из `_B10`. Одна строка
 #: лога рядом с логом ветки 10; провод, `CaptureMeta`/`meta_payload` и паспорт не трогаются —
 #: внутренний фильтр домена, соседям не виден.
-_KZH_NULLKS_COUNT = f"""
+_KZH_NULLKS_COUNT = """
     SELECT COUNT(*) AS cnt
     FROM (
         SELECT kr.ks AS ks, kr.ser AS ser, ser.Владелец AS nom, ISNULL(ser.Вес, 0) AS qty
         FROM #kzh_real kr
         LEFT JOIN #tabser ts ON ts.ser = kr.ser
         LEFT JOIN #kzh_sales pq ON pq.ser = kr.ser
-        LEFT JOIN {_SER} ser ON ser.Ссылка = kr.ser
+        LEFT JOIN #ser ser ON ser.Ссылка = kr.ser
         WHERE ts.ser IS NULL
           AND kr.ks IS NULL
         GROUP BY kr.ks, kr.ser, ser.Владелец, ser.Вес
@@ -616,18 +649,17 @@ _KZH_NULLKS_COUNT = f"""
     ) kzh
 """
 
-#: Ветки в порядке исходного UNION; каждая вычитается отдельным fetch (У2).
-_BRANCHES: tuple[tuple[str, str], ...] = (
-    ("«Ост» ОПТ", _B1),
-    ("«Ост» РОЗН", _B2),
-    ("«Ост» РОЗН «%ответ%»", _B3),
-    ("«Пути» ОПТ", _B4),
-    ("«Пути» РОЗН", _B5),
-    ("«Резерв» главная", _B6),
-    ("«Резерв» доп ОПТ", _B7),
-    ("Транзит «Ост» (ОстТранз)", _B8),
-    ("Транзит «Пути» (ПутиТранз)", _B9),
-    ("ПутиКЗХ", _B10),
+#: Окно 160: ветки в порядке исходного UNION сливаются в ГРУППЫ с общим входом (кандидат (1)
+#: §12) — один fetch на группу: «Ост»+транзит «Ост» (вход #t2i), «Пути»+транзит «Пути» (вход
+#: #tpi), «Резерв» (вход #t2i×#rez), ПутиКЗХ (последним: анти-соединение видит #tabser веток
+#: 1–9). Одноформенные ветки слиты дизъюнкцией (докстринги _B123/_B45/_B67); транзиты и
+#: ПутиКЗХ — члены UNION ALL того же батча: пересечения между ЧЛЕНАМИ UNION ALL — часть
+#: семантики исходного объединения `таб`, они не сливались.
+_GROUPS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("«Ост» + транзит «Ост»", (_B123, _B8), "ветки 1–3 + 8"),
+    ("«Пути» + транзит «Пути»", (_B45, _B9), "ветки 4–5 + 9"),
+    ("«Резерв»", (_B67,), "ветки 6–7"),
+    ("ПутиКЗХ", (_B10,), "ветка 10"),
 )
 
 #: Проекция `таб2` — общая для всех веток (дословный хвост исходного единого запроса).
@@ -677,14 +709,17 @@ LEFT JOIN #skl s2 ON s2.Ссылка = t.skladost
 LEFT JOIN {_GRUP} gg1 ON gg1.Ссылка = s1.ГруппировкаСклада
 LEFT JOIN {_GRUP} gg2 ON gg2.Ссылка = s2.ГруппировкаСклада
 LEFT JOIN #dop d  ON d.Ссылка = t.sklad
-LEFT JOIN {_SER} ser ON ser.Ссылка = t.ser
+LEFT JOIN #ser ser ON ser.Ссылка = t.ser
 OPTION (MAXRECURSION 0)
 """
 
 
-def _branch_sql(body: str) -> str:
-    """Собрать полный запрос ветки: параметры → каталоги → ветка как `tab` → проекция таб2."""
-    return _SQL_DECLARE + _CATALOG + ",\ntab AS (" + body + ")\n" + _TAIL
+def _group_sql(arms: tuple[str, ...]) -> str:
+    """Собрать полный запрос группы: параметры → каталоги → ветки группы как `tab` → таб2."""
+    return (
+        _SQL_DECLARE + _CATALOG + ",\ntab AS ("
+        + "\n    UNION ALL\n".join(arms) + ")\n" + _TAIL
+    )
 
 
 def _sql_literal(value: object) -> str:
@@ -800,36 +835,44 @@ def _fill_tabser(conn: pyodbc.Connection, series: set[bytes]) -> None:
 def fetch_goods_balances(conn: pyodbc.Connection) -> list[GoodsBalanceRow]:
     """Прочитать товарные остатки: товарные секции единого запроса, уровень таб2.
 
-    Двухфазно (У2/У4): фаза 1 — агрегаты источников в #tmp одной проходкой; фаза 2 — ветки по
-    одной с логом «ветка N: строк, время» (замена молчащего часами единого fetch поезда 11.11).
-    ПутиКЗХ — последней веткой: его анти-соединение видит #tabser, заполненный фактическими
-    сериями веток 1–9.
+    Двухфазно (У2/У4): фаза 1 — агрегаты источников в #tmp одной проходкой (время фазы —
+    одной строкой лога, окно 160); фаза 2 — группы веток с общим входом: один fetch на
+    группу с логом «группа N: строк, время» (замена молчащего часами единого fetch поезда
+    11.11; до окна 160 — по одному fetch на ветку). ПутиКЗХ — последней группой: его
+    анти-соединение видит #tabser, заполненный фактическими сериями веток 1–9.
     """
     t0 = time.perf_counter()
     counts = fetch_all(conn, _phase1_sql_literal())
+    t_phase1 = time.perf_counter() - t0
     for c in counts:
         logger.info("Товарные остатки, фаза 1 (агрегаты в #tmp): %s=%d строк", c.tbl, int(c.cnt))
+    # Окно 160: время фазы 1 — одной строкой (симметрия по-групповых логов; до окна не
+    # логировалось — §12/В протокола замера).
+    logger.info(
+        "Товарные остатки, фаза 1: время=%.1f с (агрегаты источников в #tmp, окно 160)",
+        t_phase1,
+    )
 
     result: list[GoodsBalanceRow] = []
     by_source: dict[str, int] = {}
     tabser: set[bytes] = set()
-    for idx, (name, body) in enumerate(_BRANCHES, start=1):
-        if name == "ПутиКЗХ":  # после веток 1–9: #tabser заполняется фактически вычитанными сериями
+    for idx, (gname, arms, label) in enumerate(_GROUPS, start=1):
+        if gname == "ПутиКЗХ":  # после веток 1–9: #tabser заполняется фактически вычитанными сериями
             _fill_tabser(conn, tabser)
-        t_branch = time.perf_counter()
-        rows = fetch_all(conn, _branch_sql(body), goods_balances_params())
+        t_group = time.perf_counter()
+        rows = fetch_all(conn, _group_sql(arms), goods_balances_params())
         result.extend(_to_rows(rows, by_source))
         tabser.update(bytes(r.series_ref) for r in rows if r.series_ref is not None)
         logger.info(
-            "Товарные остатки, ветка %d/%d %s: строк=%d, время=%.1f с",
-            idx, len(_BRANCHES), name, len(rows), time.perf_counter() - t_branch,
+            "Товарные остатки, группа %d/%d %s (%s): строк=%d, время=%.1f с",
+            idx, len(_GROUPS), gname, label, len(rows), time.perf_counter() - t_group,
         )
-        if name == "ПутиКЗХ":  # окно 149 (REQ-2): счётчик отсечённых NULL-ks кандидатов
+        if gname == "ПутиКЗХ":  # окно 149 (REQ-2): счётчик отсечённых NULL-ks кандидатов
             cut_nullks = int(fetch_all(conn, _KZH_NULLKS_COUNT)[0].cnt)
             logger.info(
-                "Товарные остатки, ветка %d/%d %s: NULL-ks кандидатов отсечено=%d "
+                "Товарные остатки, группа %d/%d %s: NULL-ks кандидатов отсечено=%d "
                 "(kr.ks IS NOT NULL, окно 149)",
-                idx, len(_BRANCHES), name, cut_nullks,
+                idx, len(_GROUPS), gname, cut_nullks,
             )
 
     logger.info(

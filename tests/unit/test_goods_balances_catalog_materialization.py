@@ -36,31 +36,35 @@ def test_phase1_materializes_domain_catalog_once() -> None:
 
 
 def test_branches_read_materialized_catalog_not_inline_cte() -> None:
-    """M2: ни одна ветка не ссылается на CTE-каталоги — только на #tmp фазы 1."""
-    for name, body in gbs._BRANCHES:
-        full = gbs._branch_sql(body)
+    """M2: ни одна группа веток не ссылается на CTE-каталоги — только на #tmp фазы 1."""
+    for gname, arms, _ in gbs._GROUPS:
+        full = gbs._group_sql(arms)
         bad = _CTE_REF.findall(full)
-        assert not bad, f"{name}: остались CTE-ссылки {bad}"
-        assert full.count("DECLARE @nb_opt") == 1, name
-    b2 = dict(gbs._BRANCHES)["«Ост» РОЗН"]
-    assert "FROM #obl WHERE nb IN (@nb_ret, @nb_ecom)" in b2
-    assert "JOIN #skl s ON s.Ссылка = o.Склад" in b2
-    assert "LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры" in b2
-    assert "AND z.ser IS NULL" in b2  # семантика анти-соединения дословна (REQ-2)
-    assert "s.Наименование NOT LIKE N'%ответ%'" in b2  # предикат ветки не изменился
+        assert not bad, f"{gname}: остались CTE-ссылки {bad}"
+        assert full.count("DECLARE @nb_opt") == 1, gname
+    b123 = gbs._B123  # окно 160: ветки «Ост» слиты, предикаты трёх веток дословны
+    assert "FROM #obl WHERE nb IN (@nb_ret, @nb_ecom)" in b123
+    assert "JOIN #skl s ON s.Ссылка = o.Склад" in b123
+    assert "LEFT JOIN #rezpd z ON z.pod = s.Подразделение AND z.ser = o.СерияНоменклатуры" in b123
+    assert "z.ser IS NULL" in b123  # окно 160: предикат общий (WHERE); семантика дословна
+    assert "s.Наименование NOT LIKE N'%ответ%'" in b123  # предикат ветки не изменился
 
 
 def test_tail_and_special_branches_use_materializations() -> None:
-    """Хвост таб2 и спец-ветки: #skl/#dop/#rozzd/#zvd, CTE-остались только tek/shish/opt_h."""
+    """Хвост таб2 и спец-ветки: #skl/#dop/#rozzd/#zvd/#ser; живые CTE — только tek/shish
+    (opt_h — проходной по #opt_h фазы 1, окно 160)."""
     assert "LEFT JOIN #skl s1 ON s1.Ссылка = t.sklad" in gbs._TAIL
     assert "LEFT JOIN #skl s2 ON s2.Ссылка = t.skladost" in gbs._TAIL
     assert "LEFT JOIN #dop d  ON d.Ссылка = t.sklad" in gbs._TAIL
-    assert "LEFT JOIN #rozzd w ON w.ser = o.СерияНоменклатуры" in dict(gbs._BRANCHES)["«Ост» РОЗН «%ответ%»"]
-    # Окно 144: алиас обязателен — без него колонки zvd.* не биндятся (vivo 16.11, 42000)
-    assert "LEFT JOIN #zvd zvd ON zvd.req = rr.Заявка" in dict(gbs._BRANCHES)["«Резерв» главная"]
-    assert "LEFT JOIN #zvd zvd ON zvd.req = rr.Заявка" in dict(gbs._BRANCHES)["«Резерв» доп ОПТ"]
-    # shish/opt_h/tek — малы, остаются CTE (читают #skl, не живой справочник)
+    assert "LEFT JOIN #ser ser ON ser.Ссылка = t.ser" in gbs._TAIL  # окно 160: серии — #tmp
+    assert "LEFT JOIN #rozzd w ON w.ser = o.СерияНоменклатуры" in gbs._B123
+    # Окно 144: алиас обязателен — без него колонки zvd.* не биндятся (vivo 16.11, 42000);
+    # окно 160: обе ветки «Резерв» слиты — алиас живёт в слитой ветке один раз
+    assert "LEFT JOIN #zvd zvd ON zvd.req = rr.Заявка" in gbs._B67
+    # shish/tek — малы, остаются живыми CTE (читают #skl, не живой справочник); opt_h —
+    # проходной по #opt_h (окно 160: рекурсия материализована фазой 1)
     assert "SELECT Ссылка FROM #skl WHERE Ссылка = @shish OR Родитель = @shish" in gbs._CATALOG
+    assert "SELECT Ссылка FROM #opt_h" in gbs._CATALOG
     assert not hasattr(gbs, "_AUX")  # _AUX удалён (окно 143): ключи — фаза 1
 
 
