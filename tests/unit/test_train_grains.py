@@ -133,21 +133,23 @@ def _engine_popen(monkeypatch, events: list, *, rc_by: dict | None = None,
 
 def test_parallel_launches_all_before_any_completion(monkeypatch, tmp_path) -> None:
     """(М3, INV-161-1) Параллельно: старты ВСЕХ зерён предшествуют любому завершению — сумма
-    путей стала максимумом. Мутация M1 «дождись перед запуском следующего» обязана краснеть."""
+    путей стала максимумом. Мутация M1 «дождись перед запуском следующего» обязана краснеть:
+    запуски и завершения — в ОДНОМ потоке событий (раздельные списки не видели порядка —
+    выжившая мутация круга 1: `events` содержал только launch, `events[:3]` истинно тавтологически)."""
     events: list = []
     _engine_popen(monkeypatch, events)
-    completions: list = []
 
     def on_complete(result: GrainResult) -> bool:
-        completions.append(result.task.name)
+        events.append(("complete", result.task.name))
         return False
 
     results = run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
                               timeout_minutes=None, on_complete=on_complete)
     launches = [name for kind, name in events if kind == "launch"]
     assert launches == ["summary", "balances", "sales"]
-    assert len(completions) == 3
-    assert events[:3] == [("launch", n) for n in launches], "сначала — все три старта"
+    assert events[:3] == [("launch", "summary"), ("launch", "balances"), ("launch", "sales")], (
+        "запуски всех зерён предшествуют любому завершению — иначе параллель выродилась в цепочку"
+    )
     assert [r.task.name for r in results] == ["summary", "balances", "sales"]
 
 
