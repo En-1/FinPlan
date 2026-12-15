@@ -21,13 +21,13 @@
 
 ## Phase 1 — Foundational: константы, резолверы, структуры движка
 
-- [ ] T001 `src/capture/scheduled.py`: константы `EXIT_GRAIN_TIMEOUT = 34` (докстринга «Коды
+- [x] T001 `src/capture/scheduled.py`: константы `EXIT_GRAIN_TIMEOUT = 34` (докстринга «Коды
   возврата» дополнена), `DEFAULT_GRAIN_TIMEOUT_MINUTES = 90.0`, `DEFAULT_GRAIN_LOG_DIR =
   "out/grain-logs"`; резолверы `_resolve_parallel(env)` (env `TRAIN_PARALLEL`, явное `0`/иное
   непустое — последовательный режим, умолчание — параллельный; research R5) и
   `_resolve_grain_timeout_minutes(env)` (float, `≤0` — выключен); форма — `data-model.md`,
   контракт — `contracts/train-grain-orchestration.md`.
-- [ ] T002 [P] Модуль `src/capture/train_grains.py`: структуры `_GrainSpec`/`_GrainRun`/контекст
+- [x] T002 [P] Модуль `src/capture/train_grains.py`: структуры `_GrainSpec`/`_GrainRun`/контекст
   (`data-model.md`); финализаторы трёх зерён — перенос инлайн-блоков шагов из `scheduled.run()`
   ДОСЛОВНО по поведению (статусы `ok`/`balances_ok`/`sales_ok`/`capture_failed`/`balances_failed`/
   `sales_failed`, `version_is_new`, `moment_signal`, печать СИГНАЛа в stderr, `reason`-строки,
@@ -35,20 +35,20 @@
   (stdout+stderr → `<log_dir>/<name>.log`, env `FINPLAN_GRAIN_LOG_DIR`), poll-цикл (интервал 1 с),
   эхо журнала зерна цельным блоком с метками, финальная сводка поезда; последовательная политика:
   запусти одно → дождись → следующее, упавшее останавливает цепочку (ранняя семантика до М3).
-- [ ] T003 [P] Тесты `tests/unit/test_train_grains.py`: движок в последовательном режиме — записи
+- [x] T003 [P] Тесты `tests/unit/test_train_grains.py`: движок в последовательном режиме — записи
   журнала/коды/argv идентичны прежним инлайн-блокам (фикстуры: fake `Popen` с `poll()`/`kill()`,
   стор по грейну); по-зёрнный файл пишется и эхоится блоком (строки не чередуются), сводка
   читаема; таймаут: вечное зерно убито, запись с `grain_timeout`, код 34, остальные дорабатывают.
 
 ## Phase 2 — US1: поезд исполняет зерна параллельно
 
-- [ ] T004 `src/capture/train_grains.py`: параллельная политика — все спеки запускаются подряд до
+- [x] T004 `src/capture/train_grains.py`: параллельная политика — все спеки запускаются подряд до
   любого завершения (INV-161-1), финализация в порядке завершения (INV-161-3), падение зерна не
   останавливает остальных (INV-161-5); таймаут в poll-цикле: `kill()` превысившего, остальные
   живут (INV-161-6); `scheduled.run()`: ветвление режимов (`_resolve_parallel`), вынос инлайн-блоков
   зерён (заменяются вызовом `run_grains`), `before`-чтение summary в момент старта зерён; бандл —
   один на поезд, все argv несут `--readiness` (М2 не ломается, INV-161-7).
-- [ ] T005 Тесты `tests/unit/test_train_grains.py` + `tests/unit/test_scheduled_capture.py`:
+- [x] T005 Тесты `tests/unit/test_train_grains.py` + `tests/unit/test_scheduled_capture.py`:
   параллельный поезд — три `Popen` до первого `wait`/poll-завершения (мутация «дождись перед
   запуском» красная), старты всех зерён предшествуют завершениям; записи журнала в порядке
   завершения с моментами своих зерён; `_patch_run`/`_patch_three_grain_versions` переведены на
@@ -57,23 +57,23 @@
 
 ## Phase 3 — US2: худшее из зерён
 
-- [ ] T006 `src/capture/train_grains.py`: агрегатор итогового кода — первый упавший в порядке
+- [x] T006 `src/capture/train_grains.py`: агрегатор итогового кода — первый упавший в порядке
   поезда (summary → balances → sales); 30 — только при отсутствии падений; 0 — все успешны;
   последовательная политика даёт те же коды через тот же агрегатор (ранняя остановка). Коды
   30/17/19/32/33/34 и коды исключений проходят насквозь.
-- [ ] T007 Тесты `tests/unit/test_train_grains.py`: пары падений — summary 17 + balances 19 → 17;
+- [x] T007 Тесты `tests/unit/test_train_grains.py`: пары падений — summary 17 + balances 19 → 17;
   balances 19 + sales ok → 19; balances 19 + sales 33 → 19 (порядок, не числовой максимум);
   publish-19 одного зерна не прерывает остальных (критерий 3 мандата); все ok + moment_signal → 30;
   все ok → 0; таймаут одного зерна → 34 при живых остальных; rc=0 без версии → 1/32/33.
 
 ## Phase 4 — US3/US4: журналы, откат, режимы
 
-- [ ] T008 Тесты формата: эхо зерна — один непрерывный блок (INV-161-2, мутация «смешать вывод»
+- [x] T008 Тесты формата: эхо зерна — один непрерывный блок (INV-161-2, мутация «смешать вывод»
   красная); М4-строки времени фаз/групп проходят в блок дословно (фикстура: журнал зерна с
   «время=NN с»); сводка: по строке на зерно + итоговый код; `TRAIN_PARALLEL=0` — упавшее основное
   зерно останавливает цепочку, последующие не стартуют (ранняя семантика; критерий US4);
   последовательный поезд успешен — записи/коды неотличимы от прежних (пины существующих тестов).
-- [ ] T009 `src/capture/scheduled.py` + `tests/unit/test_scheduled_capture.py`: резолверы
+- [x] T009 `src/capture/scheduled.py` + `tests/unit/test_scheduled_capture.py`: резолверы
   `_resolve_parallel`/`_resolve_grain_timeout_minutes` — таблица значений env (пусто/1/0/мусор →
   fail-safe в последовательный; float/мусор таймаута), дефолты; докстринга модуля «Коды возврата»
   дополнена 34 (мутация «описание без 34» ловится греп-пином — паттерн 150).
@@ -87,9 +87,10 @@
   «записи журнала одним моментом» (INV-161-3); M7 «34 не участвует в худшем» (порядок кодов).
   Драйвер — якорные байтовые замены (прецедент 158: `tmp/`, дерево восстановлено байтово);
   список и результат — `specs/011-parallel-train-grains/mutation-probing.md`.
-- [ ] T011 Канон юнит-набора: `.venv\Scripts\pytest.exe -m "not data_dependent"` зелёный; новое
-  число ОДНО в tasks/заморозке (база 1215/1/0 + N новых), skip назван
-  (`tests/unit/test_ci_config.py:248`); ruff/mypy инкремента — 0.
+- [x] T011 Канон юнит-набора: `.venv\Scripts\pytest.exe -m "not data_dependent"` зелёный; новое
+  число ОДНО в tasks/заморозке (база 1215/1/0 + 32 новых), skip назван
+  (`tests/unit/test_ci_config.py:248`); ruff/mypy инкремента — 0. Выполнено 15.12:
+  **1247 passed / 1 skipped / 0 failed** (`-n auto --durations=10`, 4392,30 с); ruff/mypy — 0.
 - [ ] T012 A/B «последовательный vs параллельный» (критерий 2): драйвер `tmp/ab161.py` — один
   бандл (`check_readiness` ×1), движок в обоих режимах, `FINPLAN_CAPTURE_DIR` =
   `tmp/ab161/seq|par`, publication off; сравнение `rows.csv.gz` байты + `meta.json` без

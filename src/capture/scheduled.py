@@ -21,7 +21,9 @@
 0 — версия принята, момент в наблюдаемом окне · 17 — батч не пришёл до дедлайна (версия не создана,
 предыдущая цела) · **30 — версия принята, но момент вышел за наблюдаемое окно** (сигнал; в CI это
 `allow_failure: exit_codes: 30` — жёлтый job, а не красный: данные валидны, но время сдвинулось, и об этом
-должны знать) · **31 — сторож красный** · остальное — код `finplan capture` без изменений.
+должны знать) · **31 — сторож красный** · **34 — зерно поезда превысило таймаут и принудительно завершено
+(М3, фича 011: остальные зерна дорабатывают, итоговый код — «худшее из зерён»)** · остальное —
+код `finplan capture` без изменений.
 """
 
 from __future__ import annotations
@@ -30,10 +32,9 @@ import argparse
 import json
 import logging
 import os
-import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
@@ -44,6 +45,13 @@ from src.capture.readiness import Probe, propagation_lag_report, propagation_res
 # Путь эндпоинта, лимит страницы и разбор формы ответа `GET /batches` — общие с издателем
 # (`publisher.py`, фича 010 research D7): эндпоинт один, копий разбора формы быть не должно.
 from src.capture.publisher import _BATCHES_PAGE, _BATCHES_PATH, _extract_batches
+# Движок исполнения зерён поезда (М3, фича 011): Popen + poll; семантика (журнал, коды) — здесь.
+from src.capture.train_grains import (
+    GrainResult,
+    GrainTask,
+    format_duration,
+    run_grain_tasks,
+)
 from src.config.source_registry import non_rollbackable_tables
 
 logger = logging.getLogger("finplan")
@@ -61,6 +69,21 @@ EXIT_BALANCES_FAILED = 32
 #: Шаг факта продаж (фича 008): основной слепок и остатки прошли, продажи — нет. Код отдельный —
 #: та же причина, что у balances-шага: журнал и сторож различают, ЧТО именно в прогоне не состоялось.
 EXIT_SALES_FAILED = 33
+#: Зерно поезда превысило таймаут и принудительно завершено (М3, фича 011): поезд ждёт
+#: остальных, запись журнала — с причиной `grain_timeout`. Красная джоба: зависшее зерно —
+#: сбой, а не жёлтый сигнал (30 — про принятую версию).
+EXIT_GRAIN_TIMEOUT = 34
+#: Дефолт таймаута одного зерна, мин: здоровое зерно ≤ ~35 (balances: вычитка ~15 после М4 +
+#: свёртка + подтверждение публикации М1б до ~11); 90 = трёхкратный запас, ловит класс «зерно
+#: зависло» (прецедент 11.11: вычитка balances 2:15:00, отменена потолком джобы). Переопределяется
+#: `TRAIN_GRAIN_TIMEOUT_MINUTES` (≤ 0 / нечисловое — выключено; выключение осознанное — 0, не
+#: опечатка). Внешняя граница остаётся потолком CI-джобы (6 ч).
+DEFAULT_GRAIN_TIMEOUT_MINUTES = 90.0
+#: Каталог по-зёрнных журналов поезда (М3): stdout+stderr каждого зерна пишутся в свой файл,
+#: в журнал поезда вывод зерна попадает эхо-блоком при завершении — блоки не переплетаются.
+#: env-переопределение `FINPLAN_GRAIN_LOG_DIR` (симметрия `FINPLAN_SYNC_JOURNAL`/
+#: `FINPLAN_READINESS_BUNDLE`); файлы — артефакт CI вместе с `out/`.
+DEFAULT_GRAIN_LOG_DIR = "out/grain-logs"
 
 DEFAULT_JOURNAL_PATH = "out/sync-journal.jsonl"
 JOURNAL_SCHEMA = 1
@@ -525,6 +548,35 @@ def _resolve_sales(env: dict[str, str]) -> bool:
     return env.get("CI_PIPELINE_SOURCE") == "schedule"
 
 
+def _resolve_parallel(env: dict[str, str]) -> bool:
+    """Параллельный ли режим исполнения зерён (М3, фича 011). Умолчание — ДА: это режим поезда
+    после М3, а живой контроль ходит и ручными джобами из main (факты 9–15.12) — привязка
+    умолчания к `CI_PIPELINE_SOURCE` (паттерн `_resolve_publish`) оставила бы эффект фичи на флаге,
+    который забывают ставить. Явное значение перекрывает умолчание: `0` и любое иное непустое —
+    последовательная цепочка (откат без правки кода: CI-переменная `TRAIN_PARALLEL=0`), ранняя
+    семантика до М3 — упавшее зерно останавливает запуск последующих."""
+    raw = env.get("TRAIN_PARALLEL", "").strip()
+    if raw:
+        return raw == "1"
+    return True
+
+
+def _resolve_grain_timeout_minutes(env: dict[str, str]) -> float | None:
+    """Таймаут одного зерна, мин (М3): env `TRAIN_GRAIN_TIMEOUT_MINUTES`; пусто — дефолт 90;
+    `≤ 0` — выключен (осознанное отключение страховки). Нечисловое значение — выключено тоже:
+    парсинг молча подставить дефолт не может (переключение «страховка вкл/выкл» обязан делать
+    человек), а ронять поезд опечаткой в редко правимой ручке хуже, чем работать без неё —
+    внешняя граница (потолок джобы) остаётся."""
+    raw = env.get("TRAIN_GRAIN_TIMEOUT_MINUTES", "").strip()
+    if not raw:
+        return DEFAULT_GRAIN_TIMEOUT_MINUTES
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
 def sales_capture_argv(*, publish: bool, readiness_path: str | None = None) -> list[str]:
     """Аргументы `finplan capture-sales` — без периодов: окно выгрузки от дня прогона (FR-002).
 
@@ -586,6 +638,162 @@ def _safe_latest(store: Any, grain: str) -> tuple[Any | None, str | None]:
         return None, f"store_read_error: {type(exc).__name__}: {exc}"
 
 
+@dataclass(frozen=True)
+class _GrainSpec:
+    """Зерно поезда для движка `train_grains` (М3): argv, статусы записи журнала и код «rc=0,
+    а версии нет». `primary` — основное зерно (summary/detail по `CAPTURE_GRAIN`): единственное с
+    `version_is_new`, момент-сигналом и печатью СИГНАЛА — логика инлайн-блоков `run()` до М3."""
+
+    name: str
+    argv: list[str]
+    ok_status: str
+    fail_status: str
+    no_version_code: int
+    primary: bool
+
+
+@dataclass(frozen=True)
+class _TrainContext:
+    """Контекст финализации зерён: журнал, измерения шага и стор — одни на весь поезд."""
+
+    journal: str
+    arrival: ArrivalResult
+    window: SyncWindow
+    store: Any
+    step_now: Callable[[], datetime]
+
+
+def _finalize_grain(
+    ctx: _TrainContext, spec: _GrainSpec, result: GrainResult,
+    *, before: Any, before_error: str | None, timeout_minutes: float | None,
+) -> tuple[dict[str, Any], int | None]:
+    """Запись журнала завершившегося зерна и его вклад в итоговый код поезда (М3).
+
+    Логика — инлайн-блоки `run()` до М3 дословно (статусы, `version_is_new`, `moment_signal`,
+    печать СИГНАЛА, reason-строки, `_safe_latest`-конвенция «запись ценнее падения»); добавлена
+    только таймаут-ветка (код 34). Чтение меты — до ветвления по rc, как у шагов balances/sales
+    до М3; у основного зерна при rc≠0 метa не используется — запись без меты, как до М3.
+    Возвращает (запись, код вклада): код None — зерно не падало (успех/момент-сигнал).
+    """
+    meta, meta_error = _safe_latest(ctx.store, spec.name)
+    rc = result.rc
+    if result.timed_out:
+        record = build_record(
+            recorded_at=ctx.step_now(), status=spec.fail_status, arrival=ctx.arrival,
+            window=ctx.window, meta=meta, capture_exit_code=rc,
+            reason=(
+                f"grain_timeout: зерно {spec.name} превысило "
+                f"{timeout_minutes} мин и принудительно завершено"
+            ),
+        )
+        append_record(ctx.journal, record)
+        return record, EXIT_GRAIN_TIMEOUT
+    if not spec.primary:
+        # Шаг balances/sales (фичи 007/008): своя запись и свой код; неудача не затирает
+        # результаты остальных зерён — каждое пишет СВОЮ запись и свой код возврата.
+        if rc == 0 and meta is not None:
+            record = build_record(
+                recorded_at=ctx.step_now(), status=spec.ok_status, arrival=ctx.arrival,
+                window=ctx.window, meta=meta, capture_exit_code=rc,
+            )
+            append_record(ctx.journal, record)
+            return record, None
+        record = build_record(
+            recorded_at=ctx.step_now(), status=spec.fail_status, arrival=ctx.arrival,
+            window=ctx.window, meta=meta, capture_exit_code=rc,
+            reason=meta_error or f"{spec.name}_capture_failed",
+        )
+        append_record(ctx.journal, record)
+        return record, rc if rc != 0 else spec.no_version_code
+    if rc != 0:
+        record = build_record(
+            recorded_at=ctx.step_now(), status=spec.fail_status, arrival=ctx.arrival,
+            window=ctx.window, capture_exit_code=rc,
+        )
+        append_record(ctx.journal, record)
+        return record, rc
+    if meta is None:
+        # Реальный rc (не выдуманная 1) и поле причины: захват вернул 0, а версии нет — аномалия,
+        # которую не называет ни статус, ни код (should-fix ревью 109, круг 2).
+        reason = meta_error or "capture_ok_no_version_in_store"
+        record = build_record(
+            recorded_at=ctx.step_now(), status=spec.fail_status, arrival=ctx.arrival,
+            window=ctx.window, capture_exit_code=rc, reason=reason,
+        )
+        append_record(ctx.journal, record)
+        print(f"захват вернул 0, но версии нет ({reason}) — журнал без момента", file=sys.stderr)
+        return record, 1
+    version_is_new = (  # нечитаемый «до» = не вычислимо; в CI каталог не кэшируется и там всегда True
+        True if before_error else before is None or (before.capture_id, before.as_of) != (meta.capture_id, meta.as_of)
+    )
+    record = build_record(
+        recorded_at=ctx.step_now(), status=spec.ok_status, arrival=ctx.arrival,
+        window=ctx.window, meta=meta, capture_exit_code=rc,
+    )
+    # Идемпотентный повтор (`UNIQUE(as_of, grain)`) возвращает уже существующую версию: журнал берёт
+    # «последнюю в каталоге», поэтому честно помечаем, создал ли её ЭТОТ прогон.
+    record["version_is_new"] = version_is_new
+    if before_error:
+        record["reason"] = f"version_is_new не вычислим: {before_error}"
+    if record["deviation"]["status"] not in ("within", "not_applicable"):
+        record["status"] = "moment_signal"
+    append_record(ctx.journal, record)
+    if record["status"] == "moment_signal":
+        # Печать ДО шага остатков: неудача шага (ранний return) больше не глушит сигнал
+        # оператору — сигнал относится к основному слепку, а не к остаткам (круг 1 review).
+        d = record["deviation"]
+        print(
+            f"СИГНАЛ: батч BI закрылся в {meta.as_of.time().isoformat(timespec='minutes')} — "
+            f"вне наблюдаемого окна {ctx.window.start:%H:%M}–{ctx.window.end:%H:%M} ({d['status']}, "
+            f"на {d['minutes_outside']} мин). Время синхронизации сдвинулось; версия принята.",
+            file=sys.stderr,
+        )
+    return record, None
+
+
+def _train_exit_code(
+    specs: Sequence[_GrainSpec], contributions: dict[str, int | None],
+    primary_record: dict[str, Any] | None,
+) -> int:
+    """Итоговый код поезда — «худшее из зерён» (М3, FR-009): код первого упавшего зерна в порядке
+    поезда (summary → balances → sales); 30 (момент-сигнал) — только если ни одно зерно не упало;
+    0 — все успешны. Порядок поезда, а не момент падения: последовательная цепочка до М3
+    возвращала код первого упавшего шага — правило обобщает её на случай, когда успели поработать
+    все зерна. Числовой максимум отвергнут: 33 «шаг упал» не «важнее» 19 «регистр не записан»,
+    а CI-семантика кода 30 (жёлтый) держится на том, что сигнал не выдаётся при падениях."""
+    for spec in specs:
+        contribution = contributions.get(spec.name)
+        if contribution is not None:
+            return contribution
+    if primary_record is not None and primary_record["status"] == "moment_signal":
+        return EXIT_MOMENT_SIGNAL
+    return 0
+
+
+def _print_train_summary(
+    specs: Sequence[_GrainSpec], results: Sequence[GrainResult],
+    records: dict[str, dict[str, Any]], exit_code: int,
+) -> None:
+    """Финальная сводка поезда (М3, FR-006): по строке на зерно (код, длительность, статус записи
+    журнала) и итоговый код — читаемая точка после эхо-блоков зерён. Незапущенные зерна (цепочка
+    остановлена в последовательном режиме) названы явно — молчание строки было бы ложью о прогоне."""
+    results_by_name = {result.task.name: result for result in results}
+    print("━━━ ПОЕЗД: сводка ━━━", flush=True)
+    for spec in specs:
+        result = results_by_name.get(spec.name)
+        record = records.get(spec.name)
+        if result is None:
+            print(f"{spec.name}: не запускался (цепочка остановлена упавшим зерном)", flush=True)
+            continue
+        timeout_note = ", таймаут" if result.timed_out else ""
+        status = record["status"] if record is not None else "—"
+        print(
+            f"{spec.name}: rc={result.rc}{timeout_note}, "
+            f"{format_duration(result.duration_seconds)}, запись журнала: {status}",
+            flush=True,
+        )
+    print(f"итоговый код поезда: {exit_code}", flush=True)
+
 def run(env: dict[str, str] | None = None) -> int:
     """Ожидание батча → ЕДИНЫЙ readiness → бандл → `finplan capture` → запись журнала → сигнал.
 
@@ -598,6 +806,13 @@ def run(env: dict[str, str] | None = None) -> int:
     свежесть после общего вердикта (решение владельца 8.12 20:45). Отказ готовности — статус
     `readiness_failed` и код 17/код исключения: зерна не стартуют, как сегодня останавливал их FAIL
     первого зерна.
+
+    Зерна поезда (М3, фича 011): после бандла поезд исполняет зерна движком `train_grains` —
+    параллельно (умолчание: сумма путей → максимум, критический путь balances) или
+    последовательной цепочкой (`TRAIN_PARALLEL=0` — откат прежней семантики). Вывод зерна —
+    по-зёрнный файл с эхо-блоком при завершении; падение зерна не валит остальных; итоговый
+    код — «худшее из зерён» (первый упавший в порядке поезда; 30 — только без падений);
+    таймаут зерна — код 34.
     """
     from src.capture.readiness_bundle import DEFAULT_BUNDLE_PATH, save_bundle  # noqa: PLC0415
     from src.capture.service import check_readiness  # noqa: PLC0415
@@ -696,105 +911,67 @@ def run(env: dict[str, str] | None = None) -> int:
 
     argv = capture_argv(period, grain=grain, publish=publish, readiness_path=str(bundle_path))
     store = LocalCaptureStore(load_capture_dir())
-    before, before_error = _safe_latest(store, grain)
-    rc = subprocess.run(argv, check=False).returncode  # noqa: S603 — argv собран из своих констант
-    if rc != 0:
-        append_record(
-            journal,
-            build_record(recorded_at=step_now(), status="capture_failed", arrival=arrival, window=window, capture_exit_code=rc),
-        )
-        return rc
 
-    meta, meta_error = _safe_latest(store, grain)
-    if meta is None:
-        # Реальный rc (не выдуманная 1) и поле причины: захват вернул 0, а версии нет — аномалия,
-        # которую не называет ни статус, ни код (should-fix ревью 109, круг 2).
-        reason = meta_error or "capture_ok_no_version_in_store"
-        append_record(
-            journal,
-            build_record(
-                recorded_at=step_now(), status="capture_failed", arrival=arrival, window=window,
-                capture_exit_code=rc, reason=reason,
-            ),
-        )
-        print(f"захват вернул 0, но версии нет ({reason}) — журнал без момента", file=sys.stderr)
-        return 1
-    version_is_new = (  # нечитаемый «до» = не вычислимо; в CI каталог не кэшируется и там всегда True
-        True if before_error else before is None or (before.capture_id, before.as_of) != (meta.capture_id, meta.as_of)
-    )
-    record = build_record(
-        recorded_at=step_now(), status="ok", arrival=arrival, window=window, meta=meta, capture_exit_code=rc
-    )
-    # Идемпотентный повтор (`UNIQUE(as_of, grain)`) возвращает уже существующую версию: журнал берёт
-    # «последнюю в каталоге», поэтому честно помечаем, создал ли её ЭТОТ прогон.
-    record["version_is_new"] = version_is_new
-    if before_error:
-        record["reason"] = f"version_is_new не вычислим: {before_error}"
-    if record["deviation"]["status"] not in ("within", "not_applicable"):
-        record["status"] = "moment_signal"
-    append_record(journal, record)
-    if record["status"] == "moment_signal":
-        # Печать ДО шага остатков: неудача шага (ранний return) больше не глушит сигнал
-        # оператору — сигнал относится к основному слепку, а не к остаткам (круг 1 review).
-        d = record["deviation"]
-        print(
-            f"СИГНАЛ: батч BI закрылся в {meta.as_of.time().isoformat(timespec='minutes')} — "
-            f"вне наблюдаемого окна {window.start:%H:%M}–{window.end:%H:%M} ({d['status']}, "
-            f"на {d['minutes_outside']} мин). Время синхронизации сдвинулось; версия принята.",
-            file=sys.stderr,
-        )
-
-    # ── Шаг товарных остатков (фича 007, ТЗ этапа 4 домена 1): ПОСЛЕ успешного основного слепка.
-    # Запускается и при `moment_signal` — момент-сигнал означает «версия принята, окно сдвинулось»,
-    # основной слепок при этом состоялся. Неудача шага не затирает результат основного слепка:
-    # версия основного grain уже в каталоге и журнале, шаг пишет СВОЮ запись и свой код возврата.
+    # ── Зерна поезда (М3, фича 011): движок `train_grains` — параллельно (умолчание) или
+    # последовательной цепочкой (`TRAIN_PARALLEL=0`). Состав зерён — прежние флаги
+    # (`BALANCES_CAPTURE`/`SALES_CAPTURE`, основное — всегда); все argv несут ОДИН бандл (М2 —
+    # у трёх зерён один `as_of`, механика не тронута). Падение зерна не валит остальных: поезд
+    # ждёт всех (в т.ч. зерно, упавшее на publish с кодом 19), итоговый код — «худшее из зерён»;
+    # вывод зерна — по-зёрнный файл + эхо-блок; таймаут зерна — код 34.
+    specs: list[_GrainSpec] = [
+        _GrainSpec(
+            name=grain, argv=argv, ok_status="ok", fail_status="capture_failed",
+            no_version_code=1, primary=True,
+        ),
+    ]
     if _resolve_balances(env):
-        b_argv = balances_capture_argv(publish=publish, readiness_path=str(bundle_path))
-        b_rc = subprocess.run(b_argv, check=False).returncode  # noqa: S603 — argv из своих констант
-        b_meta, b_meta_error = _safe_latest(store, "balances")
-        if b_rc == 0 and b_meta is not None:
-            b_record = build_record(
-                recorded_at=step_now(), status="balances_ok", arrival=arrival, window=window,
-                meta=b_meta, capture_exit_code=b_rc,
-            )
-            append_record(journal, b_record)
-        else:
-            append_record(
-                journal,
-                build_record(
-                    recorded_at=step_now(), status="balances_failed", arrival=arrival, window=window,
-                    meta=b_meta, capture_exit_code=b_rc,
-                    reason=b_meta_error or "balances_capture_failed",
-                ),
-            )
-            return b_rc if b_rc != 0 else EXIT_BALANCES_FAILED
-
-    # ── Шаг факта продаж (фича 008, этап 4 домен 2): ПОСЛЕ успешного balances-шага.
-    # Неудача не затирает результаты предыдущих шагов: своя запись журнала и свой код возврата.
+        specs.append(_GrainSpec(
+            name="balances",
+            argv=balances_capture_argv(publish=publish, readiness_path=str(bundle_path)),
+            ok_status="balances_ok", fail_status="balances_failed",
+            no_version_code=EXIT_BALANCES_FAILED, primary=False,
+        ))
     if _resolve_sales(env):
-        s_argv = sales_capture_argv(publish=publish, readiness_path=str(bundle_path))
-        s_rc = subprocess.run(s_argv, check=False).returncode  # noqa: S603 — argv из своих констант
-        s_meta, s_meta_error = _safe_latest(store, "sales")
-        if s_rc == 0 and s_meta is not None:
-            s_record = build_record(
-                recorded_at=step_now(), status="sales_ok", arrival=arrival, window=window,
-                meta=s_meta, capture_exit_code=s_rc,
-            )
-            append_record(journal, s_record)
-        else:
-            append_record(
-                journal,
-                build_record(
-                    recorded_at=step_now(), status="sales_failed", arrival=arrival, window=window,
-                    meta=s_meta, capture_exit_code=s_rc,
-                    reason=s_meta_error or "sales_capture_failed",
-                ),
-            )
-            return s_rc if s_rc != 0 else EXIT_SALES_FAILED
+        specs.append(_GrainSpec(
+            name="sales",
+            argv=sales_capture_argv(publish=publish, readiness_path=str(bundle_path)),
+            ok_status="sales_ok", fail_status="sales_failed",
+            no_version_code=EXIT_SALES_FAILED, primary=False,
+        ))
+    tasks = [
+        GrainTask(
+            name=spec.name, argv=spec.argv,
+            log_path=Path(env.get("FINPLAN_GRAIN_LOG_DIR", DEFAULT_GRAIN_LOG_DIR)) / f"{spec.name}.log",
+        )
+        for spec in specs
+    ]
+    timeout_minutes = _resolve_grain_timeout_minutes(env)
+    # «до» основного зерна — как до М3: до старта зерён (в параллели они стартуют одновременно);
+    # нечитаемость не роняет прогон (`_safe_latest`), `version_is_new` помечается нечитаемым.
+    before, before_error = _safe_latest(store, grain)
+    ctx = _TrainContext(journal=journal, arrival=arrival, window=window, store=store, step_now=step_now)
+    by_name = {spec.name: spec for spec in specs}
+    contributions: dict[str, int | None] = {}
+    records: dict[str, dict[str, Any]] = {}
 
-    if record["status"] == "moment_signal":
-        return EXIT_MOMENT_SIGNAL
-    return 0
+    def on_complete(result: GrainResult) -> bool:
+        """Запись журнала зерна в момент ЕГО завершения; True — зерно упало (стоп цепочки)."""
+        spec = by_name[result.task.name]
+        record, contribution = _finalize_grain(
+            ctx, spec, result, before=before, before_error=before_error,
+            timeout_minutes=timeout_minutes,
+        )
+        records[spec.name] = record
+        contributions[spec.name] = contribution
+        return contribution is not None
+
+    results = run_grain_tasks(
+        tasks, parallel=_resolve_parallel(env), timeout_minutes=timeout_minutes,
+        on_complete=on_complete,
+    )
+    exit_code = _train_exit_code(specs, contributions, records.get(grain))
+    _print_train_summary(specs, results, records, exit_code)
+    return exit_code
 
 
 def watchdog(env: dict[str, str] | None = None) -> int:

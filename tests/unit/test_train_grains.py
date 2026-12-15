@@ -1,0 +1,522 @@
+"""Движок исполнения зерён поезда (М3, фича 011): параллельность, изоляция падений, таймауты.
+
+Два уровня:
+- **движок** (`train_grains.run_grain_tasks`) — напрямую: порядок запуска/завершения, политики,
+  таймаут, эхо-блоки (INV-161-1/2/5/6);
+- **поезд** (`scheduled.run`) — записи журнала, итоговый код «худшее из зерён» (INV-161-3/4),
+  включая критерий 3 мандата: зерно упало на publish с кодом 19 — поезд ждёт остальных.
+
+БД не нужна: процессы подменяются фейками, часы/сон — тоже. Фикстуры поезда переиспользуются из
+`test_scheduled_capture` (одна точка правды для окружения `run`).
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+import src.capture.scheduled as s
+import src.capture.train_grains as tg
+from src.capture.train_grains import GrainResult, GrainTask, run_grain_tasks
+from tests.unit.test_scheduled_capture import (
+    D,
+    Clock,
+    _meta,
+    _patch_run,
+    _patch_three_grain_versions,
+)
+
+P = pytest.MonkeyPatch  # только для аннотаций
+
+
+# ── резолверы режимов и таймаута (T001/T009) ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, True),                       # умолчание — параллельный режим поезда (М3)
+        ({"TRAIN_PARALLEL": "1"}, True),
+        ({"TRAIN_PARALLEL": "0"}, False), # откат: CI-переменная без правки кода
+        ({"TRAIN_PARALLEL": "мусор"}, False),  # fail-safe — в последовательный
+        ({"TRAIN_PARALLEL": " "}, True),  # пустое значение = умолчанию
+    ],
+)
+def test_resolve_parallel_table(env: dict, expected: bool) -> None:
+    assert s._resolve_parallel(env) is expected
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, 90.0),                       # дефолт: здоровое зерно ≤ ~35 мин, трёхкратный запас
+        ({"TRAIN_GRAIN_TIMEOUT_MINUTES": "120.5"}, 120.5),
+        ({"TRAIN_GRAIN_TIMEOUT_MINUTES": "0"}, None),   # осознанное выключение
+        ({"TRAIN_GRAIN_TIMEOUT_MINUTES": "-5"}, None),
+        ({"TRAIN_GRAIN_TIMEOUT_MINUTES": "мусор"}, None),  # опечатка — страховка выключена, не молча подменена
+        ({"TRAIN_GRAIN_TIMEOUT_MINUTES": ""}, 90.0),
+    ],
+)
+def test_resolve_grain_timeout_table(env: dict, expected: float | None) -> None:
+    assert s._resolve_grain_timeout_minutes(env) == expected
+
+
+def test_module_docstring_documents_the_timeout_code() -> None:
+    """Код 34 назван в таблице кодов модуля — оператор красной джобы ищет значение именно там."""
+    assert "34" in (s.__doc__ or "") and "таймаут" in (s.__doc__ or "")
+
+
+# ── движок: фейки процессов ───────────────────────────────────────────────────────────────────
+
+
+class _FakeClock:
+    """Монотонные часы движка: сон «ждёт» 100 с за интервал опроса — таймаут наступает за 1–2 итерации."""
+
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def monotonic(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.t += 100.0
+
+
+def _engine_tasks(tmp_path: Path) -> list[GrainTask]:
+    logs = tmp_path / "logs"
+    return [
+        GrainTask(name="summary", argv=["fake", "summary"], log_path=logs / "summary.log"),
+        GrainTask(name="balances", argv=["fake", "balances"], log_path=logs / "balances.log"),
+        GrainTask(name="sales", argv=["fake", "sales"], log_path=logs / "sales.log"),
+    ]
+
+
+def _engine_popen(monkeypatch, events: list, *, rc_by: dict | None = None,
+                  delay: dict | None = None, write_log: dict | None = None):
+    """Фейк `subprocess.Popen` движка: имя зерна — последний элемент argv; `rc_by`/`delay` —
+    поведение по зерну (`delay` — сколько первых poll'ов молчат: имитация долгого зерна);
+    `write_log` — строки, которые «зерно» пишет в свой журнал-файл (проверка эха)."""
+
+    class FakePopen:
+        def __init__(self, argv, stdout=None, stderr=None, **kwargs):
+            self.name = argv[-1]
+            events.append(("launch", self.name))
+            self._target_rc = (rc_by or {}).get(self.name, 0)
+            self._rc: int | None = None
+            self._polls = 0
+            self.killed = False
+            if stdout is not None and write_log:
+                stdout.write((write_log.get(self.name, "")).encode("utf-8"))
+
+        def poll(self):
+            if self._rc is not None:
+                return self._rc
+            self._polls += 1
+            if self._polls <= (delay or {}).get(self.name, 0):
+                return None
+            self._rc = self._target_rc
+            return self._rc
+
+        def kill(self) -> None:
+            self.killed = True
+            self._rc = 1
+
+    monkeypatch.setattr(tg.subprocess, "Popen", FakePopen)
+    return FakePopen
+
+
+# ── движок: параллельная политика (INV-161-1, US1) ────────────────────────────────────────────
+
+
+def test_parallel_launches_all_before_any_completion(monkeypatch, tmp_path) -> None:
+    """(М3, INV-161-1) Параллельно: старты ВСЕХ зерён предшествуют любому завершению — сумма
+    путей стала максимумом. Мутация M1 «дождись перед запуском следующего» обязана краснеть."""
+    events: list = []
+    _engine_popen(monkeypatch, events)
+    completions: list = []
+
+    def on_complete(result: GrainResult) -> bool:
+        completions.append(result.task.name)
+        return False
+
+    results = run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                              timeout_minutes=None, on_complete=on_complete)
+    launches = [name for kind, name in events if kind == "launch"]
+    assert launches == ["summary", "balances", "sales"]
+    assert len(completions) == 3
+    assert events[:3] == [("launch", n) for n in launches], "сначала — все три старта"
+    assert [r.task.name for r in results] == ["summary", "balances", "sales"]
+
+
+def test_parallel_failure_does_not_stop_others(monkeypatch, tmp_path) -> None:
+    """(М3, INV-161-5) Падение balances (rc=19, публикация) не останавливает summary и sales:
+    поезд ждёт всех — регистр допускает произвольный порядок, зерна порознь безопасны."""
+    events: list = []
+    _engine_popen(monkeypatch, events, rc_by={"balances": 19})
+    failed: list = []
+
+    def on_complete(result: GrainResult) -> bool:
+        if result.task.name == "balances":
+            failed.append(result.rc)
+            return True
+        return False
+
+    results = run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                              timeout_minutes=None, on_complete=on_complete)
+    assert failed == [19]
+    assert [r.task.name for r in results] == ["summary", "balances", "sales"], "все зерна доработали"
+    launches = [name for kind, name in events if kind == "launch"]
+    assert launches == ["summary", "balances", "sales"]
+
+
+# ── движок: последовательная политика (INV-161-5', US4) ───────────────────────────────────────
+
+
+def test_sequential_waits_each_before_next_launch(monkeypatch, tmp_path) -> None:
+    """(М3) `TRAIN_PARALLEL=0`: запусти одно — дождись — следующее; порядок чередуется строго."""
+    events: list = []
+    _engine_popen(monkeypatch, events)
+
+    def on_complete(result: GrainResult) -> bool:
+        events.append(("complete", result.task.name))
+        return False
+
+    run_grain_tasks(_engine_tasks(tmp_path), parallel=False,
+                    timeout_minutes=None, on_complete=on_complete)
+    assert events == [
+        ("launch", "summary"), ("complete", "summary"),
+        ("launch", "balances"), ("complete", "balances"),
+        ("launch", "sales"), ("complete", "sales"),
+    ]
+
+
+def test_sequential_stops_chain_on_failure(monkeypatch, tmp_path) -> None:
+    """(М3, US4) Последовательная цепочка: упавшее зерно останавливает запуск последующих —
+    ранняя семантика до М3 (откат TRAIN_PARALLEL=0 воспроизводит её)."""
+    events: list = []
+    _engine_popen(monkeypatch, events, rc_by={"summary": 17})
+
+    def on_complete(result: GrainResult) -> bool:
+        events.append(("complete", result.task.name))
+        return result.task.name == "summary"
+
+    results = run_grain_tasks(_engine_tasks(tmp_path), parallel=False,
+                              timeout_minutes=None, on_complete=on_complete)
+    assert [r.task.name for r in results] == ["summary"], "balances/sales не стартуют"
+    assert ("launch", "balances") not in events
+
+
+# ── движок: таймаут зерна (INV-161-6, US4) ────────────────────────────────────────────────────
+
+
+def test_timeout_kills_only_the_slow_grain(monkeypatch, tmp_path) -> None:
+    """(М3, INV-161-6) Превысившее зерно убито (timed_out, причина у поезда), остальные
+    дорабатывают сами. Мутация M4 «таймаут не убивает» обязана краснеть."""
+    clock = _FakeClock()
+    monkeypatch.setattr(tg, "time", clock)
+    events: list = []
+    _engine_popen(monkeypatch, events, delay={"balances": 10**6})
+    seen: list = []
+
+    def on_complete(result: GrainResult) -> bool:
+        seen.append((result.task.name, result.timed_out, result.rc))
+        return result.timed_out
+
+    results = run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                              timeout_minutes=1.0, on_complete=on_complete)
+    by_name = {r.task.name: r for r in results}
+    assert by_name["balances"].timed_out and by_name["balances"].rc == 1
+    assert not by_name["summary"].timed_out and not by_name["sales"].timed_out
+    # summary/sales завершились ДО убийства balances: их события раньше таймаут-завершения
+    assert seen[0][0] != "balances" and seen[1][0] != "balances"
+    # длительность убитого зерна больше таймаута, мгновенных — меньше
+    assert by_name["balances"].duration_seconds >= 60.0
+    assert by_name["summary"].duration_seconds < 60.0
+
+def test_echo_blocks_are_contiguous_and_carry_m4_lines(monkeypatch, tmp_path, capsys) -> None:
+    """(М3, INV-161-2 + критерий 4) Вывод зерна попадает в stdout поезда ОДНИМ непрерывным
+    блоком между своими метками; строки времени фаз/групп М4 («время=NN с») проходят дословно.
+    Мутация M5 «эхо стримится вперемешку» обязана краснеть."""
+    events: list = []
+    _engine_popen(monkeypatch, events, write_log={
+        "summary": "выгрузка SQL: 522062 строк\nсвёртка: 1038 строк\n",
+        "balances": "фаза 1 агрегаты: время=302 с\nгруппа Ост: время=63 с\n",
+        "sales": "факт продаж прочитан: 117489 строк\n",
+    })
+
+    def on_complete(result: GrainResult) -> bool:
+        return False
+
+    run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                    timeout_minutes=None, on_complete=on_complete)
+    out = capsys.readouterr().out
+    for grain, needle in (
+        ("summary", "выгрузка SQL: 522062 строк"),
+        ("balances", "группа Ост: время=63 с"),
+        ("sales", "факт продаж прочитан: 117489 строк"),
+    ):
+        header = out.index(f"━━━ {grain}: вывод зерна")
+        footer = out.index(f"━━━ {grain}: конец вывода")
+        assert header < out.index(needle) < footer, f"строка {needle!r} вне блока зерна {grain}"
+    # блоки не пересекаются: границы вложенности не чередуются
+    boundaries = []
+    for grain in ("summary", "balances", "sales"):
+        boundaries.append((out.index(f"━━━ {grain}: вывод зерна"), +1))
+        boundaries.append((out.index(f"━━━ {grain}: конец вывода"), -1))
+    depth = 0
+    for pos, delta in sorted(boundaries):
+        depth += delta
+        assert depth in (0, 1), "блоки вывода зерён переплетаются"
+
+
+def test_engine_returns_results_in_task_order_regardless_of_completion(monkeypatch, tmp_path) -> None:
+    """(М3) Результаты — в порядке ЗАДАЧ поезда (summary → balances → sales), а не завершения:
+    итоговый код и сводка читают детерминированный порядок."""
+    events: list = []
+    _engine_popen(monkeypatch, events, delay={"summary": 3})  # основное зерно — самое долгое
+    completions: list = []
+
+    def on_complete(result: GrainResult) -> bool:
+        completions.append(result.task.name)
+        return False
+
+    results = run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                              timeout_minutes=None, on_complete=on_complete)
+    assert completions != ["summary", "balances", "sales"], "фикстура должна давать иной порядок завершения"
+    assert [r.task.name for r in results] == ["summary", "balances", "sales"]
+
+
+# ── поезд: итоговый код «худшее из зерён» (INV-161-4, US2) ────────────────────────────────────
+
+
+def _grain_of_argv(argv: list) -> str:
+    if "capture-balances" in argv:
+        return "balances"
+    if "capture-sales" in argv:
+        return "sales"
+    return argv[argv.index("--grain") + 1]
+
+
+def _patch_train_popen(monkeypatch, *, rc_by: dict, delay: dict | None = None,
+                       clock: Clock | None = None, calls: dict | None = None):
+    """Фейк зерён для `scheduled.run` поверх `_patch_run`: коды/задержки по зерну; события
+    запуска (launch) — порядок политики; argv пишется в `calls["argv"]` (симметрия FakePopen)."""
+
+    class TrainPopen:
+        def __init__(self, argv, stdout=None, stderr=None, **kwargs):
+            self.name = _grain_of_argv(argv)
+            self._target_rc = rc_by.get(self.name, 0)
+            self._rc: int | None = None
+            self._polls = 0
+            self.killed = False
+            self.events.append(("launch", self.name))
+            if calls is not None:
+                calls["argv"].append(list(argv))
+
+        events: list = []
+
+        def poll(self):
+            if self._rc is not None:
+                return self._rc
+            self._polls += 1
+            if self._polls <= (delay or {}).get(self.name, 0):
+                return None
+            if clock is not None:
+                clock.t += 600.0
+            self._rc = self._target_rc
+            return self._rc
+
+        def kill(self) -> None:
+            self.killed = True
+            self._rc = 1
+
+    TrainPopen.events = []
+    monkeypatch.setattr(tg.subprocess, "Popen", TrainPopen)
+    return TrainPopen
+
+
+def _train_env(monkeypatch, tmp_path, as_of: datetime, **kwargs):
+    env, calls = _patch_run(monkeypatch, tmp_path, as_of)
+    env.update(BALANCES_CAPTURE="1", SALES_CAPTURE="1")
+    _patch_three_grain_versions(monkeypatch, as_of)
+    return env, calls
+
+
+def test_train_exit_is_the_first_failed_grain_in_train_order(monkeypatch, tmp_path) -> None:
+    """(М3, INV-161-4) Итог — код первого упавшего В ПОРЯДКЕ ПОЕЗДА (summary → balances → sales),
+    не числовой максимум и не «кто раньше упал». Мутация M3 обязана краснеть."""
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    _patch_train_popen(monkeypatch, rc_by={"summary": 17, "balances": 19, "sales": 33})
+    assert s.run(env) == 17, "код основного зерна — первого в порядке поезда, а не максимум (33)"
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["capture_failed", "balances_failed", "sales_failed"]
+
+
+def test_train_exit_balances_19_when_only_balances_fails(monkeypatch, tmp_path) -> None:
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    _patch_train_popen(monkeypatch, rc_by={"balances": 19})
+    assert s.run(env) == 19
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["ok", "balances_failed", "sales_ok"]
+
+
+def test_train_waits_for_the_publish19_grain_and_keeps_others(monkeypatch, tmp_path) -> None:
+    """(М3, критерий 3 мандата) Зерно balances «висит на публикации» (код 19, долгий poll М1б):
+    поезд ждёт его ДО КОНЦА — summary и sales успевают завершиться и записаться раньше."""
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    popen = _patch_train_popen(monkeypatch, rc_by={"balances": 19}, delay={"balances": 4})
+    assert s.run(env) == 19
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    # записи — в порядке ЗАВЕРШЕНИЯ: мгновенные summary/sales раньше зависшего balances
+    assert [r["status"] for r in recs] == ["ok", "sales_ok", "balances_failed"]
+    # поезд не бросил остальных на полпути: обе записи стоят ДО записи зависшего зерна
+    launches = [name for kind, name in popen.events if kind == "launch"]
+    assert launches == ["summary", "balances", "sales"], "все зерна стартовали одновременно"
+
+
+def test_train_exit_moment_signal_only_without_failures(monkeypatch, tmp_path) -> None:
+    """(М3, FR-009) 30 (жёлтый CI) выдаётся только если ни одно зерно не упало — сбой важнее
+    сигнала; все успешны + момент вне окна → 30; все успешны и в окне → 0."""
+    late = D.replace(hour=11, minute=40)  # вне наблюдаемого окна → moment_signal основного зерна
+    env, _ = _train_env(monkeypatch, tmp_path, late)
+    _patch_train_popen(monkeypatch, rc_by={})
+    assert s.run(env) == s.EXIT_MOMENT_SIGNAL == 30
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["moment_signal", "balances_ok", "sales_ok"]
+
+
+def test_train_exit_failure_suppresses_moment_signal(monkeypatch, tmp_path) -> None:
+    late = D.replace(hour=11, minute=40)
+    env, _ = _train_env(monkeypatch, tmp_path, late)
+    _patch_train_popen(monkeypatch, rc_by={"sales": 33})
+    assert s.run(env) == 33, "падение зерна глушит жёлтый сигнал — как цепочка до М3"
+
+
+def test_train_all_ok_exit_0(monkeypatch, tmp_path) -> None:
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    _patch_train_popen(monkeypatch, rc_by={})
+    assert s.run(env) == 0
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["ok", "balances_ok", "sales_ok"]
+    assert recs[0]["version_is_new"] is True
+
+
+def test_train_no_version_codes_per_grain(monkeypatch, tmp_path) -> None:
+    """(М3) rc=0 без версии: шаговые коды 1/32/33 сохраняются (по зерну), итог — «худшее»."""
+    import src.capture.store as store_mod
+    from types import SimpleNamespace
+
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    _patch_train_popen(monkeypatch, rc_by={})
+    reads = {"summary": 0}
+
+    def latest(grain):
+        if grain == "summary":
+            reads["summary"] += 1
+            if reads["summary"] == 1:
+                return None
+        return None if grain == "balances" else _meta(as_of, "sales")
+
+    monkeypatch.setattr(store_mod, "LocalCaptureStore", lambda root: SimpleNamespace(latest=latest))
+    assert s.run(env) == s.EXIT_BALANCES_FAILED, "balances rc=0 без версии — шаговый код 32"
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["ok", "balances_failed", "sales_ok"]
+    assert recs[1]["reason"] == "balances_capture_failed"
+
+
+def test_train_journal_follows_completion_order(monkeypatch, tmp_path) -> None:
+    """(М3, INV-161-3) Записи журнала — в порядке ЗАВЕРШЕНИЯ зерён (sales → balances → summary),
+    `recorded_at` каждой — момент её зерна; сводка и итоговый код — в порядке поезда."""
+    as_of = D.replace(hour=8, minute=31)
+    clock = Clock()
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    _patch_train_popen(monkeypatch, rc_by={}, delay={"summary": 3}, clock=clock)
+    assert s.run(env) == 0
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["balances_ok", "sales_ok", "ok"], (
+        "записи идут в порядке завершения (задержанный summary — последним), "
+        "а не в порядке поезда"
+    )
+    moments = [r["recorded_at"] for r in recs]
+    assert moments == sorted(moments), "recorded_at не возрастает с завершениями"
+
+
+def test_train_sequential_mode_stops_chain_like_before_m3(monkeypatch, tmp_path) -> None:
+    """(М3, US4) TRAIN_PARALLEL=0: упавшее основное зерно останавливает поезд ДО старта
+    balances/sales — семантика цепочки до М3 (откат CI-переменной)."""
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    env.update(TRAIN_PARALLEL="0")
+    popen = _patch_train_popen(monkeypatch, rc_by={"summary": 17})
+    assert s.run(env) == 17
+    launches = [name for kind, name in popen.events if kind == "launch"]
+    assert launches == ["summary"], "последующие зерна не стартуют (ранняя семантика)"
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["capture_failed"]
+
+
+def test_train_sequential_all_ok_indistinguishable_from_before(monkeypatch, tmp_path) -> None:
+    """(М3, US4) Последовательный успешный поезд: те же записи/порядок/код, что до М3 —
+    откат не меняет контракт журнала."""
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    env.update(TRAIN_PARALLEL="0")
+    _patch_train_popen(monkeypatch, rc_by={})
+    assert s.run(env) == 0
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["ok", "balances_ok", "sales_ok"]
+
+
+def test_train_timeout_journalizes_reason_and_exit_34(monkeypatch, tmp_path) -> None:
+    """(М3, FR-010) Таймаут зерна: запись с причиной grain_timeout, итоговый код 34, остальные
+    зерна дорабатывают. Мутация M7 «34 не участвует в худшем» обязана краснеть."""
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    env.update(TRAIN_GRAIN_TIMEOUT_MINUTES="0.01")  # 0,6 с: реальные часы теста дают таймаут быстро
+    popen = _patch_train_popen(monkeypatch, rc_by={}, delay={"balances": 10**6})
+    assert s.run(env) == s.EXIT_GRAIN_TIMEOUT == 34
+    recs = s.read_records(env["FINPLAN_SYNC_JOURNAL"])
+    assert [r["status"] for r in recs] == ["ok", "sales_ok", "balances_failed"]
+    assert "grain_timeout" in recs[2]["reason"] and "0.01" in recs[2]["reason"]
+    launches = [name for kind, name in popen.events if kind == "launch"]
+    assert launches == ["summary", "balances", "sales"]
+
+
+def test_train_summary_prints_final_summary(monkeypatch, tmp_path, capsys) -> None:
+    """(М3, FR-006/критерий 4) Финальная сводка: по строке на зерно (код, длительность, статус) и
+    итоговый код поезда — читаемая точка после эхо-блоков."""
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    _patch_train_popen(monkeypatch, rc_by={"balances": 19})
+    assert s.run(env) == 19
+    out = capsys.readouterr().out
+    assert "━━━ ПОЕЗД: сводка ━━━" in out
+    for grain, status in (("summary", "ok"), ("balances", "balances_failed"), ("sales", "sales_ok")):
+        assert f"{grain}: rc=" in out and f"запись журнала: {status}" in out
+    assert "итоговый код поезда: 19" in out
+
+
+# ── симметрия М2 в новом движке (INV-161-7): бандл всем трём ───────────────────────────────────
+
+
+def test_train_all_three_grains_carry_the_single_bundle(monkeypatch, tmp_path) -> None:
+    """(М3, INV-161-7/FR-002) Один бандл readiness читают все три зерна: argv каждого несёт
+    `--readiness` с путём бандла (механика М2 не сломана параллельностью)."""
+    as_of = D.replace(hour=8, minute=31)
+    env, calls = _train_env(monkeypatch, tmp_path, as_of)
+    _patch_train_popen(monkeypatch, rc_by={}, calls=calls)
+    assert s.run(env) == 0
+    bundle = env["FINPLAN_READINESS_BUNDLE"]
+    assert len(calls["argv"]) == 3
+    for argv in calls["argv"]:
+        assert argv[argv.index("--readiness") + 1] == bundle
+    assert Path(bundle).exists()
+    assert json.loads(Path(bundle).read_text(encoding="utf-8"))["decision"]["as_of"] == as_of.isoformat()

@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from src.capture import scheduled as s
+from src.capture import train_grains
 from src.capture.model import CheckResult, ReadinessVerdict
 from src.capture.readiness import Probe
 from src.models.freshness import AsOfDecision, SourceFreshness
@@ -309,13 +310,32 @@ def _patch_run(monkeypatch, tmp_path, as_of: datetime, capture_rc: int = 0,
         monkeypatch.setattr(s, "time", SimpleNamespace(monotonic=clock.monotonic))
     calls: dict[str, list] = {"readiness": [], "argv": []}
 
-    def fake_subprocess_run(argv, **k):
-        calls["argv"].append(list(argv))
-        if clock is not None:
-            clock.t += 600.0
-        return SimpleNamespace(returncode=capture_rc)
+    class FakePopen:
+        """Зерно-сабпроцесс движка (М3): argv пишется в `calls`, rc известен сразу — первый
+        `poll` завершает зерно и (при часах) «длится» 600 с, чтобы `recorded_at` шагов был
+        различим (FR-009). Часы фикстуры прыгают скачками, поэтому таймаут зерна в env выключен."""
 
-    monkeypatch.setattr(s.subprocess, "run", fake_subprocess_run)
+        def __init__(self, argv, stdout=None, stderr=None, **kwargs):
+            calls["argv"].append(list(argv))
+            self._rc: int | None = None
+
+        def poll(self):
+            if self._rc is None:
+                if clock is not None:
+                    clock.t += 600.0
+                self._rc = capture_rc
+            return self._rc
+
+        def kill(self) -> None:
+            self._rc = 1
+
+    monkeypatch.setattr(train_grains.subprocess, "Popen", FakePopen)
+    if clock is not None:
+        # Движок меряет длительности и таймауты своими монотонными часами — те же, что у
+        # `step_now` поезда: одна шкала (якорь М2), `sleep` не ждёт по-настоящему.
+        monkeypatch.setattr(
+            train_grains, "time", SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep)
+        )
 
     def fake_check_readiness(conn, probe_settings, thresholds, period_end=None):
         calls["readiness"].append({"period_end": period_end})
@@ -332,18 +352,33 @@ def _patch_run(monkeypatch, tmp_path, as_of: datetime, capture_rc: int = 0,
         "FINPLAN_SYNC_JOURNAL": str(tmp_path / "j.jsonl"),
         # Бандл поезда — в tmp, а не в `out/` репозитория: тест не оставляет артефактов.
         "FINPLAN_READINESS_BUNDLE": str(tmp_path / "readiness-bundle.json"),
+        # По-зёрнные журналы — в tmp; таймаут зерна выключен (часы фикстуры прыгают по 600 с).
+        "FINPLAN_GRAIN_LOG_DIR": str(tmp_path / "grain-logs"),
+        "TRAIN_GRAIN_TIMEOUT_MINUTES": "0",
     }
     return env, calls
 
 
 def _patch_three_grain_versions(monkeypatch, as_of: datetime) -> None:
-    """Стор успешного трёхзёрнового поезда: «до» → None, затем метаверсии summary/balances/sales."""
+    """Стор успешного трёхзёрнового поезда: «до» основного → None, «после» → метаверсии ПО
+    ГРЕЙНУ (М3: чтения идут в порядке завершения зерён — поп-список был бы порядко-зависим)."""
     import src.capture.store as store
 
-    versions: list = [None, _meta(as_of), _meta(as_of, "balances"), _meta(as_of, "sales")]
-    monkeypatch.setattr(store, "LocalCaptureStore", lambda root: SimpleNamespace(
-        latest=lambda g: versions.pop(0)
-    ))
+    after = {
+        "summary": _meta(as_of),
+        "balances": _meta(as_of, "balances"),
+        "sales": _meta(as_of, "sales"),
+    }
+    reads = {"summary": 0}
+
+    def latest(grain):
+        if grain == "summary":
+            reads["summary"] += 1
+            if reads["summary"] == 1:  # чтение «до» — до старта зерён
+                return None
+        return after[grain]
+
+    monkeypatch.setattr(store, "LocalCaptureStore", lambda root: SimpleNamespace(latest=latest))
 
 
 def _patch_run_with_versions(monkeypatch, tmp_path, as_of: datetime, before, after):
@@ -383,7 +418,7 @@ def test_not_arrived_exits_17_without_capture(monkeypatch, tmp_path) -> None:
     env, _calls = _patch_run(monkeypatch, tmp_path, D)
     failed = s.ArrivalResult(False, 7200.0, 120, D.replace(hour=9, minute=30), ("T",), D)
     monkeypatch.setattr(s, "wait_for_batch_arrival", lambda *a, **k: failed)
-    monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: pytest.fail("захват не должен стартовать"))
+    monkeypatch.setattr(train_grains.subprocess, "Popen", lambda *a, **k: pytest.fail("захват не должен стартовать"))
     assert s.run(env) == s.EXIT_NOT_ARRIVED
     assert s.read_records(env["FINPLAN_SYNC_JOURNAL"])[-1]["status"] == "not_arrived"
 
@@ -549,7 +584,7 @@ def test_failed_train_verdict_blocks_all_three_grains(monkeypatch, tmp_path) -> 
     env, _ = _patch_run(monkeypatch, tmp_path, as_of, verdict=verdict)
     env.update(BALANCES_CAPTURE="1", SALES_CAPTURE="1")
     monkeypatch.setattr(
-        s.subprocess, "run",
+        train_grains.subprocess, "Popen",
         lambda *a, **k: pytest.fail("зерна не должны стартовать при FAILED-вердикте поезда"),
     )
     assert s.run(env) == s.EXIT_READINESS_FAILED == 17
@@ -576,7 +611,7 @@ def test_train_readiness_exception_is_journaled_and_grains_do_not_start(monkeypa
     env.update(BALANCES_CAPTURE="1", SALES_CAPTURE="1")
     monkeypatch.setattr(service, "check_readiness", stale)
     monkeypatch.setattr(
-        s.subprocess, "run",
+        train_grains.subprocess, "Popen",
         lambda *a, **k: pytest.fail("зерна не должны стартовать при отказе готовности поезда"),
     )
     assert s.run(env) == 12  # StaleDataError.exit_code — как сегодня от сабпроцесса
