@@ -45,6 +45,7 @@
 - [gate-lessons.md](gate-lessons.md) — уроки гейт-прогонов ФинПлана (вынесены из quality-gates 2026-09-17).
 - [testing-baseline.md](process/testing-baseline.md) — команды тестов/`typecheck:strict`, **golden-master**, покрытие по риску.
 - [environments.md](process/environments.md) — среды dev/test/prod и Docker.
+- Hermes-слой (в каноне, в проекте — только скиллы гейтов в `.hermes/skills/`): [agent-platforms.md](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/docs/process/agent-platforms.md) — матрица платформ и делегирование, [workstation-rebuild-hermes.md](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/docs/process/workstation-rebuild-hermes.md) — станция Hermes, [.hermes/README.md](http://gitlab.karatov.co/eslavyaninov/standarts/-/blob/main/.hermes/README.md) — карта слоя (`speckit-verify` / `speckit-review` / `speckit-gate-loop`).
 - [repository-standard.md](process/repository-standard.md) — стандарт структуры репозитория.
 - [security-baseline.md](process/security-baseline.md) — базовые правила безопасности.
 

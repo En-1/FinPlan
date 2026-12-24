@@ -2268,6 +2268,19 @@ push src/** после гейтов PASS — согласование не ну�
   деградации откат TRAIN_PARALLEL=0 (env, без правки кода); (б) OPEN gzip-mtime; (в) data-набор
   3 падения вне инкремента — backlog. Приёмка 161 — владельцем после живого контроля.
 
+### 2026-12-24: проект переведён на Hermes — раскатка волны канона `29dcc6c`
+
+- goose закрыт; станция — Hermes (Linux-контейнер). Раскатаны зеркала: `templates/planning-chat-prompt.md`
+  (Hermes-версия: лёгкий старт, приёмка ≠ отладка, вопрос до разбора текстом, порог на ход,
+  `glm-5.4` · `low`; сохранено проектное правило пуша 11.12), `planning-handoff-template.md`,
+  `agent-workflow.template.md`, `docs/process/model-and-effort.md`, `risk-classification.md`,
+  `gitlab-repositories-and-deploy.md` (сохранено проектное исключение), `docs/02-visual-map.md`
+  (сохранён один контур); слой `.hermes/skills/` (`speckit-verify` / `speckit-review` /
+  `speckit-gate-loop`). Не раскатано: `testing-baseline.md` — давняя ручная адаптация, долг.
+- **Записей с 16.12 по 24.12 нет**: живой контроль 161 поездом (критерий 1 ≤ 35 мин), поезда 17.12
+  и далее, OPEN gzip-mtime — состояние не записано; первый ход нового окна — вопрос владельцу.
+- Стартовый промпт нового окна (П13 → П14): [planning-rotation-2026-12-24-opening.md](../handoff/planning-rotation-2026-12-24-opening.md).
+
 ### 2026-11-25 (утро): поезд упал на ожидании батча 1С — обмен 1С→BI остановлен со вчера, сверка отложена
 
 Контрольная среда: пайплайн #17384 (schedule 06:33 МСК) — job run_batch **failed после 7276 с**:
