@@ -292,12 +292,17 @@ def test_single_get_failure_does_not_abort_the_poll() -> None:
 
 
 def test_poll_401_relogins_and_confirms() -> None:
-    """Токен истёк за длинный бюджет опроса: 401 → сброс токена → повторный вход → находка."""
+    """Токен истёк за длинный бюджет опроса: 401 → сброс токена → повторный вход → находка.
+
+    (окно 163, review 162 nit) Проба healthz не зовётся на HTTP-статус `/batches`: 401 — ответ
+    регистра, а не сбой транспорта, класс сбоя по пробе здесь не нужен. Мутация «проба зовётся и на
+    статус» обязана краснеть."""
     service = DelayedService(batches=[our_version()])
     service.batches_status = [401]
     result = publish_over(service)
     assert result.confirmed_via == "register"
     assert service.login_calls == 2, "после 401 опроса обязан быть повторный вход по логину"
+    assert service.healthz_calls == 0, "проба healthz не зовётся на HTTP-статус /batches"
 
 
 def test_broken_register_shape_falls_back_to_the_insurance(caplog: pytest.LogCaptureFixture) -> None:
@@ -305,6 +310,9 @@ def test_broken_register_shape_falls_back_to_the_insurance(caplog: pytest.LogCap
 
     Параметры — классы поломок формы: чужая обёртка, элемент без `as_of`, без отпечатка,
     без `capture_id` (последний ломается уже на этапе сборки результата).
+
+    (окно 163, review 162 nit) Сломанная форма — HTTP 200 с непонятным телом, транспорта это не
+    касается: проба healthz не зовётся. Мутация «проба зовётся и на сбой разбора» краснеет.
     """
     broken_bodies = [
         {"result": "ok"},  # незнакомая обёртка без items/batches
@@ -326,6 +334,7 @@ def test_broken_register_shape_falls_back_to_the_insurance(caplog: pytest.LogCap
             result = publish_over(service)
         assert result.confirmed_via == "response", f"сломанная форма {body} не ушла в страховку"
         assert service.load_calls == 2
+        assert service.healthz_calls == 0, f"проба healthz не зовётся на сломанную форму {body}"
     assert "Опрос регистра не состоялся" in caplog.text
 
 
@@ -571,13 +580,21 @@ def test_healthz_probe_error_outside_transport_error_does_not_break_the_publish(
     assert service.load_calls == 2, "попытка №0 + страховочный POST — сценарий прежний"
 
 
-# A: 3xx/4xx — нейтральное предупреждение
-@pytest.mark.parametrize("status", [404, 302], ids=["404-not-routed", "302-redirect"])
+# A: 1xx/3xx/4xx — нейтральное предупреждение. 1xx (100, 101) назван явно: информационный класс
+#    живость сервиса не доказывает так же, как 3xx/4xx, и нижняя граница «отвечает» — 200.
+@pytest.mark.parametrize(
+    "status",
+    [404, 302, 100, 101],
+    ids=["404-not-routed", "302-redirect", "100-continue", "101-switching"],
+)
 def test_healthz_3xx_4xx_is_a_neutral_warning(status: int, caplog: pytest.LogCaptureFixture) -> None:
     """(окно 162, review 162 should_fix 1) 3xx/4xx от healthz — ни «отвечает» (404 от прокси на
     нероутенный `/healthz` и redirect живость сервиса не доказывают), ни «недоступен»: класс сбоя
     по такой пробе не определён — нейтральное WARNING «маршрут пробы не подтверждён». Исход опроса
-    прежний (страховочный POST). Мутация «всё, что не 5xx, — отвечает» обязана краснеть."""
+    прежний (страховочный POST). Мутация «всё, что не 5xx, — отвечает» обязана краснеть.
+
+    1xx (окно 163, review 162 nit) идёт той же нейтральной веткой: мутация нижней границы
+    «отвечает» (`200 <= status < 300` → `100 <= status < 300`) обязана краснеть на 100/101."""
     service = DelayedService()
     _register_always_fails(service)
     service.healthz_status = status

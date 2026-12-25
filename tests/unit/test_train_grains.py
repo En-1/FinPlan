@@ -698,17 +698,24 @@ def test_duplicate_names_reports_each_repeated_name_once(tmp_path) -> None:
     assert tg.duplicate_names(tasks) == []
 
 
+@pytest.mark.parametrize(
+    ("grain", "knob"),
+    [("balances", "BALANCES_CAPTURE"), ("sales", "SALES_CAPTURE")],
+    ids=["balances", "sales"],
+)
 def test_train_refuses_grain_name_colliding_with_a_step_before_launch(
-    monkeypatch, tmp_path, caplog,
+    monkeypatch, tmp_path, caplog, grain, knob,
 ) -> None:
     """(окно 162, review 161 should_fix 2; review 162 should_fix 2) `CAPTURE_GRAIN=balances` +
-    `BALANCES_CAPTURE=1` — два зерна «balances»: поезд отказывает ДО ожидания батча, readiness и
-    бандла (fail-fast конфигурации, правило окна 109) кодом 1, в журнале — какие имена и какие
-    ручки; журнал поезда не тронут (решение (а) заморозки, nit 4). Мутации «проверка после
-    ожидания» (шпион `wait_for_batch_arrival` падает) и «запись в журнал поезда» краснеют."""
+    `BALANCES_CAPTURE=1` — два зерна «balances» (и симметрично `sales`/`SALES_CAPTURE`, окно 163,
+    review 162 nit): поезд отказывает ДО ожидания батча, readiness и бандла (fail-fast конфигурации,
+    правило окна 109) кодом 1, в журнале — какие имена и какие ручки; журнал поезда не тронут
+    (решение (а) заморозки, nit 4). Мутации «проверка после ожидания» (шпион
+    `wait_for_batch_arrival` падает) и «запись в журнал поезда» краснеют."""
     as_of = D.replace(hour=8, minute=31)
     env, calls = _train_env(monkeypatch, tmp_path, as_of)
-    env.update(CAPTURE_GRAIN="balances")
+    assert env[knob] == "1", "ручка шага включена — коллизия обязана сложиться"
+    env.update(CAPTURE_GRAIN=grain)
     popen = _patch_train_popen(monkeypatch, rc_by={})
     monkeypatch.setattr(
         s, "wait_for_batch_arrival",
@@ -721,7 +728,7 @@ def test_train_refuses_grain_name_colliding_with_a_step_before_launch(
     assert not Path(env["FINPLAN_READINESS_BUNDLE"]).exists(), "бандл не записан"
     assert not Path(env["FINPLAN_SYNC_JOURNAL"]).exists(), "журнал поезда не тронут"
     assert s.read_records(env["FINPLAN_SYNC_JOURNAL"]) == []
-    assert "'balances'" in caplog.text
+    assert f"'{grain}'" in caplog.text
     for knob in ("CAPTURE_GRAIN", "BALANCES_CAPTURE", "SALES_CAPTURE"):
         assert knob in caplog.text, f"в ошибке не названа ручка {knob}"
 
@@ -743,6 +750,73 @@ def test_non_numeric_timeout_is_disabled_with_a_warning(caplog) -> None:
         for raw in ("", "0", "-5", "120.5"):
             s._resolve_grain_timeout_minutes({"TRAIN_GRAIN_TIMEOUT_MINUTES": raw})
     assert caplog.text == "", "осознанные значения предупреждением не сопровождаются"
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "expected"),
+    [
+        # `CAPTURE_PUBLISH=0`: в schedule публикация включена по умолчанию и требует секретов
+        # сервиса (`load_publisher_settings`); на состав имён зерён публикация не влияет.
+        pytest.param(
+            {"CI_PIPELINE_SOURCE": "schedule", "CAPTURE_PUBLISH": "0"},
+            ["summary", "balances", "sales"],
+            id="schedule-defaults",
+        ),
+        pytest.param({"CI_PIPELINE_SOURCE": "web"}, ["summary"], id="manual-defaults"),
+        pytest.param(
+            {"CI_PIPELINE_SOURCE": "web", "BALANCES_CAPTURE": "1", "SALES_CAPTURE": "1"},
+            ["summary", "balances", "sales"],
+            id="manual-both-knobs",
+        ),
+        pytest.param(
+            {"CI_PIPELINE_SOURCE": "schedule", "CAPTURE_PUBLISH": "0", "BALANCES_CAPTURE": "0",
+             "SALES_CAPTURE": "1"},
+            ["summary", "sales"],
+            id="schedule-balances-off",
+        ),
+        pytest.param(
+            {"CI_PIPELINE_SOURCE": "web", "CAPTURE_GRAIN": "balances", "SALES_CAPTURE": "1"},
+            ["balances", "sales"],
+            id="manual-custom-primary",
+        ),
+    ],
+)
+def test_grain_names_on_entry_equal_the_spec_names(
+    monkeypatch, tmp_path, extra_env, expected,
+) -> None:
+    """(окно 163, review 162 nit) Имена зерён на входе `run` (`_train_grain_names` — по ним поезд
+    проверяет коллизию до ожидания батча) равны именам `specs`, из которых строится поезд, — для
+    schedule-окружения и ручного. Раньше равенство держалось построением, без пина: при дрейфе
+    с любой стороны сработала бы только страховка движка после readiness.
+
+    Две стороны сверняются каждая с literals и между собой. Мутации «`_train_grain_names` читает
+    другую ручку» (например, `BALANCES_CAPTURE` вместо `SALES_CAPTURE`) и «в `specs` шаг
+    включается иначе, чем на входе» (например, условие `_resolve_sales` заменено на `True`)
+    краснеют: первая — на сверке с `expected`, вторая — на сверке имён движка с `expected`
+    (поезд не коллидирует, доходит до запуска и отдаёт не те имена)."""
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    # Фикстура включает оба шага; здесь состав зерён задаётся только параметром — ручки,
+    # не названные в нём, из env убраны (иначе тестируется фикстура, а не умолчания поезда).
+    for knob in ("BALANCES_CAPTURE", "SALES_CAPTURE"):
+        env.pop(knob, None)
+    env.update(extra_env)
+    grain = env.get("CAPTURE_GRAIN", "summary")
+
+    on_entry = s._train_grain_names(env, grain)
+    assert on_entry == expected, "имена на входе разошлись с ручками env"
+    assert tg.duplicate_names(on_entry) == [], "наборы без коллизии — поезд дойдёт до движка"
+
+    launched: list[list[str]] = []
+    real_engine = s.run_grain_tasks
+
+    def spy(tasks, *a, **k):
+        launched.append([t.name for t in tasks])
+        return real_engine(tasks, *a, **k)
+
+    monkeypatch.setattr(s, "run_grain_tasks", spy)
+    assert s.run(env) == 0, "все зерна успешны — поезд дошёл до движка"
+    assert launched == [expected], "имена specs (через задачи движка) не равны именам на входе"
 
 
 _CONTRACT = Path("specs/011-parallel-train-grains/contracts/train-grain-orchestration.md")

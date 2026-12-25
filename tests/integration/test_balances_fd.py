@@ -74,7 +74,9 @@ def test_wh_type_of_local_capture_resolves_uniquely(conn, tmp_path) -> None:  # 
     if meta is None:
         pytest.skip("локального захвата balances нет — сверка классификации на первом прогоне")
 
-    rows = store.read_rows(meta)
+    # Протокол `CaptureStore` (`store.py`): чтение строк — `rows(meta)`; `read_rows` в нём нет
+    # (вызов был латентным — до захвата balances на станции тест скипается строкой выше).
+    rows = store.rows(meta)
     warehouses = {r.warehouse_ref for r in rows if r.warehouse_ref}
     if not warehouses:
         pytest.skip("захват без складских ссылок")
