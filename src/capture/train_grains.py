@@ -56,7 +56,7 @@ class GrainTask:
 class _Active:
     """Запущенное зерно внутри движка: процесс, старт и признак таймаута."""
 
-    proc: subprocess.Popen
+    proc: subprocess.Popen[bytes]
     launched_monotonic: float
     timed_out: bool = False
 
