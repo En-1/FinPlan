@@ -49,6 +49,7 @@ from src.capture.publisher import _BATCHES_PAGE, _BATCHES_PATH, _extract_batches
 from src.capture.train_grains import (
     GrainResult,
     GrainTask,
+    duplicate_names,
     format_duration,
     run_grain_tasks,
 )
@@ -566,13 +567,19 @@ def _resolve_grain_timeout_minutes(env: dict[str, str]) -> float | None:
     `≤ 0` — выключен (осознанное отключение страховки). Нечисловое значение — выключено тоже:
     парсинг молча подставить дефолт не может (переключение «страховка вкл/выкл» обязан делать
     человек), а ронять поезд опечаткой в редко правимой ручке хуже, чем работать без неё —
-    внешняя граница (потолок джобы) остаётся."""
+    внешняя граница (потолок джобы) остаётся. Но не молча: нечисловое значение пишется в журнал
+    предупреждением (окно 162, review 161 nit 2) — опечатка в ручке обязана быть видимой."""
     raw = env.get("TRAIN_GRAIN_TIMEOUT_MINUTES", "").strip()
     if not raw:
         return DEFAULT_GRAIN_TIMEOUT_MINUTES
     try:
         value = float(raw)
     except ValueError:
+        # Молча выключить — и сделать опечатку в CI-переменной невидимой (review 161, nit 2).
+        logger.warning(
+            "Таймаут зерна выключен: TRAIN_GRAIN_TIMEOUT_MINUTES=%r не разбирается как число "
+            "(осознанное выключение — «0»; опечатка видна только здесь)", raw,
+        )
         return None
     return value if value > 0 else None
 
@@ -945,6 +952,20 @@ def run(env: dict[str, str] | None = None) -> int:
         )
         for spec in specs
     ]
+    repeated = duplicate_names(tasks)
+    if repeated:
+        # Ошибка конфигурации поезда (review 161, should_fix 2): `CAPTURE_GRAIN=balances` при
+        # `BALANCES_CAPTURE=1` (или sales/`SALES_CAPTURE`) даёт два зерна с одним именем — в
+        # движке первый процесс молча выпадал бы из опроса (зомби, общий журнал). Отказ до старта:
+        # ручки названы, не запущен ни один процесс.
+        logger.error(
+            "Поезд не запущен: имена зерён не уникальны — %s "
+            "(CAPTURE_GRAIN=%r, BALANCES_CAPTURE=%r, SALES_CAPTURE=%r): основное зерно и шаг "
+            "с одним именем писали бы в один журнал и делили бы одну запись",
+            repeated, env.get("CAPTURE_GRAIN", "summary"), env.get("BALANCES_CAPTURE"),
+            env.get("SALES_CAPTURE"),
+        )
+        return 1
     timeout_minutes = _resolve_grain_timeout_minutes(env)
     # «до» основного зерна — как до М3: до старта зерён (в параллели они стартуют одновременно);
     # нечитаемость не роняет прогон (`_safe_latest`), `version_is_new` помечается нечитаемым.

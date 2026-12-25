@@ -119,6 +119,35 @@ def _echo_grain_log(result: GrainResult) -> None:
     print(f"━━━ {result.task.name}: конец вывода ━━━", flush=True)
 
 
+def duplicate_names(tasks: Sequence[GrainTask]) -> list[str]:
+    """Имена задач, встречающиеся больше одного раза (в порядке первого повтора).
+
+    Имя — ключ активных зерён и результатов (`active`/`results`): повтор молча выталкивает первый
+    процесс из опроса (зомби до выхода поезда), оба зерна пишут в один журнал. Движок отказывает
+    по ней до запуска, поезд (`scheduled`) — той же функцией называет ручки конфигурации.
+    """
+    seen: set[str] = set()
+    repeated: list[str] = []
+    for task in tasks:
+        if task.name in seen and task.name not in repeated:
+            repeated.append(task.name)
+        seen.add(task.name)
+    return repeated
+
+
+def _kill_active(active: dict[str, tuple[GrainTask, _Active]]) -> None:
+    """Убить и дождаться все активные зерна — уборка при исключении/прерывании.
+
+    Сначала все `kill`, затем все `wait`: процессы умирают параллельно, а не по очереди. `wait`
+    обязателен: на POSIX недожданный ребёнок остаётся зомби до выхода родителя. `kill` уже
+    завершившегося процесса — пустая операция (`Popen.send_signal` смотрит на `poll`).
+    """
+    for _task, state in active.values():
+        state.proc.kill()
+    for _task, state in active.values():
+        state.proc.wait()
+
+
 def run_grain_tasks(
     tasks: Sequence[GrainTask],
     *,
@@ -137,53 +166,74 @@ def run_grain_tasks(
     `timeout_minutes` — потолок одного зерна (мин); `None` или `≤ 0` — выключен. Превысившее зерно
     убивается (`kill`), `on_complete` получает результат с `timed_out=True`; остальные зерна
     продолжают работу.
+
+    Уборка (окно 162, review 161): при исключении (`on_complete` — падение записи журнала,
+    `_launch` — `OSError`) или прерывании (Ctrl+C в `poll`/`sleep`) все ещё активные зерна
+    убиваются и дожидаются (`kill` → `wait`), исключение перебрасывается наружу — поезд не
+    оставляет тяжёлые вычитки жить дальше себя (регресс против `subprocess.run` до М3).
+
+    Имена задач должны быть уникальны: повтор — `ValueError` до любого запуска (иначе
+    `active[name]` молча затирает первый процесс — зомби, общий файл журнала).
     """
+    repeated = duplicate_names(tasks)
+    if repeated:
+        raise ValueError(
+            f"имена задач зерён должны быть уникальны — повторяются: {repeated}; "
+            f"все имена: {[task.name for task in tasks]}. Зерна не запускались"
+        )
     timeout_seconds = timeout_minutes * 60.0 if timeout_minutes and timeout_minutes > 0 else None
     pending: list[GrainTask] = list(tasks)
     active: dict[str, tuple[GrainTask, _Active]] = {}
     results: dict[str, GrainResult] = {}
     chain_stopped = False
 
-    while active or (pending and not chain_stopped):
-        # 1. Политика запуска: параллельная стартует всё подряд; последовательная — по одному.
-        if parallel:
-            while pending:
+    try:
+        while active or (pending and not chain_stopped):
+            # 1. Политика запуска: параллельная стартует всё подряд; последовательная — по одному.
+            if parallel:
+                while pending:
+                    task = pending.pop(0)
+                    active[task.name] = (task, _launch(task))
+                    print(f"зерно {task.name}: старт (журнал: {task.log_path})", flush=True)
+            elif not active and pending:
                 task = pending.pop(0)
                 active[task.name] = (task, _launch(task))
                 print(f"зерно {task.name}: старт (журнал: {task.log_path})", flush=True)
-        elif not active and pending:
-            task = pending.pop(0)
-            active[task.name] = (task, _launch(task))
-            print(f"зерно {task.name}: старт (журнал: {task.log_path})", flush=True)
 
-        # 2. Таймауты: убить превысившие (rc подберёт poll — процесс мёртв).
-        if timeout_seconds is not None:
-            for _task, state in active.values():
-                if not state.timed_out and time.monotonic() - state.launched_monotonic > timeout_seconds:
-                    state.timed_out = True
-                    state.proc.kill()
+            # 2. Таймауты: убить превысившие (rc подберёт poll — процесс мёртв).
+            if timeout_seconds is not None:
+                for _task, state in active.values():
+                    if not state.timed_out and time.monotonic() - state.launched_monotonic > timeout_seconds:
+                        state.timed_out = True
+                        state.proc.kill()
 
-        # 3. Завершения: poll замечает код; запись журнала (on_complete) и эхо — НЕМЕДЛЕННО при
-        #    обнаружении (момент завершения зерна — фактический, не «когда дошла очередь»);
-        #    «упало» в последовательной политике останавливает цепочку.
-        for name, (_task, state) in list(active.items()):
-            rc = state.proc.poll()
-            if rc is None:
-                continue
-            task, state = active.pop(name)
-            result = GrainResult(
-                task=task, rc=rc, timed_out=state.timed_out,
-                launched_monotonic=state.launched_monotonic,
-                finished_monotonic=time.monotonic(),
-            )
-            results[name] = result
-            failed = on_complete(result)
-            _echo_grain_log(result)
-            if failed and not parallel:
-                chain_stopped = True
+            # 3. Завершения: poll замечает код; запись журнала (on_complete) и эхо — НЕМЕДЛЕННО при
+            #    обнаружении (момент завершения зерна — фактический, не «когда дошла очередь»);
+            #    «упало» в последовательной политике останавливает цепочку.
+            for name, (_task, state) in list(active.items()):
+                rc = state.proc.poll()
+                if rc is None:
+                    continue
+                task, state = active.pop(name)
+                result = GrainResult(
+                    task=task, rc=rc, timed_out=state.timed_out,
+                    launched_monotonic=state.launched_monotonic,
+                    finished_monotonic=time.monotonic(),
+                )
+                results[name] = result
+                failed = on_complete(result)
+                _echo_grain_log(result)
+                if failed and not parallel:
+                    chain_stopped = True
 
-        # 4. Ждать, только если есть кого ждать/запускать.
-        if active or (pending and not chain_stopped):
-            time.sleep(POLL_INTERVAL_SECONDS)
+            # 4. Ждать, только если есть кого ждать/запускать.
+            if active or (pending and not chain_stopped):
+                time.sleep(POLL_INTERVAL_SECONDS)
+
+    finally:
+        # Уборка при исключении (`on_complete` — падение записи журнала, `_launch` — OSError) и
+        # прерывании (Ctrl+C в poll/sleep): запущенные зерна не переживают поезд. На нормальном
+        # выходе `active` пуст по построению цикла — блок ничего не делает.
+        _kill_active(active)
 
     return [results[task.name] for task in tasks if task.name in results]

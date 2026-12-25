@@ -108,6 +108,7 @@ def _engine_popen(monkeypatch, events: list, *, rc_by: dict | None = None,
             self._rc: int | None = None
             self._polls = 0
             self.killed = False
+            self.waited = False
             if stdout is not None and write_log:
                 stdout.write((write_log.get(self.name, "")).encode("utf-8"))
 
@@ -123,6 +124,12 @@ def _engine_popen(monkeypatch, events: list, *, rc_by: dict | None = None,
         def kill(self) -> None:
             self.killed = True
             self._rc = 1
+            events.append(("kill", self.name))
+
+        def wait(self) -> int:
+            self.waited = True
+            events.append(("wait", self.name))
+            return self._rc if self._rc is not None else 0
 
     monkeypatch.setattr(tg.subprocess, "Popen", FakePopen)
     return FakePopen
@@ -214,7 +221,7 @@ def test_sequential_stops_chain_on_failure(monkeypatch, tmp_path) -> None:
 # ── движок: таймаут зерна (INV-161-6, US4) ────────────────────────────────────────────────────
 
 
-def test_timeout_kills_only_the_slow_grain(monkeypatch, tmp_path) -> None:
+def test_timeout_kills_only_the_slow_grain(monkeypatch, tmp_path, capsys) -> None:
     """(М3, INV-161-6) Превысившее зерно убито (timed_out, причина у поезда), остальные
     дорабатывают сами. Мутация M4 «таймаут не убивает» обязана краснеть."""
     clock = _FakeClock()
@@ -237,6 +244,10 @@ def test_timeout_kills_only_the_slow_grain(monkeypatch, tmp_path) -> None:
     # длительность убитого зерна больше таймаута, мгновенных — меньше
     assert by_name["balances"].duration_seconds >= 60.0
     assert by_name["summary"].duration_seconds < 60.0
+    # (окно 162, review 161 nit 1) заголовок эха несёт пометку «, таймаут» только у убитого зерна
+    out = capsys.readouterr().out
+    assert "━━━ balances: вывод зерна (rc=1, таймаут, " in out
+    assert "━━━ summary: вывод зерна (rc=0, " in out and "━━━ sales: вывод зерна (rc=0, " in out
 
 def test_echo_blocks_are_contiguous_and_carry_m4_lines(monkeypatch, tmp_path, capsys) -> None:
     """(М3, INV-161-2 + критерий 4) Вывод зерна попадает в stdout поезда ОДНИМ непрерывным
@@ -334,6 +345,9 @@ def _patch_train_popen(monkeypatch, *, rc_by: dict, delay: dict | None = None,
         def kill(self) -> None:
             self.killed = True
             self._rc = 1
+
+        def wait(self) -> int:
+            return self._rc if self._rc is not None else 0
 
     TrainPopen.events = []
     monkeypatch.setattr(tg.subprocess, "Popen", TrainPopen)
@@ -477,7 +491,7 @@ def test_train_sequential_all_ok_indistinguishable_from_before(monkeypatch, tmp_
     assert [r["status"] for r in recs] == ["ok", "balances_ok", "sales_ok"]
 
 
-def test_train_timeout_journalizes_reason_and_exit_34(monkeypatch, tmp_path) -> None:
+def test_train_timeout_journalizes_reason_and_exit_34(monkeypatch, tmp_path, capsys) -> None:
     """(М3, FR-010) Таймаут зерна: запись с причиной grain_timeout, итоговый код 34, остальные
     зерна дорабатывают. Мутация M7 «34 не участвует в худшем» обязана краснеть."""
     as_of = D.replace(hour=8, minute=31)
@@ -490,6 +504,9 @@ def test_train_timeout_journalizes_reason_and_exit_34(monkeypatch, tmp_path) -> 
     assert "grain_timeout" in recs[2]["reason"] and "0.01" in recs[2]["reason"]
     launches = [name for kind, name in popen.events if kind == "launch"]
     assert launches == ["summary", "balances", "sales"]
+    # (окно 162, review 161 nit 1/4) сводка несёт пометку «, таймаут»; capture_exit_code — код kill
+    assert "balances: rc=1, таймаут, " in capsys.readouterr().out
+    assert recs[2]["capture_exit_code"] == 1, "код таймаут-зерна — код kill (фейк даёт 1), не код захвата"
 
 
 def test_train_summary_prints_final_summary(monkeypatch, tmp_path, capsys) -> None:
@@ -522,3 +539,136 @@ def test_train_all_three_grains_carry_the_single_bundle(monkeypatch, tmp_path) -
         assert argv[argv.index("--readiness") + 1] == bundle
     assert Path(bundle).exists()
     assert json.loads(Path(bundle).read_text(encoding="utf-8"))["decision"]["as_of"] == as_of.isoformat()
+
+
+# ── уборка зерён при исключении, дубль имён, пометки таймаута (окно 162; review 161) ──────────
+
+
+def test_engine_kills_and_waits_active_grains_when_on_complete_raises(monkeypatch, tmp_path) -> None:
+    """(окно 162, review 161 should_fix 1) Исключение в `on_complete` (падение записи журнала):
+    ещё работавшие зерна убиты И дожданы, исключение переброшено — поезд не оставляет тяжёлые
+    вычитки жить дальше себя. Мутации «finally без kill» и «kill без wait» обязаны краснеть."""
+    events: list = []
+    _engine_popen(monkeypatch, events, delay={"balances": 10**6, "sales": 10**6})
+
+    def on_complete(result: GrainResult) -> bool:
+        raise RuntimeError("журнал поезда не записался")
+
+    with pytest.raises(RuntimeError, match="журнал поезда не записался"):
+        run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                        timeout_minutes=None, on_complete=on_complete)
+    assert [name for kind, name in events if kind == "launch"] == ["summary", "balances", "sales"]
+    # summary к этому моменту завершён и выбыл из active; balances/sales — ещё работали
+    assert sorted(name for kind, name in events if kind == "kill") == ["balances", "sales"], (
+        "работавшие зерна не убиты при исключении"
+    )
+    assert sorted(name for kind, name in events if kind == "wait") == ["balances", "sales"], (
+        "убитые зерна не дожданы — на POSIX это зомби до выхода родителя"
+    )
+
+
+def test_engine_kills_active_grains_on_keyboard_interrupt(monkeypatch, tmp_path) -> None:
+    """(окно 162) Ctrl+C в момент завершения зерна (внутри `on_complete`): активные зерна убиты и
+    дожданы, `KeyboardInterrupt` переброшен — прерывание не глушится и не оставляет сирот."""
+    events: list = []
+    _engine_popen(monkeypatch, events, delay={"balances": 10**6, "sales": 10**6})
+
+    def on_complete(result: GrainResult) -> bool:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                        timeout_minutes=None, on_complete=on_complete)
+    assert sorted(name for kind, name in events if kind == "kill") == ["balances", "sales"]
+    assert sorted(name for kind, name in events if kind == "wait") == ["balances", "sales"]
+
+
+def test_engine_kills_the_launched_grain_when_the_next_launch_fails(monkeypatch, tmp_path) -> None:
+    """(окно 162) `_launch` второго зерна бросил (mkdir/open/Popen — OSError): первое уже запущено
+    и ещё работает — убито и дождано, `OSError` переброшен."""
+    events: list = []
+    _engine_popen(monkeypatch, events, delay={"summary": 10**6})
+    real_launch = tg._launch
+
+    def launch(task: GrainTask) -> tg._Active:
+        if task.name == "balances":
+            raise OSError("не осталось дескрипторов")
+        return real_launch(task)
+
+    monkeypatch.setattr(tg, "_launch", launch)
+    with pytest.raises(OSError, match="дескрипторов"):
+        run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                        timeout_minutes=None, on_complete=lambda _result: False)
+    assert [name for kind, name in events if kind == "launch"] == ["summary"]
+    assert [name for kind, name in events if kind == "kill"] == ["summary"]
+    assert [name for kind, name in events if kind == "wait"] == ["summary"]
+
+
+def test_engine_refuses_duplicate_task_names_before_any_launch(monkeypatch, tmp_path) -> None:
+    """(окно 162, review 161 should_fix 2) Два зерна с одним именем — отказ ДО запуска: иначе
+    `active[name]` перезаписывает первый процесс, тот выпадает из опроса (зомби) и оба пишут в
+    один журнал. Мутация «валидации нет» обязана краснеть."""
+    events: list = []
+    _engine_popen(monkeypatch, events)
+    tasks = _engine_tasks(tmp_path)
+    duplicate = GrainTask(
+        name="balances", argv=["fake", "balances-2"], log_path=tmp_path / "logs" / "balances-2.log",
+    )
+    with pytest.raises(ValueError, match="'balances'"):
+        run_grain_tasks([*tasks, duplicate], parallel=True,
+                        timeout_minutes=None, on_complete=lambda _result: False)
+    assert events == [], "ни один процесс не стартовал"
+    assert not (tmp_path / "logs" / "balances-2.log").exists(), "журнал дубля не создан"
+
+
+def test_duplicate_names_reports_each_repeated_name_once(tmp_path) -> None:
+    tasks = _engine_tasks(tmp_path)
+    again = GrainTask(name="sales", argv=["fake"], log_path=tmp_path / "again.log")
+    assert tg.duplicate_names([*tasks, again, again]) == ["sales"]
+    assert tg.duplicate_names(tasks) == []
+
+
+def test_train_refuses_grain_name_colliding_with_a_step_before_launch(
+    monkeypatch, tmp_path, caplog,
+) -> None:
+    """(окно 162, review 161 should_fix 2) `CAPTURE_GRAIN=balances` + `BALANCES_CAPTURE=1` — два
+    зерна «balances»: поезд отказывает ДО старта любых процессов кодом 1, в журнале — какие имена
+    и какие ручки. Мутация «проверка поезда убрана» (ValueError из движка роняет run) краснеет."""
+    as_of = D.replace(hour=8, minute=31)
+    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    env.update(CAPTURE_GRAIN="balances")
+    popen = _patch_train_popen(monkeypatch, rc_by={})
+    with caplog.at_level("ERROR", logger="finplan"):
+        assert s.run(env) == 1
+    assert popen.events == [], "ни одно зерно не стартовало"
+    assert "'balances'" in caplog.text
+    for knob in ("CAPTURE_GRAIN", "BALANCES_CAPTURE", "SALES_CAPTURE"):
+        assert knob in caplog.text, f"в ошибке не названа ручка {knob}"
+
+
+def test_non_numeric_timeout_is_disabled_with_a_warning(caplog) -> None:
+    """(окно 162, review 161 nit 2) Нечисловое значение тайм-аута выключает страховку (решение
+    осознанное) — но не молча: опечатка в CI-переменной видна в журнале поезда. Мутация
+    «предупреждения нет» обязана краснеть; числовые и пустые значения журнал не шумят."""
+    with caplog.at_level("WARNING", logger="finplan"):
+        assert s._resolve_grain_timeout_minutes({"TRAIN_GRAIN_TIMEOUT_MINUTES": "мусор"}) is None
+    assert "мусор" in caplog.text and "TRAIN_GRAIN_TIMEOUT_MINUTES" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="finplan"):
+        for raw in ("", "0", "-5", "120.5"):
+            s._resolve_grain_timeout_minutes({"TRAIN_GRAIN_TIMEOUT_MINUTES": raw})
+    assert caplog.text == "", "осознанные значения предупреждением не сопровождаются"
+
+
+_CONTRACT = Path("specs/011-parallel-train-grains/contracts/train-grain-orchestration.md")
+
+
+def test_contract_pins_the_timeout_mark_and_the_kill_code() -> None:
+    """(окно 162, review 161 nit 1/4) Контракт оречестрации несёт то, что печатает код: пометка
+    «, таймаут» в заголовке эха И в строке сводки; `capture_exit_code` таймаут-зерна — код kill
+    (1/−9), не код захвата; нечисловый тайм-аут — предупреждение в журнал. Мутация «пометка
+    убрана из контракта» обязана краснеть."""
+    text = _CONTRACT.read_text(encoding="utf-8")
+    assert text.count("rc=<rc>[, таймаут]") == 2, "пометка «, таймаут» — в заголовке эха и в сводке"
+    assert "capture_exit_code" in text and "kill" in text, "код таймаут-зерна — код kill"
+    assert "logger.warning" in text, "нечисловый тайм-аут — предупреждение в журнал"

@@ -67,7 +67,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from tenacity import (
@@ -100,6 +100,12 @@ _BATCHES_PATH = "/api/v1/fin-plan/capture/batches"
 #: Максимум `limit` эндпоинта — 50 (OpenAPI 2026-11-02); регистр мал (ретенция ≈ неделя), но
 #: пагинация обрабатывается до конца, чтобы рост регистра не сделал чтение молча неполным.
 _BATCHES_PAGE = 50
+
+#: Проба здоровья сервиса после транспортного сбоя опроса регистра (окно 162): один GET на цикл,
+#: без авторизации (эндпоинт публичный). Таймаут короткий и свой: зависший healthz сам по себе
+#: означает «недоступен», ждать на него read-timeout попытки №0 незачем.
+_HEALTHZ_PATH = "/healthz"
+_HEALTHZ_TIMEOUT_SECONDS = 5.0
 
 #: Ошибки ДО доставки запроса: соединение не установлено/пул занят — версии в регистре быть не
 #: может, опрос регистра ничего не найдёт, и его бюджет сгорел бы впустую (10 мин молчания при
@@ -193,7 +199,7 @@ class PublishResult:
     created: bool
     unknown_group_codes: tuple[str, ...]
     response: dict[str, Any]
-    confirmed_via: str = "response"
+    confirmed_via: Literal["response", "register"] = "response"
 
     @property
     def status_word(self) -> str:
@@ -623,6 +629,7 @@ class CapturePublisher:
         сервиса, ждать его полный таймаут незачем. 401 — токен истёк за длинный бюджет: сброс и
         перелогин следующим циклом (симметрия `_post_once`; без пары логин/пароль циклы так и
         будут падать — исход решит бюджет). Наша версия не обязана лежать на первой странице.
+        Транспортный сбой запроса — ещё и одна проба `GET /healthz` на цикл (`_probe_healthz`).
         """
         offset = 0
         while True:
@@ -639,6 +646,8 @@ class CapturePublisher:
                 logger.info(
                     "Опрос регистра: запрос не прошёл (смещение %d) — цикл повторится", offset
                 )
+                # Одна проба на цикл: скан после сбоя завершается (return None), значит и проба одна.
+                self._probe_healthz()
                 return None
             if response.status_code == 401:
                 if self._settings.user and self._settings.password:
@@ -684,6 +693,32 @@ class CapturePublisher:
             if len(items) < _BATCHES_PAGE:
                 return None
             offset += _BATCHES_PAGE
+
+    def _probe_healthz(self) -> None:
+        """Проба `GET /healthz` после транспортного сбоя опроса регистра (окно 162).
+
+        Разделяет два класса падения публикации, которые до пробы выглядели одинаково («запрос
+        не прошёл»): транспорт лежит — сервис недоступен; сервис отвечает — идёт вставка (версия
+        ещё не видна, опросу ждать бюджет, а не паниковать). Не более одного GET на цикл опроса;
+        таймаут самой пробы читается как «недоступен», 5xx (прокси перед лежащим бэкендом,
+        кейс 502-деплоя соседа 15.12) — тоже. На исход опроса не влияет: только строка в журнал,
+        бюджет решает как прежде.
+        """
+        try:
+            response = self._client.get(_HEALTHZ_PATH, timeout=_HEALTHZ_TIMEOUT_SECONDS)
+        except httpx.TransportError as exc:
+            logger.warning(
+                "Сервис недоступен (healthz: %s) — опрос регистра продолжится по бюджету",
+                type(exc).__name__,
+            )
+            return
+        if response.status_code >= 500:
+            logger.warning(
+                "Сервис недоступен (healthz HTTP %d) — опрос регистра продолжится по бюджету",
+                response.status_code,
+            )
+            return
+        logger.info("Сервис отвечает — идёт вставка (healthz HTTP %d)", response.status_code)
 
     def _register_result(self, item: dict[str, Any]) -> PublishResult:
         """`PublishResult` из элемента регистра (фича 010, критерий «данные идентичны»).

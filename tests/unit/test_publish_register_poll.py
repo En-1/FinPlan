@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
 import httpx
 import pytest
@@ -33,6 +33,7 @@ from src.capture.publisher import (
     CapturePublisher,
     PublishConflictError,
     PublishRejectedError,
+    PublishResult,
     PublishUnknownOutcomeError,
 )
 from src.config.settings import PublisherSettings
@@ -46,6 +47,7 @@ _STUB_JWT = "stub.jwt.from-mock-transport"
 LOAD = "/api/v1/fin-plan/capture/load"
 LOGIN = "/api/v1/fin-plan/auth/login"
 BATCHES = "/api/v1/fin-plan/capture/batches"
+HEALTHZ = "/healthz"
 
 #: Малые бюджеты (research D12): прогоны секундные; реальные 90/5/600 покрыты конвертом
 #: из contracts/publish-confirmation.md §2, а не ожиданием здесь.
@@ -103,6 +105,12 @@ class DelayedService:
         self.get_calls = 0
         self.login_calls = 0
         self.served_offsets: list[int] = []
+        #: Проба healthz (окно 162): счётчик, ответ (status) либо транспортный сбой (`error`).
+        self.healthz_calls = 0
+        self.healthz_status: int = 200
+        self.healthz_error: Exception | None = None
+        #: Какие по счёту POST публикации не доставлены (`ConnectError` — сбой ДО доставки).
+        self.undelivered_loads: set[int] = set()
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -111,8 +119,15 @@ class DelayedService:
             return httpx.Response(200, json={"access_token": _STUB_JWT, "expires_in": 3600})
         if path == BATCHES:
             return self._batches(request)
+        if path == HEALTHZ:
+            self.healthz_calls += 1
+            if self.healthz_error is not None:
+                raise self.healthz_error
+            return httpx.Response(self.healthz_status, json={"status": "ok"})
         assert path == LOAD, f"неожидаемый путь запроса: {path}"
         self.load_calls += 1
+        if self.load_calls in self.undelivered_loads:
+            raise httpx.ConnectError("соединение не установлено")
         if self.load_calls in self.slow_loads:
             raise httpx.ReadTimeout("ответ публикации не пришёл за read-timeout")
         body = self.load_body or {"capture_id": 101}
@@ -163,6 +178,7 @@ def test_read_timeout_is_confirmed_by_the_register_without_a_repeat_post() -> No
     assert result.created is True
     assert "подтверждено регистром" in result.status_word
     assert service.load_calls == 1, "после подтверждения регистром повтор POST не нужен"
+    assert service.healthz_calls == 0, "живой опрос регистра healthz не дёргает"
 
 
 def test_foreign_fingerprint_in_the_register_is_a_conflict_with_both_prints() -> None:
@@ -487,3 +503,98 @@ def test_register_result_exposes_the_item_as_the_response() -> None:
     result = publish_over(service)
     assert result.response == item
     assert result.capture_id == 777
+
+
+# ── окно 162: healthz-проба и ветка «сбой до доставки» (review 159/161; backlog 15.12) ────────
+
+
+def _register_always_fails(service: DelayedService) -> None:
+    """Регистр отвечает транспортным сбоем каждый цикл — опрос работает до стены бюджета."""
+    service.failing_gets = set(range(1, 1000))
+
+
+def test_transport_failure_of_the_poll_probes_healthz_once_per_cycle(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(окно 162) «Запрос не прошёл» в опросе регистра → ровно один GET /healthz на цикл, не
+    больше; healthz недоступен транспортом — в журнале «сервис недоступен (healthz …)». Исход
+    опроса проба не меняет: страховочный POST — как прежде. Мутации «пробы нет» и «проба на
+    каждый GET» обязаны краснеть."""
+    service = DelayedService()
+    _register_always_fails(service)
+    service.healthz_error = httpx.ConnectError("соединение не установлено")
+    with caplog.at_level("INFO", logger="finplan"):
+        result = publish_over(service)
+    assert result.confirmed_via == "response", "проба — только строка в журнал, исход прежний"
+    assert service.get_calls >= 2, "циклов опроса больше одного — есть что ограничивать"
+    assert service.healthz_calls == service.get_calls, "ровно одна проба на цикл опроса"
+    assert "недоступен (healthz" in caplog.text and "ConnectError" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [httpx.ReadTimeout("healthz не ответил"), httpx.ConnectTimeout("healthz не соединился")],
+    ids=["read-timeout", "connect-timeout"],
+)
+def test_healthz_timeout_counts_as_unavailable(
+    probe: Exception, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(окно 162) Таймаут самой пробы — «недоступен», а не «сервис отвечает»."""
+    service = DelayedService()
+    _register_always_fails(service)
+    service.healthz_error = probe
+    with caplog.at_level("INFO", logger="finplan"):
+        publish_over(service)
+    assert "недоступен (healthz" in caplog.text
+    assert "Сервис отвечает" not in caplog.text
+
+
+def test_healthz_5xx_counts_as_unavailable(caplog: pytest.LogCaptureFixture) -> None:
+    """(окно 162) 5xx от healthz — прокси перед лежащим бэкендом (кейс 502-деплоя соседа 15.12):
+    «недоступен», а не «сервис отвечает — идёт вставка»."""
+    service = DelayedService()
+    _register_always_fails(service)
+    service.healthz_status = 502
+    with caplog.at_level("INFO", logger="finplan"):
+        publish_over(service)
+    assert "недоступен (healthz HTTP 502)" in caplog.text
+    assert "Сервис отвечает" not in caplog.text
+
+
+def test_healthz_up_means_the_insert_is_going(caplog: pytest.LogCaptureFixture) -> None:
+    """(окно 162) Регистр «не прошёл», а healthz отвечает: сервис жив — идёт вставка (версия ещё
+    не видна), опрос работает дальше по бюджету и подтверждает регистром. Мутация «классы
+    перепутаны» (живой healthz читается как «недоступен») обязана краснеть."""
+    service = DelayedService(batches=[our_version()])
+    service.failing_gets = {1}  # первый цикл — сбой, второй — версия видна
+    with caplog.at_level("INFO", logger="finplan"):
+        result = publish_over(service)
+    assert result.confirmed_via == "register"
+    assert service.healthz_calls == 1
+    assert "Сервис отвечает — идёт вставка" in caplog.text
+    assert "Сервис недоступен" not in caplog.text
+
+
+def test_connect_error_skips_the_register_poll_and_goes_straight_to_insurance(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(окно 162, review 159 should_fix) Сбой ДО доставки (`ConnectError`): версии в регистре
+    быть не может — опроса нет вовсе (get_calls == 0), страховочный POST повторяет попытку №0
+    (load_calls == 2), даже если регистр уже «знает» нашу версию. Мутация «ветка
+    `_UNDELIVERED_ERRORS` удалена» (ConnectError уходит в опрос → get_calls > 0) краснеет."""
+    service = DelayedService(batches=[our_version()])  # регистр подтвердил бы — но опроса не будет
+    service.undelivered_loads = {1}
+    with caplog.at_level("INFO", logger="finplan"):
+        result = publish_over(service)
+    assert service.get_calls == 0, "запрос не доставлен — опрос регистра впустую сжёг бы бюджет"
+    assert service.load_calls == 2, "попытка №0 + страховочный POST"
+    assert result.confirmed_via == "response" and result.created is False
+    assert "запрос не доставлен" in caplog.text
+
+
+def test_confirmed_via_is_a_closed_literal() -> None:
+    """(окно 162, review 159 nit) Канал подтверждения — замкнутый `Literal["response", "register"]`,
+    а не `str`: третий канал неочередным значением не завести. Мутация «назад в str» (get_args
+    пуст) обязана краснеть."""
+    hints = get_type_hints(PublishResult)
+    assert get_args(hints["confirmed_via"]) == ("response", "register")
