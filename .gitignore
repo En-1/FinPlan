@@ -20,7 +20,7 @@ scratch_*.txt
 node_modules/
 __pycache__/
 *.pyc
-.venv/
+.venv
 .mypy_cache/
 .pytest_cache/
 
