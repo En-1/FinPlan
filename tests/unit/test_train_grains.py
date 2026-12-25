@@ -57,6 +57,8 @@ def test_resolve_parallel_table(env: dict, expected: bool) -> None:
         ({"TRAIN_GRAIN_TIMEOUT_MINUTES": "0"}, None),   # осознанное выключение
         ({"TRAIN_GRAIN_TIMEOUT_MINUTES": "-5"}, None),
         ({"TRAIN_GRAIN_TIMEOUT_MINUTES": "мусор"}, None),  # опечатка — страховка выключена, не молча подменена
+        ({"TRAIN_GRAIN_TIMEOUT_MINUTES": "nan"}, None),  # review 162, nit 2: числом разбирается, таймаутом быть не может
+        ({"TRAIN_GRAIN_TIMEOUT_MINUTES": "inf"}, None),
         ({"TRAIN_GRAIN_TIMEOUT_MINUTES": ""}, 90.0),
     ],
 )
@@ -604,6 +606,74 @@ def test_engine_kills_the_launched_grain_when_the_next_launch_fails(monkeypatch,
     assert [name for kind, name in events if kind == "wait"] == ["summary"]
 
 
+def test_engine_refuses_duplicate_task_names_in_sequential_mode_too(monkeypatch, tmp_path) -> None:
+    """(окно 162, review 162) Та же валидация при `parallel=False`: дубли имён — отказ движка до
+    любого запуска и в последовательной политике (там `active[name]` затирался бы так же, только
+    позже). Мутация «проверка только в параллели» обязана краснеть."""
+    events: list = []
+    _engine_popen(monkeypatch, events)
+    tasks = _engine_tasks(tmp_path)
+    duplicate = GrainTask(
+        name="summary", argv=["fake", "summary-2"], log_path=tmp_path / "logs" / "summary-2.log",
+    )
+    with pytest.raises(ValueError, match="'summary'"):
+        run_grain_tasks([*tasks, duplicate], parallel=False,
+                        timeout_minutes=None, on_complete=lambda _result: False)
+    assert events == [], "ни один процесс не стартовал — в том числе первое зерно цепочки"
+    assert not (tmp_path / "logs" / "summary-2.log").exists()
+
+
+def test_engine_kill_of_an_exited_but_unpolled_grain_in_finally_is_a_no_op(monkeypatch, tmp_path) -> None:
+    """(окно 162, review 162) Зерно уже завершилось, но `poll` его ещё не видел, когда соседний
+    `on_complete` бросил: в `finally` оно получает `kill`/`wait` наравне с работающими — для
+    завершившегося процесса `kill` — пустая операция (семантика `Popen.send_signal`: сначала
+    `poll`), а `wait` обязателен (зомби до выхода родителя). Вторичного исключения нет,
+    исходное переброшено. Мутация «завершившихся не ждут» обязана краснеть."""
+    events: list = []
+    fake = _engine_popen(monkeypatch, events, delay={"balances": 10**6})
+
+    def kill_like_popen(self) -> None:
+        if self.poll() is not None:
+            return  # процесс уже завершился — сигнал не посылается
+        self.killed = True
+        self._rc = 1
+        events.append(("kill", self.name))
+
+    monkeypatch.setattr(fake, "kill", kill_like_popen)
+
+    def on_complete(result: GrainResult) -> bool:
+        raise KeyboardInterrupt  # первое же завершение (summary) обрывает поезд
+
+    with pytest.raises(KeyboardInterrupt):
+        run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                        timeout_minutes=None, on_complete=on_complete)
+    # sales к этому моменту завершилось (poll вернул бы 0), но опрошено не было; balances — работало
+    assert [name for kind, name in events if kind == "kill"] == ["balances"], (
+        "работающее зерно убито; завершившемуся kill — пустая операция"
+    )
+    assert sorted(name for kind, name in events if kind == "wait") == ["balances", "sales"], (
+        "жданы оба: зомби завершившегося зерна жив до выхода родителя"
+    )
+
+
+def test_engine_kills_all_active_grains_on_keyboard_interrupt_in_sleep(monkeypatch, tmp_path) -> None:
+    """(окно 162, review 162) Ctrl+C в `sleep` poll-цикла (вне `on_complete`): все активные зерна
+    убиты и дожданы, `KeyboardInterrupt` переброшен — не глушится. Мутация «прерывание
+    проглочено» обязана краснеть."""
+    events: list = []
+    _engine_popen(monkeypatch, events, delay={"summary": 10**6, "balances": 10**6, "sales": 10**6})
+
+    def interrupted(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tg.time, "sleep", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run_grain_tasks(_engine_tasks(tmp_path), parallel=True,
+                        timeout_minutes=None, on_complete=lambda _result: False)
+    assert [name for kind, name in events if kind == "kill"] == ["summary", "balances", "sales"]
+    assert [name for kind, name in events if kind == "wait"] == ["summary", "balances", "sales"]
+
+
 def test_engine_refuses_duplicate_task_names_before_any_launch(monkeypatch, tmp_path) -> None:
     """(окно 162, review 161 should_fix 2) Два зерна с одним именем — отказ ДО запуска: иначе
     `active[name]` перезаписывает первый процесс, тот выпадает из опроса (зомби) и оба пишут в
@@ -631,16 +701,26 @@ def test_duplicate_names_reports_each_repeated_name_once(tmp_path) -> None:
 def test_train_refuses_grain_name_colliding_with_a_step_before_launch(
     monkeypatch, tmp_path, caplog,
 ) -> None:
-    """(окно 162, review 161 should_fix 2) `CAPTURE_GRAIN=balances` + `BALANCES_CAPTURE=1` — два
-    зерна «balances»: поезд отказывает ДО старта любых процессов кодом 1, в журнале — какие имена
-    и какие ручки. Мутация «проверка поезда убрана» (ValueError из движка роняет run) краснеет."""
+    """(окно 162, review 161 should_fix 2; review 162 should_fix 2) `CAPTURE_GRAIN=balances` +
+    `BALANCES_CAPTURE=1` — два зерна «balances»: поезд отказывает ДО ожидания батча, readiness и
+    бандла (fail-fast конфигурации, правило окна 109) кодом 1, в журнале — какие имена и какие
+    ручки; журнал поезда не тронут (решение (а) заморозки, nit 4). Мутации «проверка после
+    ожидания» (шпион `wait_for_batch_arrival` падает) и «запись в журнал поезда» краснеют."""
     as_of = D.replace(hour=8, minute=31)
-    env, _ = _train_env(monkeypatch, tmp_path, as_of)
+    env, calls = _train_env(monkeypatch, tmp_path, as_of)
     env.update(CAPTURE_GRAIN="balances")
     popen = _patch_train_popen(monkeypatch, rc_by={})
+    monkeypatch.setattr(
+        s, "wait_for_batch_arrival",
+        lambda *a, **k: pytest.fail("коллизия имён отказывает ДО ожидания батча"),
+    )
     with caplog.at_level("ERROR", logger="finplan"):
         assert s.run(env) == 1
     assert popen.events == [], "ни одно зерно не стартовало"
+    assert calls["readiness"] == [], "readiness поезда не вычислялся"
+    assert not Path(env["FINPLAN_READINESS_BUNDLE"]).exists(), "бандл не записан"
+    assert not Path(env["FINPLAN_SYNC_JOURNAL"]).exists(), "журнал поезда не тронут"
+    assert s.read_records(env["FINPLAN_SYNC_JOURNAL"]) == []
     assert "'balances'" in caplog.text
     for knob in ("CAPTURE_GRAIN", "BALANCES_CAPTURE", "SALES_CAPTURE"):
         assert knob in caplog.text, f"в ошибке не названа ручка {knob}"
@@ -652,7 +732,12 @@ def test_non_numeric_timeout_is_disabled_with_a_warning(caplog) -> None:
     «предупреждения нет» обязана краснеть; числовые и пустые значения журнал не шумят."""
     with caplog.at_level("WARNING", logger="finplan"):
         assert s._resolve_grain_timeout_minutes({"TRAIN_GRAIN_TIMEOUT_MINUTES": "мусор"}) is None
+        # (review 162, nit 2) `nan`/`inf`: float их разбирает, но таймаутом они не бывают —
+        # выключение то же и тоже не молча
+        assert s._resolve_grain_timeout_minutes({"TRAIN_GRAIN_TIMEOUT_MINUTES": "nan"}) is None
+        assert s._resolve_grain_timeout_minutes({"TRAIN_GRAIN_TIMEOUT_MINUTES": "inf"}) is None
     assert "мусор" in caplog.text and "TRAIN_GRAIN_TIMEOUT_MINUTES" in caplog.text
+    assert "'nan'" in caplog.text and "'inf'" in caplog.text
     caplog.clear()
     with caplog.at_level("WARNING", logger="finplan"):
         for raw in ("", "0", "-5", "120.5"):

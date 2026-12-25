@@ -119,19 +119,21 @@ def _echo_grain_log(result: GrainResult) -> None:
     print(f"━━━ {result.task.name}: конец вывода ━━━", flush=True)
 
 
-def duplicate_names(tasks: Sequence[GrainTask]) -> list[str]:
-    """Имена задач, встречающиеся больше одного раза (в порядке первого повтора).
+def duplicate_names(items: Sequence[GrainTask | str]) -> list[str]:
+    """Имена, встречающиеся больше одного раза (в порядке первого повтора).
 
     Имя — ключ активных зерён и результатов (`active`/`results`): повтор молча выталкивает первый
     процесс из опроса (зомби до выхода поезда), оба зерна пишут в один журнал. Движок отказывает
-    по ней до запуска, поезд (`scheduled`) — той же функцией называет ручки конфигурации.
+    по ней до запуска (по задачам), поезд (`scheduled`) — той же функцией по одним именам (они
+    известны из окружения до ожидания батча) называет ручки конфигурации.
     """
+    names = [item if isinstance(item, str) else item.name for item in items]
     seen: set[str] = set()
     repeated: list[str] = []
-    for task in tasks:
-        if task.name in seen and task.name not in repeated:
-            repeated.append(task.name)
-        seen.add(task.name)
+    for name in names:
+        if name in seen and name not in repeated:
+            repeated.append(name)
+        seen.add(name)
     return repeated
 
 

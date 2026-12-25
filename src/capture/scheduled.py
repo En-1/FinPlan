@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -549,6 +550,21 @@ def _resolve_sales(env: dict[str, str]) -> bool:
     return env.get("CI_PIPELINE_SOURCE") == "schedule"
 
 
+def _train_grain_names(env: dict[str, str], grain: str) -> list[str]:
+    """Имена зерён поезда в порядке поезда: основное (`CAPTURE_GRAIN`) + включённые ручками шаги.
+
+    Известны из одного окружения — до ожидания батча, readiness и бандла: коллизию имён поезд
+    проверяет по ним сразу на входе (review 162, should_fix 2), той же `duplicate_names`, что
+    движок. Состав `specs` в `run` строится по тем же трём ручкам.
+    """
+    names = [grain]
+    if _resolve_balances(env):
+        names.append("balances")
+    if _resolve_sales(env):
+        names.append("sales")
+    return names
+
+
 def _resolve_parallel(env: dict[str, str]) -> bool:
     """Параллельный ли режим исполнения зерён (М3, фича 011). Умолчание — ДА: это режим поезда
     после М3, а живой контроль ходит и ручными джобами из main (факты 9–15.12) — привязка
@@ -564,8 +580,9 @@ def _resolve_parallel(env: dict[str, str]) -> bool:
 
 def _resolve_grain_timeout_minutes(env: dict[str, str]) -> float | None:
     """Таймаут одного зерна, мин (М3): env `TRAIN_GRAIN_TIMEOUT_MINUTES`; пусто — дефолт 90;
-    `≤ 0` — выключен (осознанное отключение страховки). Нечисловое значение — выключено тоже:
-    парсинг молча подставить дефолт не может (переключение «страховка вкл/выкл» обязан делать
+    `≤ 0` — выключен (осознанное отключение страховки). Нечисловое значение — выключено тоже
+    (нечисловое здесь и `nan`/`inf`: `float` их разбирает, но таймаутом они быть не могут —
+    review 162, nit 2): парсинг молча подставить дефолт не может (переключение «страховка вкл/выкл» обязан делать
     человек), а ронять поезд опечаткой в редко правимой ручке хуже, чем работать без неё —
     внешняя граница (потолок джобы) остаётся. Но не молча: нечисловое значение пишется в журнал
     предупреждением (окно 162, review 161 nit 2) — опечатка в ручке обязана быть видимой."""
@@ -573,8 +590,10 @@ def _resolve_grain_timeout_minutes(env: dict[str, str]) -> float | None:
     if not raw:
         return DEFAULT_GRAIN_TIMEOUT_MINUTES
     try:
-        value = float(raw)
+        value: float | None = float(raw)
     except ValueError:
+        value = None
+    if value is None or not math.isfinite(value):
         # Молча выключить — и сделать опечатку в CI-переменной невидимой (review 161, nit 2).
         logger.warning(
             "Таймаут зерна выключен: TRAIN_GRAIN_TIMEOUT_MINUTES=%r не разбирается как число "
@@ -814,6 +833,9 @@ def run(env: dict[str, str] | None = None) -> int:
     `readiness_failed` и код 17/код исключения: зерна не стартуют, как сегодня останавливал их FAIL
     первого зерна.
 
+    Коллизия имён зерён (`CAPTURE_GRAIN` совпал с именем включённого шага) — отказ кодом 1 ДО
+    ожидания батча: имена известны из окружения на входе, журнал поезда не тронут (review 162).
+
     Зерна поезда (М3, фича 011): после бандла поезд исполняет зерна движком `train_grains` —
     параллельно (умолчание: сумма путей → максимум, критический путь balances) или
     последовательной цепочкой (`TRAIN_PARALLEL=0` — откат прежней семантики). Вывод зерна —
@@ -844,6 +866,23 @@ def run(env: dict[str, str] | None = None) -> int:
         # Fail-fast до ожидания батча (правило окна 109 для FINPLAN_SERVICE_*): без сервисных
         # настроек прогон с публикацией обязан падать сразу, а не через два часа ожидания.
         load_publisher_settings()
+
+    # ── Коллизия имён зерён (review 161 should_fix 2; review 162 should_fix 2): имена известны из
+    #    окружения на входе — отказ ДО ожидания батча и readiness (fail-fast конфигурации, правило
+    #    окна 109), а не через часы ожидания. `CAPTURE_GRAIN=balances` при `BALANCES_CAPTURE=1`
+    #    (или sales/`SALES_CAPTURE`) даёт два зерна с одним именем — в движке первый процесс молча
+    #    выпадал бы из опроса (зомби, общий журнал). Ручки названы, не запущен ни один процесс,
+    #    журнал поезда не тронут; проверка движка (`run_grain_tasks`) остаётся страховкой.
+    repeated = duplicate_names(_train_grain_names(env, grain))
+    if repeated:
+        logger.error(
+            "Поезд не запущен: имена зерён не уникальны — %s "
+            "(CAPTURE_GRAIN=%r, BALANCES_CAPTURE=%r, SALES_CAPTURE=%r): основное зерно и шаг "
+            "с одним именем писали бы в один журнал и делили бы одну запись",
+            repeated, env.get("CAPTURE_GRAIN", "summary"), env.get("BALANCES_CAPTURE"),
+            env.get("SALES_CAPTURE"),
+        )
+        return 1
 
     with get_connection(load_mssql_settings(), load_retry_settings()) as conn:
         arrival = wait_for_batch_arrival(
@@ -952,20 +991,6 @@ def run(env: dict[str, str] | None = None) -> int:
         )
         for spec in specs
     ]
-    repeated = duplicate_names(tasks)
-    if repeated:
-        # Ошибка конфигурации поезда (review 161, should_fix 2): `CAPTURE_GRAIN=balances` при
-        # `BALANCES_CAPTURE=1` (или sales/`SALES_CAPTURE`) даёт два зерна с одним именем — в
-        # движке первый процесс молча выпадал бы из опроса (зомби, общий журнал). Отказ до старта:
-        # ручки названы, не запущен ни один процесс.
-        logger.error(
-            "Поезд не запущен: имена зерён не уникальны — %s "
-            "(CAPTURE_GRAIN=%r, BALANCES_CAPTURE=%r, SALES_CAPTURE=%r): основное зерно и шаг "
-            "с одним именем писали бы в один журнал и делили бы одну запись",
-            repeated, env.get("CAPTURE_GRAIN", "summary"), env.get("BALANCES_CAPTURE"),
-            env.get("SALES_CAPTURE"),
-        )
-        return 1
     timeout_minutes = _resolve_grain_timeout_minutes(env)
     # «до» основного зерна — как до М3: до старта зерён (в параллели они стартуют одновременно);
     # нечитаемость не роняет прогон (`_safe_latest`), `version_is_new` помечается нечитаемым.

@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import datetime
 from typing import Any, get_args, get_type_hints
@@ -529,6 +530,9 @@ def test_transport_failure_of_the_poll_probes_healthz_once_per_cycle(
     assert service.get_calls >= 2, "циклов опроса больше одного — есть что ограничивать"
     assert service.healthz_calls == service.get_calls, "ровно одна проба на цикл опроса"
     assert "недоступен (healthz" in caplog.text and "ConnectError" in caplog.text
+    # (review 162, nit 3) «недоступен» — именно WARNING: мутация «warning → debug» краснеет
+    unavailable = [r for r in caplog.records if "недоступен (healthz" in r.getMessage()]
+    assert unavailable and all(r.levelno == logging.WARNING for r in unavailable)
 
 
 @pytest.mark.parametrize(
@@ -547,6 +551,43 @@ def test_healthz_timeout_counts_as_unavailable(
         publish_over(service)
     assert "недоступен (healthz" in caplog.text
     assert "Сервис отвечает" not in caplog.text
+
+
+def test_healthz_probe_error_outside_transport_error_does_not_break_the_publish(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(окно 162, review 162 nit 1) Сбой самой пробы вне `TransportError` (`DecodingError` —
+    `RequestError`: тело healthz не разобрано) читается как «недоступен» и не роняет публикацию:
+    опрос идёт дальше по прежнему сценарию (бюджет → страховочный POST). Мутация «ловим только
+    `TransportError`» обязана краснеть."""
+    assert not isinstance(httpx.DecodingError("x"), httpx.TransportError)  # сам предмет nit
+    service = DelayedService()
+    _register_always_fails(service)
+    service.healthz_error = httpx.DecodingError("тело healthz не разобрано")
+    with caplog.at_level("INFO", logger="finplan"):
+        result = publish_over(service)
+    assert result.confirmed_via == "response"
+    assert "недоступен (healthz: DecodingError)" in caplog.text
+    assert service.load_calls == 2, "попытка №0 + страховочный POST — сценарий прежний"
+
+
+# A: 3xx/4xx — нейтральное предупреждение
+@pytest.mark.parametrize("status", [404, 302], ids=["404-not-routed", "302-redirect"])
+def test_healthz_3xx_4xx_is_a_neutral_warning(status: int, caplog: pytest.LogCaptureFixture) -> None:
+    """(окно 162, review 162 should_fix 1) 3xx/4xx от healthz — ни «отвечает» (404 от прокси на
+    нероутенный `/healthz` и redirect живость сервиса не доказывают), ни «недоступен»: класс сбоя
+    по такой пробе не определён — нейтральное WARNING «маршрут пробы не подтверждён». Исход опроса
+    прежний (страховочный POST). Мутация «всё, что не 5xx, — отвечает» обязана краснеть."""
+    service = DelayedService()
+    _register_always_fails(service)
+    service.healthz_status = status
+    with caplog.at_level("INFO", logger="finplan"):
+        result = publish_over(service)
+    assert result.confirmed_via == "response", "проба — только строка в журнал, исход прежний"
+    assert f"healthz: HTTP {status} — маршрут пробы не подтверждён, класс сбоя не определён" in caplog.text
+    assert "Сервис отвечает" not in caplog.text and "Сервис недоступен" not in caplog.text
+    neutral = [r for r in caplog.records if "маршрут пробы не подтверждён" in r.getMessage()]
+    assert neutral and all(r.levelno == logging.WARNING for r in neutral)
 
 
 def test_healthz_5xx_counts_as_unavailable(caplog: pytest.LogCaptureFixture) -> None:
@@ -573,6 +614,8 @@ def test_healthz_up_means_the_insert_is_going(caplog: pytest.LogCaptureFixture) 
     assert service.healthz_calls == 1
     assert "Сервис отвечает — идёт вставка" in caplog.text
     assert "Сервис недоступен" not in caplog.text
+    # (review 162, should_fix 1) 2xx — «отвечает» уровнем INFO, не предупреждением
+    assert any(r.levelno == logging.INFO and "Сервис отвечает" in r.getMessage() for r in caplog.records)
 
 
 def test_connect_error_skips_the_register_poll_and_goes_straight_to_insurance(
