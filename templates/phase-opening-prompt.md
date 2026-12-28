@@ -15,6 +15,8 @@
 > Зачем разрез и сколько стоит его пропустить —
 > [agent-workflow.template.md](agent-workflow.template.md), раздел «Окно»;
 > точки по маршрутам — [../docs/process/risk-classification.md](../docs/process/risk-classification.md).
+> На Hermes под `model_map` стартовый уровень фиче-чата — по таблице умолчаний
+> [../docs/process/model-and-effort.md](../docs/process/model-and-effort.md); маркер ⏸️ там не печатается.
 
 ## Перед разрезом: чек-лист самодостаточности
 
