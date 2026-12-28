@@ -75,6 +75,9 @@ The user input is the request text that triggered this skill (goose loads the sk
    - Update the appropriate agent-specific context file
    - Add only new technology from current plan
    - Preserve manual additions between markers
+   - On Hermes (autonomous window): skip this step — editing `AGENTS.md` / `.hermes/` / `.agents/`
+     needs a manual `Approve` and hangs the run; record the pending update as a line in `docs/backlog.md`
+     instead (canon: `.agents/skills/DIVERGENCE.md`, item 7)
 
 **Output**: data-model.md, /contracts/*, quickstart.md, agent-specific file
 
